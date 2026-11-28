@@ -60,6 +60,7 @@ export const DEFAULT_CATEGORIES: Array<{
   { id: "cat_subscriptions", name: "Subscriptions", type: "expense", color: "#8b5cf6", monthly_limit_ron: 300 },
   { id: "cat_travel", name: "Travel", type: "expense", color: "#0ea5e9", monthly_limit_ron: 1200 },
   { id: "cat_fees", name: "Bank Fees & Commissions", type: "expense", color: "#ef4444", monthly_limit_ron: 150 },
+  { id: "cat_loans", name: "Loans & Debt", type: "expense", color: "#e11d48", monthly_limit_ron: 0 },
   { id: "cat_other", name: "Other", type: "expense", color: "#64748b", monthly_limit_ron: 500 },
 ];
 
@@ -231,6 +232,69 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       raw_json TEXT,
       created_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS loans (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      lender TEXT NOT NULL DEFAULT '',
+      loan_type TEXT NOT NULL DEFAULT 'personal' CHECK (loan_type IN ('mortgage', 'personal', 'auto', 'shopping', 'other')),
+      schedule_mode TEXT NOT NULL DEFAULT 'generated' CHECK (schedule_mode IN ('generated', 'custom')),
+      principal DOUBLE PRECISION NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'RON',
+      annual_interest_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+      term_months INTEGER NOT NULL DEFAULT 1,
+      start_date TEXT NOT NULL,
+      due_day INTEGER NOT NULL DEFAULT 1,
+      default_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      default_category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+      color TEXT NOT NULL DEFAULT '#e11d48',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS loan_installments (
+      id TEXT PRIMARY KEY,
+      loan_id TEXT NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
+      installment_number INTEGER NOT NULL,
+      scheduled_due_date TEXT NOT NULL,
+      delayed_due_date TEXT,
+      effective_due_date TEXT NOT NULL,
+      principal_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      interest_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      fee_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      total_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      remaining_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
+      apr_applied DOUBLE PRECISION NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'delayed', 'paid')),
+      paid_date TEXT,
+      transaction_id TEXT,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS loan_rate_changes (
+      id TEXT PRIMARY KEY,
+      loan_id TEXT NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
+      effective_from_installment INTEGER NOT NULL,
+      effective_date TEXT NOT NULL,
+      previous_apr DOUBLE PRECISION NOT NULL DEFAULT 0,
+      new_apr DOUBLE PRECISION NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS loan_prepayments (
+      id TEXT PRIMARY KEY,
+      loan_id TEXT NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
+      payment_date TEXT NOT NULL,
+      amount DOUBLE PRECISION NOT NULL,
+      fee_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+      strategy TEXT NOT NULL DEFAULT 'reduce_term' CHECK (strategy IN ('reduce_term', 'reduce_installment')),
+      months_saved INTEGER NOT NULL DEFAULT 0,
+      interest_saved DOUBLE PRECISION NOT NULL DEFAULT 0,
+      card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      transaction_id TEXT,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    )`,
     `CREATE TABLE IF NOT EXISTS transactions (
       id TEXT PRIMARY KEY,
       type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
@@ -249,6 +313,9 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       reconciliation_status TEXT NOT NULL DEFAULT 'unmatched' CHECK (reconciliation_status IN ('unmatched', 'matched')),
       receipt_id TEXT REFERENCES receipts(id) ON DELETE SET NULL,
       bank_entry_id TEXT REFERENCES bank_entries(id) ON DELETE SET NULL,
+      loan_id TEXT REFERENCES loans(id) ON DELETE SET NULL,
+      loan_installment_id TEXT,
+      loan_prepayment_id TEXT,
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -262,6 +329,9 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
   if (dialect === "postgres") {
     const alterStatements = [
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS card_id TEXT REFERENCES cards(id) ON DELETE SET NULL",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS loan_id TEXT REFERENCES loans(id) ON DELETE SET NULL",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS loan_installment_id TEXT",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS loan_prepayment_id TEXT",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS card_id TEXT REFERENCES cards(id) ON DELETE SET NULL",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS stored_filename TEXT NOT NULL DEFAULT ''",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'text/csv'",
@@ -280,6 +350,14 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     );
     await ensureSqliteColumn(
       db,
+      "transactions",
+      "loan_id",
+      "TEXT REFERENCES loans(id) ON DELETE SET NULL"
+    );
+    await ensureSqliteColumn(db, "transactions", "loan_installment_id", "TEXT");
+    await ensureSqliteColumn(db, "transactions", "loan_prepayment_id", "TEXT");
+    await ensureSqliteColumn(
+      db,
       "bank_imports",
       "card_id",
       "TEXT REFERENCES cards(id) ON DELETE SET NULL"
@@ -294,11 +372,17 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     "CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date)",
     "CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category_id)",
     "CREATE INDEX IF NOT EXISTS idx_transactions_card ON transactions(card_id)",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_loan ON transactions(loan_id)",
     "CREATE INDEX IF NOT EXISTS idx_bank_imports_card ON bank_imports(card_id)",
     "CREATE INDEX IF NOT EXISTS idx_bank_entries_date ON bank_entries(booking_date)",
     "CREATE INDEX IF NOT EXISTS idx_bank_entries_status ON bank_entries(status)",
     "CREATE INDEX IF NOT EXISTS idx_receipt_items_receipt ON receipt_items(receipt_id)",
     "CREATE INDEX IF NOT EXISTS idx_card_transfers_date ON card_transfers(date)",
+    "CREATE INDEX IF NOT EXISTS idx_loan_installments_loan ON loan_installments(loan_id)",
+    "CREATE INDEX IF NOT EXISTS idx_loan_installments_due ON loan_installments(effective_due_date)",
+    "CREATE INDEX IF NOT EXISTS idx_loan_installments_status ON loan_installments(status)",
+    "CREATE INDEX IF NOT EXISTS idx_loan_rate_changes_loan ON loan_rate_changes(loan_id)",
+    "CREATE INDEX IF NOT EXISTS idx_loan_prepayments_loan ON loan_prepayments(loan_id)",
   ];
 
   for (const stmt of indexStatements) {

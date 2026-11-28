@@ -3,13 +3,24 @@ import { Elysia, t } from "elysia";
 import { mkdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { newId, type DbClient } from "./db";
-import { computeTotalRon, normalizeToRon, round2, round4 } from "./services/currency";
+import { computeTotalRon, getRateToRon, normalizeToRon, round2, round4 } from "./services/currency";
 import {
   inferColumnMapping,
   normalizeBankRows,
   parseCsvText,
   type ColumnMapping,
 } from "./services/csv";
+import {
+  computeDueDate,
+  generateAmortizationSchedule,
+  normalizeCustomSchedule,
+  recalculateForAprChange,
+  recalculateForPrepayment,
+  type LoanScheduleMode,
+  type LoanType,
+  type PrepaymentStrategy,
+  type ScheduleInstallment,
+} from "./services/loans";
 import { findMatchSuggestions, type BankEntryRecord } from "./services/reconciliation";
 import { parseReceiptWithAi } from "./services/receiptAi";
 
@@ -21,6 +32,10 @@ export interface AppOptions {
 const TRANSACTION_LEDGER_CTE = `
   WITH ledger AS (
     SELECT t.*,
+           0 as is_planned,
+           li_paid.status as loan_installment_status,
+           li_paid.scheduled_due_date as loan_scheduled_due_date,
+           li_paid.installment_number as loan_installment_number,
            CAST(
              ROUND(
                CAST(
@@ -34,6 +49,126 @@ const TRANSACTION_LEDGER_CTE = `
              ) AS DOUBLE PRECISION
            ) as balance_after_ron
     FROM transactions t
+    LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
+  )
+`;
+
+const TIMELINE_LEDGER_CTE = `
+  WITH combined AS (
+    SELECT t.id,
+           t.type,
+           t.date,
+           t.description,
+           t.merchant,
+           t.category_id,
+           t.card_id,
+           t.original_amount,
+           t.original_currency,
+           t.amount_ron,
+           t.exchange_rate,
+           t.commission_ron,
+           t.total_ron,
+           t.source,
+           t.reconciliation_status,
+           t.receipt_id,
+           t.bank_entry_id,
+           t.loan_id,
+           t.loan_installment_id,
+           t.loan_prepayment_id,
+           t.notes,
+           t.created_at,
+           t.updated_at,
+           0 as is_planned,
+           li_paid.status as loan_installment_status,
+           li_paid.scheduled_due_date as loan_scheduled_due_date,
+           li_paid.installment_number as loan_installment_number
+    FROM transactions t
+    LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
+    UNION ALL
+    SELECT ('plan_' || li.id) as id,
+           'expense' as type,
+           li.effective_due_date as date,
+           (l.name || ' — Installment #' || CAST(li.installment_number AS TEXT)) as description,
+           l.lender as merchant,
+           COALESCE(l.default_category_id, 'cat_loans') as category_id,
+           l.default_card_id as card_id,
+           CAST(ROUND(CAST(li.principal_amount + li.interest_amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
+           l.currency as original_currency,
+           CAST(ROUND(CAST((li.principal_amount + li.interest_amount) * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
+           CAST(COALESCE(fx.rate_to_ron, 1) AS DOUBLE PRECISION) as exchange_rate,
+           CAST(ROUND(CAST(li.fee_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as commission_ron,
+           CAST(ROUND(CAST(li.total_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as total_ron,
+           'manual' as source,
+           'unmatched' as reconciliation_status,
+           CAST(NULL AS TEXT) as receipt_id,
+           CAST(NULL AS TEXT) as bank_entry_id,
+           l.id as loan_id,
+           li.id as loan_installment_id,
+           CAST(NULL AS TEXT) as loan_prepayment_id,
+           li.notes as notes,
+           li.created_at as created_at,
+           li.updated_at as updated_at,
+           1 as is_planned,
+           li.status as loan_installment_status,
+           li.scheduled_due_date as loan_scheduled_due_date,
+           li.installment_number as loan_installment_number
+    FROM loan_installments li
+    JOIN loans l ON l.id = li.loan_id
+    LEFT JOIN fx_rates fx ON fx.currency = l.currency
+    WHERE li.status IN ('scheduled', 'delayed')
+  ),
+  ledger AS (
+    SELECT t.*,
+           CAST(
+             ROUND(
+               CAST(
+                 SUM(CASE WHEN t.type = 'income' THEN t.total_ron ELSE -t.total_ron END)
+                 OVER (
+                   ORDER BY t.date ASC, t.created_at ASC, t.id ASC
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                 ) AS NUMERIC
+               ),
+               2
+             ) AS DOUBLE PRECISION
+           ) as balance_after_ron
+    FROM combined t
+  )
+`;
+
+const OVERVIEW_FLOWS_CTE = `
+  WITH timeline_flows AS (
+    SELECT t.id,
+           t.type,
+           t.date,
+           t.description,
+           t.merchant,
+           t.category_id,
+           t.original_amount,
+           t.original_currency,
+           t.amount_ron,
+           t.commission_ron,
+           t.total_ron,
+           t.reconciliation_status,
+           0 as is_planned
+    FROM transactions t
+    UNION ALL
+    SELECT ('plan_' || li.id) as id,
+           'expense' as type,
+           li.effective_due_date as date,
+           (l.name || ' — Installment #' || CAST(li.installment_number AS TEXT)) as description,
+           CASE WHEN TRIM(l.lender) != '' THEN l.lender ELSE l.name END as merchant,
+           COALESCE(l.default_category_id, 'cat_loans') as category_id,
+           CAST(ROUND(CAST(li.principal_amount + li.interest_amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
+           l.currency as original_currency,
+           CAST(ROUND(CAST((li.principal_amount + li.interest_amount) * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
+           CAST(ROUND(CAST(li.fee_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as commission_ron,
+           CAST(ROUND(CAST(li.total_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as total_ron,
+           'unmatched' as reconciliation_status,
+           1 as is_planned
+    FROM loan_installments li
+    JOIN loans l ON l.id = li.loan_id
+    LEFT JOIN fx_rates fx ON fx.currency = l.currency
+    WHERE li.status IN ('scheduled', 'delayed')
   )
 `;
 
@@ -230,6 +365,264 @@ export function createApp(db: DbClient, options?: AppOptions) {
        WHERE t.id = $1`,
       [id]
     );
+  }
+
+  async function categoryExists(categoryId: string): Promise<boolean> {
+    const row = await db.queryOne("SELECT 1 as ok FROM categories WHERE id = $1", [categoryId]);
+    return Boolean(row);
+  }
+
+  async function resolveLoanCategoryId(requestedId?: string | null): Promise<string | null> {
+    if (requestedId && requestedId.trim()) {
+      return requestedId.trim();
+    }
+    if (await categoryExists("cat_loans")) return "cat_loans";
+    if (await categoryExists("cat_other")) return "cat_other";
+    const fallback = await db.queryOne<{ id: string }>(
+      "SELECT id FROM categories WHERE type = 'expense' ORDER BY name ASC LIMIT 1"
+    );
+    return fallback?.id ?? null;
+  }
+
+  interface LoanRow {
+    id: string;
+    name: string;
+    lender: string;
+    loan_type: LoanType;
+    schedule_mode: LoanScheduleMode;
+    principal: number;
+    currency: string;
+    annual_interest_rate: number;
+    term_months: number;
+    start_date: string;
+    due_day: number;
+    default_card_id: string | null;
+    default_category_id: string | null;
+    color: string;
+    notes: string;
+    created_at: string;
+    updated_at: string;
+  }
+
+  interface LoanInstallmentRow {
+    id: string;
+    loan_id: string;
+    installment_number: number;
+    scheduled_due_date: string;
+    delayed_due_date: string | null;
+    effective_due_date: string;
+    principal_amount: number;
+    interest_amount: number;
+    fee_amount: number;
+    total_amount: number;
+    remaining_balance: number;
+    apr_applied: number;
+    status: "scheduled" | "delayed" | "paid";
+    paid_date: string | null;
+    transaction_id: string | null;
+    notes: string;
+    created_at: string;
+    updated_at: string;
+  }
+
+  function toScheduleInstallments(rows: LoanInstallmentRow[]): ScheduleInstallment[] {
+    return rows.map((r) => ({
+      id: r.id,
+      installmentNumber: Number(r.installment_number),
+      scheduledDueDate: r.scheduled_due_date,
+      delayedDueDate: r.delayed_due_date,
+      effectiveDueDate: r.effective_due_date,
+      principalAmount: Number(r.principal_amount),
+      interestAmount: Number(r.interest_amount),
+      feeAmount: Number(r.fee_amount),
+      totalAmount: Number(r.total_amount),
+      remainingBalance: Number(r.remaining_balance),
+      aprApplied: Number(r.apr_applied),
+      status: r.status,
+      paidDate: r.paid_date,
+      transactionId: r.transaction_id,
+      notes: r.notes ?? "",
+    }));
+  }
+
+  async function insertLoanInstallments(
+    loanId: string,
+    rows: ScheduleInstallment[],
+    now: string
+  ): Promise<void> {
+    for (const row of rows) {
+      await db.execute(
+        `INSERT INTO loan_installments (
+          id, loan_id, installment_number, scheduled_due_date, delayed_due_date, effective_due_date,
+          principal_amount, interest_amount, fee_amount, total_amount, remaining_balance,
+          apr_applied, status, paid_date, transaction_id, notes, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+        [
+          row.id || newId("li"),
+          loanId,
+          row.installmentNumber,
+          row.scheduledDueDate,
+          row.delayedDueDate,
+          row.effectiveDueDate,
+          round2(row.principalAmount),
+          round2(row.interestAmount),
+          round2(row.feeAmount),
+          round2(row.totalAmount),
+          round2(row.remainingBalance),
+          round2(row.aprApplied),
+          row.status,
+          row.paidDate ?? null,
+          row.transactionId ?? null,
+          row.notes ?? "",
+          now,
+          now,
+        ]
+      );
+    }
+  }
+
+  async function buildLoanSummary(
+    loan: LoanRow & {
+      default_card_name?: string | null;
+      default_card_color?: string | null;
+      default_category_name?: string | null;
+      default_category_color?: string | null;
+    }
+  ) {
+    const installments = await db.queryAll<LoanInstallmentRow>(
+      "SELECT * FROM loan_installments WHERE loan_id = $1 ORDER BY installment_number ASC",
+      [loan.id]
+    );
+    const prepayments = await db.queryAll<{ amount: number; fee_amount: number }>(
+      "SELECT amount, fee_amount FROM loan_prepayments WHERE loan_id = $1",
+      [loan.id]
+    );
+    const fxRateToRon = await getRateToRon(db, loan.currency);
+
+    const paid = installments.filter((i) => i.status === "paid");
+    const unpaid = installments.filter((i) => i.status !== "paid");
+    const delayed = installments.filter((i) => i.status === "delayed");
+    const nextInstallment =
+      [...unpaid].sort(
+        (a, b) =>
+          a.effective_due_date.localeCompare(b.effective_due_date) ||
+          a.installment_number - b.installment_number
+      )[0] ?? null;
+
+    const remainingPrincipal = round2(
+      unpaid.reduce((sum, i) => sum + Number(i.principal_amount), 0)
+    );
+    const totalPaidPrincipal = round2(
+      paid.reduce((sum, i) => sum + Number(i.principal_amount), 0)
+    );
+    const totalPaidInterest = round2(
+      paid.reduce((sum, i) => sum + Number(i.interest_amount), 0)
+    );
+    const totalPaidFees = round2(paid.reduce((sum, i) => sum + Number(i.fee_amount), 0));
+    const totalPrepaidAmount = round2(
+      prepayments.reduce((sum, p) => sum + Number(p.amount), 0)
+    );
+    const totalPaidAmount = round2(
+      paid.reduce((sum, i) => sum + Number(i.total_amount), 0) +
+        prepayments.reduce((sum, p) => sum + Number(p.amount) + Number(p.fee_amount), 0)
+    );
+    const totalRemainingInterest = round2(
+      unpaid.reduce((sum, i) => sum + Number(i.interest_amount), 0)
+    );
+    const totalRemainingFees = round2(
+      unpaid.reduce((sum, i) => sum + Number(i.fee_amount), 0)
+    );
+    const currentApr = nextInstallment
+      ? Number(nextInstallment.apr_applied)
+      : Number(loan.annual_interest_rate);
+
+    return {
+      ...loan,
+      current_apr: currentApr,
+      fx_rate_to_ron: fxRateToRon,
+      principal_ron: round2(Number(loan.principal) * fxRateToRon),
+      remaining_principal: remainingPrincipal,
+      remaining_principal_ron: round2(remainingPrincipal * fxRateToRon),
+      total_paid_principal: totalPaidPrincipal,
+      total_prepaid_amount: totalPrepaidAmount,
+      total_paid_interest: totalPaidInterest,
+      total_paid_fees: totalPaidFees,
+      total_paid_amount: totalPaidAmount,
+      total_remaining_interest: totalRemainingInterest,
+      total_remaining_fees: totalRemainingFees,
+      paid_installments_count: paid.length,
+      remaining_installments_count: unpaid.length,
+      total_installments_count: installments.length,
+      delayed_installments_count: delayed.length,
+      next_installment: nextInstallment,
+    };
+  }
+
+  async function listLoansEnriched() {
+    const loans = await db.queryAll<
+      LoanRow & {
+        default_card_name: string | null;
+        default_card_color: string | null;
+        default_category_name: string | null;
+        default_category_color: string | null;
+      }
+    >(
+      `SELECT l.*,
+              c.name as default_card_name,
+              c.color as default_card_color,
+              cat.name as default_category_name,
+              cat.color as default_category_color
+       FROM loans l
+       LEFT JOIN cards c ON c.id = l.default_card_id
+       LEFT JOIN categories cat ON cat.id = l.default_category_id
+       ORDER BY l.created_at DESC, l.name ASC`
+    );
+    return Promise.all(loans.map((loan) => buildLoanSummary(loan)));
+  }
+
+  async function getLoanDetail(id: string) {
+    const loanRow = await db.queryOne<
+      LoanRow & {
+        default_card_name: string | null;
+        default_card_color: string | null;
+        default_category_name: string | null;
+        default_category_color: string | null;
+      }
+    >(
+      `SELECT l.*,
+              c.name as default_card_name,
+              c.color as default_card_color,
+              cat.name as default_category_name,
+              cat.color as default_category_color
+       FROM loans l
+       LEFT JOIN cards c ON c.id = l.default_card_id
+       LEFT JOIN categories cat ON cat.id = l.default_category_id
+       WHERE l.id = $1`,
+      [id]
+    );
+    if (!loanRow) return null;
+
+    const [loan, installments, rateChanges, prepayments] = await Promise.all([
+      buildLoanSummary(loanRow),
+      db.queryAll<LoanInstallmentRow>(
+        "SELECT * FROM loan_installments WHERE loan_id = $1 ORDER BY installment_number ASC",
+        [id]
+      ),
+      db.queryAll(
+        "SELECT * FROM loan_rate_changes WHERE loan_id = $1 ORDER BY effective_from_installment ASC, created_at ASC",
+        [id]
+      ),
+      db.queryAll(
+        `SELECT lp.*, c.name as card_name, c.color as card_color
+         FROM loan_prepayments lp
+         LEFT JOIN cards c ON c.id = lp.card_id
+         WHERE lp.loan_id = $1
+         ORDER BY lp.payment_date DESC, lp.created_at DESC`,
+        [id]
+      ),
+    ]);
+
+    return { loan, installments, rateChanges, prepayments };
   }
 
   async function processBankStatementImport(params: {
@@ -722,6 +1115,756 @@ export function createApp(db: DbClient, options?: AppOptions) {
       return { deleted: true };
     })
 
+    // ---------------- Loans & Amortization ----------------
+    .get("/api/loans", async () => {
+      return listLoansEnriched();
+    })
+    .get("/api/loans/:id", async ({ params, set }) => {
+      const detail = await getLoanDetail(params.id);
+      if (!detail) {
+        set.status = 404;
+        return { error: "Loan not found" };
+      }
+      return detail;
+    })
+    .post(
+      "/api/loans",
+      async ({ body, set }) => {
+        const name = body.name.trim();
+        if (!name) {
+          set.status = 400;
+          return { error: "Loan name is required" };
+        }
+        const defaultCardId = normalizeCardId(body.defaultCardId);
+        if (defaultCardId && !(await cardExists(defaultCardId))) {
+          set.status = 400;
+          return { error: "Default card not found" };
+        }
+        const defaultCategoryId = await resolveLoanCategoryId(body.defaultCategoryId);
+        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId))) {
+          set.status = 400;
+          return { error: "Default category not found" };
+        }
+
+        const scheduleMode: LoanScheduleMode = body.scheduleMode ?? "generated";
+        const currency = (body.currency ?? "RON").trim().toUpperCase() || "RON";
+        const dueDay = Math.min(31, Math.max(1, Math.floor(body.dueDay ?? 1)));
+        const startDate = body.startDate;
+        const annualInterestRate = round2(Math.max(0, body.annualInterestRate ?? 0));
+        const loanType: LoanType = body.loanType ?? "personal";
+        const color = (body.color ?? "#e11d48").trim();
+        const now = new Date().toISOString();
+        const loanId = newId("loan");
+
+        let installments: ScheduleInstallment[];
+        let principal = round2(body.principal);
+        let termMonths = Math.max(1, Math.floor(body.termMonths ?? 1));
+
+        if (scheduleMode === "generated") {
+          if (!body.termMonths || body.termMonths < 1) {
+            set.status = 400;
+            return { error: "Term months must be at least 1 for auto-calculated loans" };
+          }
+          installments = generateAmortizationSchedule({
+            principal,
+            annualApr: annualInterestRate,
+            termMonths,
+            startDate,
+            dueDay,
+          });
+        } else {
+          if (!body.customInstallments || body.customInstallments.length === 0) {
+            set.status = 400;
+            return { error: "Custom schedule requires at least one installment" };
+          }
+          try {
+            const normalized = normalizeCustomSchedule(body.customInstallments, principal);
+            installments = normalized.installments;
+            termMonths = installments.length;
+            if (principal <= 0) {
+              principal = normalized.totalPrincipal;
+            }
+          } catch (err) {
+            set.status = 400;
+            return { error: err instanceof Error ? err.message : "Invalid custom schedule" };
+          }
+        }
+
+        await db.execute(
+          `INSERT INTO loans (
+            id, name, lender, loan_type, schedule_mode, principal, currency,
+            annual_interest_rate, term_months, start_date, due_day,
+            default_card_id, default_category_id, color, notes, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+          [
+            loanId,
+            name,
+            (body.lender ?? "").trim(),
+            loanType,
+            scheduleMode,
+            principal,
+            currency,
+            annualInterestRate,
+            termMonths,
+            startDate,
+            dueDay,
+            defaultCardId,
+            defaultCategoryId,
+            color,
+            (body.notes ?? "").trim(),
+            now,
+            now,
+          ]
+        );
+
+        await insertLoanInstallments(loanId, installments, now);
+        return getLoanDetail(loanId);
+      },
+      {
+        body: t.Object({
+          name: t.String({ minLength: 1 }),
+          lender: t.Optional(t.String()),
+          loanType: t.Optional(
+            t.Union([
+              t.Literal("mortgage"),
+              t.Literal("personal"),
+              t.Literal("auto"),
+              t.Literal("shopping"),
+              t.Literal("other"),
+            ])
+          ),
+          scheduleMode: t.Optional(t.Union([t.Literal("generated"), t.Literal("custom")])),
+          principal: t.Number({ minimum: 0.01 }),
+          currency: t.Optional(t.String()),
+          annualInterestRate: t.Optional(t.Number({ minimum: 0 })),
+          termMonths: t.Optional(t.Integer({ minimum: 1 })),
+          startDate: t.String({ minLength: 10 }),
+          dueDay: t.Optional(t.Integer({ minimum: 1, maximum: 31 })),
+          defaultCardId: t.Optional(t.Nullable(t.String())),
+          defaultCategoryId: t.Optional(t.Nullable(t.String())),
+          color: t.Optional(t.String({ minLength: 3 })),
+          notes: t.Optional(t.String()),
+          customInstallments: t.Optional(
+            t.Array(
+              t.Object({
+                installmentNumber: t.Optional(t.Integer({ minimum: 1 })),
+                scheduledDueDate: t.String({ minLength: 10 }),
+                delayedDueDate: t.Optional(t.Nullable(t.String())),
+                principalAmount: t.Number({ minimum: 0 }),
+                interestAmount: t.Number({ minimum: 0 }),
+                feeAmount: t.Optional(t.Number({ minimum: 0 })),
+                aprApplied: t.Optional(t.Number({ minimum: 0 })),
+                notes: t.Optional(t.String()),
+              })
+            )
+          ),
+        }),
+      }
+    )
+    .patch(
+      "/api/loans/:id",
+      async ({ params, body, set }) => {
+        const existing = await db.queryOne<LoanRow>("SELECT * FROM loans WHERE id = $1", [params.id]);
+        if (!existing) {
+          set.status = 404;
+          return { error: "Loan not found" };
+        }
+        if (body.name !== undefined && body.name.trim().length === 0) {
+          set.status = 400;
+          return { error: "Loan name cannot be empty" };
+        }
+
+        const nextCardId =
+          body.defaultCardId !== undefined
+            ? normalizeCardId(body.defaultCardId)
+            : existing.default_card_id;
+        if (nextCardId && !(await cardExists(nextCardId))) {
+          set.status = 400;
+          return { error: "Default card not found" };
+        }
+        const nextCategoryId =
+          body.defaultCategoryId !== undefined
+            ? body.defaultCategoryId
+            : existing.default_category_id;
+        if (nextCategoryId && !(await categoryExists(nextCategoryId))) {
+          set.status = 400;
+          return { error: "Default category not found" };
+        }
+
+        const now = new Date().toISOString();
+        const nextDueDay =
+          body.dueDay !== undefined
+            ? Math.min(31, Math.max(1, Math.floor(body.dueDay)))
+            : existing.due_day;
+        let nextTermMonths = existing.term_months;
+
+        if (body.customInstallments && existing.schedule_mode === "custom") {
+          const allInsts = await db.queryAll<LoanInstallmentRow>(
+            "SELECT * FROM loan_installments WHERE loan_id = $1 ORDER BY installment_number ASC",
+            [params.id]
+          );
+          const paid = allInsts.filter((r) => r.status === "paid");
+          const maxPaidNum = paid.reduce(
+            (m, r) => Math.max(m, Number(r.installment_number)),
+            0
+          );
+          const paidPrincipal = paid.reduce((s, r) => s + Number(r.principal_amount), 0);
+          const remainingInit = round2(Math.max(0, Number(existing.principal) - paidPrincipal));
+          try {
+            const normalized = normalizeCustomSchedule(
+              body.customInstallments,
+              existing.principal,
+              maxPaidNum + 1,
+              remainingInit > 0 ? remainingInit : undefined
+            );
+            await db.execute(
+              "DELETE FROM loan_installments WHERE loan_id = $1 AND status != 'paid'",
+              [params.id]
+            );
+            await insertLoanInstallments(params.id, normalized.installments, now);
+            nextTermMonths = paid.length + normalized.installments.length;
+          } catch (err) {
+            set.status = 400;
+            return { error: err instanceof Error ? err.message : "Invalid custom schedule" };
+          }
+        } else if (body.dueDay !== undefined && nextDueDay !== existing.due_day) {
+          const unpaid = await db.queryAll<LoanInstallmentRow>(
+            "SELECT * FROM loan_installments WHERE loan_id = $1 AND status != 'paid' ORDER BY installment_number ASC",
+            [params.id]
+          );
+          for (const inst of unpaid) {
+            const newScheduled = computeDueDate(
+              existing.start_date,
+              Number(inst.installment_number) - 1,
+              nextDueDay
+            );
+            const newEffective = inst.delayed_due_date ?? newScheduled;
+            await db.execute(
+              "UPDATE loan_installments SET scheduled_due_date = $1, effective_due_date = $2, updated_at = $3 WHERE id = $4",
+              [newScheduled, newEffective, now, inst.id]
+            );
+          }
+        }
+
+        await db.execute(
+          `UPDATE loans SET
+            name = $1, lender = $2, loan_type = $3, due_day = $4,
+            default_card_id = $5, default_category_id = $6, color = $7, notes = $8,
+            term_months = $9, updated_at = $10
+           WHERE id = $11`,
+          [
+            body.name?.trim() ?? existing.name,
+            body.lender !== undefined ? body.lender.trim() : existing.lender,
+            body.loanType ?? existing.loan_type,
+            nextDueDay,
+            nextCardId,
+            nextCategoryId,
+            body.color?.trim() ?? existing.color,
+            body.notes !== undefined ? body.notes.trim() : existing.notes,
+            nextTermMonths,
+            now,
+            params.id,
+          ]
+        );
+
+        return getLoanDetail(params.id);
+      },
+      {
+        body: t.Object({
+          name: t.Optional(t.String({ minLength: 1 })),
+          lender: t.Optional(t.String()),
+          loanType: t.Optional(
+            t.Union([
+              t.Literal("mortgage"),
+              t.Literal("personal"),
+              t.Literal("auto"),
+              t.Literal("shopping"),
+              t.Literal("other"),
+            ])
+          ),
+          dueDay: t.Optional(t.Integer({ minimum: 1, maximum: 31 })),
+          defaultCardId: t.Optional(t.Nullable(t.String())),
+          defaultCategoryId: t.Optional(t.Nullable(t.String())),
+          color: t.Optional(t.String({ minLength: 3 })),
+          notes: t.Optional(t.String()),
+          customInstallments: t.Optional(
+            t.Array(
+              t.Object({
+                installmentNumber: t.Optional(t.Integer({ minimum: 1 })),
+                scheduledDueDate: t.String({ minLength: 10 }),
+                delayedDueDate: t.Optional(t.Nullable(t.String())),
+                principalAmount: t.Number({ minimum: 0 }),
+                interestAmount: t.Number({ minimum: 0 }),
+                feeAmount: t.Optional(t.Number({ minimum: 0 })),
+                aprApplied: t.Optional(t.Number({ minimum: 0 })),
+                notes: t.Optional(t.String()),
+              })
+            )
+          ),
+        }),
+      }
+    )
+    .delete("/api/loans/:id", async ({ params }) => {
+      await db.execute(
+        "UPDATE transactions SET loan_id = NULL, loan_installment_id = NULL, loan_prepayment_id = NULL WHERE loan_id = $1",
+        [params.id]
+      );
+      await db.execute("DELETE FROM loans WHERE id = $1", [params.id]);
+      return { deleted: true };
+    })
+    .post(
+      "/api/loans/:id/rate-change",
+      async ({ params, body, set }) => {
+        const loan = await db.queryOne<LoanRow>("SELECT * FROM loans WHERE id = $1", [params.id]);
+        if (!loan) {
+          set.status = 404;
+          return { error: "Loan not found" };
+        }
+        if (loan.schedule_mode !== "generated") {
+          set.status = 400;
+          return { error: "APR recalculation is only available for auto-calculated loans" };
+        }
+
+        const rows = await db.queryAll<LoanInstallmentRow>(
+          "SELECT * FROM loan_installments WHERE loan_id = $1 ORDER BY installment_number ASC",
+          [params.id]
+        );
+        const unpaid = rows.filter((r) => r.status !== "paid");
+        if (unpaid.length === 0) {
+          set.status = 400;
+          return { error: "No unpaid installments remaining to update" };
+        }
+
+        let effectiveFromInstallment = body.effectiveFromInstallment;
+        if (!effectiveFromInstallment && body.effectiveDate) {
+          const match = unpaid.find((r) => r.effective_due_date >= body.effectiveDate!);
+          effectiveFromInstallment = match?.installment_number;
+        }
+        if (!effectiveFromInstallment) {
+          effectiveFromInstallment = unpaid[0].installment_number;
+        }
+
+        let recalculated: ReturnType<typeof recalculateForAprChange>;
+        try {
+          recalculated = recalculateForAprChange({
+            installments: toScheduleInstallments(rows),
+            loanPrincipal: Number(loan.principal),
+            startDate: loan.start_date,
+            dueDay: loan.due_day,
+            effectiveFromInstallment,
+            newApr: round2(body.newApr),
+          });
+        } catch (err) {
+          set.status = 400;
+          return { error: err instanceof Error ? err.message : "Failed to recalculate APR" };
+        }
+
+        const now = new Date().toISOString();
+        for (const inst of recalculated.recalculatedInstallments) {
+          if (inst.id) {
+            await db.execute(
+              `UPDATE loan_installments SET
+                principal_amount = $1, interest_amount = $2, fee_amount = $3, total_amount = $4,
+                remaining_balance = $5, apr_applied = $6, updated_at = $7
+               WHERE id = $8`,
+              [
+                round2(inst.principalAmount),
+                round2(inst.interestAmount),
+                round2(inst.feeAmount),
+                round2(inst.totalAmount),
+                round2(inst.remainingBalance),
+                round2(inst.aprApplied),
+                now,
+                inst.id,
+              ]
+            );
+          }
+        }
+
+        await db.execute(
+          `INSERT INTO loan_rate_changes (
+            id, loan_id, effective_from_installment, effective_date, previous_apr, new_apr, notes, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [
+            newId("lrc"),
+            loan.id,
+            effectiveFromInstallment,
+            recalculated.effectiveDate,
+            round2(recalculated.previousApr),
+            round2(body.newApr),
+            (body.notes ?? "").trim(),
+            now,
+          ]
+        );
+
+        await db.execute(
+          "UPDATE loans SET annual_interest_rate = $1, updated_at = $2 WHERE id = $3",
+          [round2(body.newApr), now, loan.id]
+        );
+
+        return getLoanDetail(loan.id);
+      },
+      {
+        body: t.Object({
+          newApr: t.Number({ minimum: 0 }),
+          effectiveFromInstallment: t.Optional(t.Integer({ minimum: 1 })),
+          effectiveDate: t.Optional(t.String()),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/loans/:id/prepay",
+      async ({ params, body, set }) => {
+        const loan = await db.queryOne<LoanRow>("SELECT * FROM loans WHERE id = $1", [params.id]);
+        if (!loan) {
+          set.status = 404;
+          return { error: "Loan not found" };
+        }
+
+        const rows = await db.queryAll<LoanInstallmentRow>(
+          "SELECT * FROM loan_installments WHERE loan_id = $1 ORDER BY installment_number ASC",
+          [params.id]
+        );
+        const strategy: PrepaymentStrategy = body.strategy ?? "reduce_term";
+
+        let result: ReturnType<typeof recalculateForPrepayment>;
+        try {
+          result = recalculateForPrepayment({
+            scheduleMode: loan.schedule_mode,
+            installments: toScheduleInstallments(rows),
+            prepaymentAmount: round2(body.amount),
+            strategy,
+            startDate: loan.start_date,
+            dueDay: loan.due_day,
+            currentApr: Number(loan.annual_interest_rate),
+          });
+        } catch (err) {
+          set.status = 400;
+          return { error: err instanceof Error ? err.message : "Prepayment failed" };
+        }
+
+        if (body.previewOnly) {
+          return {
+            preview: {
+              remainingPrincipalBefore: result.remainingPrincipalBefore,
+              newRemainingPrincipal: result.newRemainingPrincipal,
+              monthsSaved: result.monthsSaved,
+              interestSaved: result.interestSaved,
+              previousMonthlyPayment: result.previousMonthlyPayment,
+              newMonthlyPayment: result.newMonthlyPayment,
+              remainingInstallmentsAfter: result.updatedUnpaidInstallments.length,
+            },
+          };
+        }
+
+        const cardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : loan.default_card_id;
+        if (cardId && !(await cardExists(cardId))) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+        const categoryId =
+          body.categoryId !== undefined
+            ? body.categoryId
+            : await resolveLoanCategoryId(loan.default_category_id);
+
+        const now = new Date().toISOString();
+        const paymentDate = body.paymentDate || now.slice(0, 10);
+        const prepayAmount = round2(body.amount);
+        const feeAmount = round2(body.feeAmount ?? 0);
+
+        for (const removedId of result.removedInstallmentIds) {
+          await db.execute("DELETE FROM loan_installments WHERE id = $1", [removedId]);
+        }
+        for (const inst of result.updatedUnpaidInstallments) {
+          if (inst.id) {
+            await db.execute(
+              `UPDATE loan_installments SET
+                principal_amount = $1, interest_amount = $2, fee_amount = $3, total_amount = $4,
+                remaining_balance = $5, apr_applied = $6, updated_at = $7
+               WHERE id = $8`,
+              [
+                round2(inst.principalAmount),
+                round2(inst.interestAmount),
+                round2(inst.feeAmount),
+                round2(inst.totalAmount),
+                round2(inst.remainingBalance),
+                round2(inst.aprApplied),
+                now,
+                inst.id,
+              ]
+            );
+          }
+        }
+
+        const prepayId = newId("lp");
+        const txId = newId("tx");
+        const { amountRon, exchangeRate } = await normalizeToRon(db, prepayAmount, loan.currency);
+        const commissionRon = round2(feeAmount * exchangeRate);
+        const totalRon = computeTotalRon("expense", amountRon, commissionRon);
+        const description = `${loan.name} — Advance Repayment (${
+          strategy === "reduce_term" ? "Reduce Term" : "Reduce Installment"
+        })`;
+
+        await db.execute(
+          `INSERT INTO transactions (
+            id, type, date, description, merchant, category_id, card_id,
+            original_amount, original_currency, amount_ron, exchange_rate,
+            commission_ron, total_ron, source, reconciliation_status,
+            receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
+            notes, created_at, updated_at
+          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'manual', 'unmatched', NULL, NULL, $13, NULL, $14, $15, $16, $17)`,
+          [
+            txId,
+            paymentDate,
+            description,
+            loan.lender,
+            categoryId,
+            cardId,
+            prepayAmount,
+            loan.currency,
+            amountRon,
+            exchangeRate,
+            commissionRon,
+            totalRon,
+            loan.id,
+            prepayId,
+            (body.notes ?? "").trim(),
+            now,
+            now,
+          ]
+        );
+
+        await db.execute(
+          `INSERT INTO loan_prepayments (
+            id, loan_id, payment_date, amount, fee_amount, strategy,
+            months_saved, interest_saved, card_id, transaction_id, notes, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          [
+            prepayId,
+            loan.id,
+            paymentDate,
+            prepayAmount,
+            feeAmount,
+            strategy,
+            result.monthsSaved,
+            result.interestSaved,
+            cardId,
+            txId,
+            (body.notes ?? "").trim(),
+            now,
+          ]
+        );
+
+        await db.execute(
+          "UPDATE loans SET term_months = $1, updated_at = $2 WHERE id = $3",
+          [
+            result.paidInstallments.length + result.updatedUnpaidInstallments.length,
+            now,
+            loan.id,
+          ]
+        );
+
+        const detail = await getLoanDetail(loan.id);
+        return {
+          ...detail,
+          prepayment: await db.queryOne("SELECT * FROM loan_prepayments WHERE id = $1", [prepayId]),
+          transaction: await getTransactionById(txId),
+        };
+      },
+      {
+        body: t.Object({
+          amount: t.Number({ minimum: 0.01 }),
+          feeAmount: t.Optional(t.Number({ minimum: 0 })),
+          paymentDate: t.Optional(t.String()),
+          strategy: t.Optional(t.Union([t.Literal("reduce_term"), t.Literal("reduce_installment")])),
+          cardId: t.Optional(t.Nullable(t.String())),
+          categoryId: t.Optional(t.Nullable(t.String())),
+          previewOnly: t.Optional(t.Boolean()),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/loans/:id/installments/:installmentId/delay",
+      async ({ params, body, set }) => {
+        const inst = await db.queryOne<LoanInstallmentRow>(
+          "SELECT * FROM loan_installments WHERE id = $1 AND loan_id = $2",
+          [params.installmentId, params.id]
+        );
+        if (!inst) {
+          set.status = 404;
+          return { error: "Installment not found" };
+        }
+        if (inst.status === "paid") {
+          set.status = 400;
+          return { error: "Cannot delay an installment that is already paid" };
+        }
+
+        const now = new Date().toISOString();
+        const trimmedDelay = body.delayedDueDate ? body.delayedDueDate.trim() : "";
+        if (trimmedDelay && !/^\d{4}-\d{2}-\d{2}$/.test(trimmedDelay)) {
+          set.status = 400;
+          return { error: "Invalid delayed due date (expected YYYY-MM-DD)" };
+        }
+
+        const delayedDueDate = trimmedDelay || null;
+        const effectiveDueDate = delayedDueDate ?? inst.scheduled_due_date;
+        const nextStatus = delayedDueDate ? "delayed" : "scheduled";
+        const nextNotes = body.notes !== undefined ? body.notes.trim() : inst.notes;
+
+        await db.execute(
+          `UPDATE loan_installments SET
+            delayed_due_date = $1, effective_due_date = $2, status = $3, notes = $4, updated_at = $5
+           WHERE id = $6`,
+          [delayedDueDate, effectiveDueDate, nextStatus, nextNotes, now, inst.id]
+        );
+
+        return getLoanDetail(params.id);
+      },
+      {
+        body: t.Object({
+          delayedDueDate: t.Nullable(t.String()),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/loans/:id/installments/:installmentId/pay",
+      async ({ params, body, set }) => {
+        const loan = await db.queryOne<LoanRow>("SELECT * FROM loans WHERE id = $1", [params.id]);
+        if (!loan) {
+          set.status = 404;
+          return { error: "Loan not found" };
+        }
+        const inst = await db.queryOne<LoanInstallmentRow>(
+          "SELECT * FROM loan_installments WHERE id = $1 AND loan_id = $2",
+          [params.installmentId, params.id]
+        );
+        if (!inst) {
+          set.status = 404;
+          return { error: "Installment not found" };
+        }
+        if (inst.status === "paid") {
+          set.status = 400;
+          return { error: "Installment is already paid" };
+        }
+
+        const cardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : loan.default_card_id;
+        if (cardId && !(await cardExists(cardId))) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+        const categoryId =
+          body.categoryId !== undefined
+            ? body.categoryId
+            : await resolveLoanCategoryId(loan.default_category_id);
+
+        const now = new Date().toISOString();
+        const paidDate = body.paidDate?.trim() || inst.effective_due_date;
+        const originalAmount = round2(Number(inst.principal_amount) + Number(inst.interest_amount));
+        const { amountRon, exchangeRate } = await normalizeToRon(
+          db,
+          originalAmount,
+          loan.currency,
+          body.amountRon,
+          body.exchangeRate
+        );
+        const defaultFeeRon = round2(Number(inst.fee_amount) * exchangeRate);
+        const commissionRon =
+          body.commissionRon !== undefined ? round2(body.commissionRon) : defaultFeeRon;
+        const totalRon = computeTotalRon("expense", amountRon, commissionRon);
+        const txId = newId("tx");
+
+        await db.execute(
+          `INSERT INTO transactions (
+            id, type, date, description, merchant, category_id, card_id,
+            original_amount, original_currency, amount_ron, exchange_rate,
+            commission_ron, total_ron, source, reconciliation_status,
+            receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
+            notes, created_at, updated_at
+          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'manual', 'unmatched', NULL, NULL, $13, $14, NULL, $15, $16, $17)`,
+          [
+            txId,
+            paidDate,
+            `${loan.name} — Installment #${inst.installment_number}`,
+            loan.lender,
+            categoryId,
+            cardId,
+            originalAmount,
+            loan.currency,
+            amountRon,
+            exchangeRate,
+            commissionRon,
+            totalRon,
+            loan.id,
+            inst.id,
+            (body.notes ?? inst.notes ?? "").trim(),
+            now,
+            now,
+          ]
+        );
+
+        await db.execute(
+          `UPDATE loan_installments SET
+            status = 'paid', paid_date = $1, transaction_id = $2, updated_at = $3
+           WHERE id = $4`,
+          [paidDate, txId, now, inst.id]
+        );
+
+        return {
+          ...(await getLoanDetail(loan.id)),
+          transaction: await getTransactionById(txId),
+        };
+      },
+      {
+        body: t.Object({
+          paidDate: t.Optional(t.String()),
+          cardId: t.Optional(t.Nullable(t.String())),
+          categoryId: t.Optional(t.Nullable(t.String())),
+          amountRon: t.Optional(t.Number({ minimum: 0 })),
+          exchangeRate: t.Optional(t.Number({ minimum: 0 })),
+          commissionRon: t.Optional(t.Number({ minimum: 0 })),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post("/api/loans/:id/installments/:installmentId/unpay", async ({ params, set }) => {
+      const inst = await db.queryOne<LoanInstallmentRow>(
+        "SELECT * FROM loan_installments WHERE id = $1 AND loan_id = $2",
+        [params.installmentId, params.id]
+      );
+      if (!inst) {
+        set.status = 404;
+        return { error: "Installment not found" };
+      }
+      if (inst.status !== "paid") {
+        set.status = 400;
+        return { error: "Installment is not paid" };
+      }
+
+      if (inst.transaction_id) {
+        await db.execute(
+          "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
+          [inst.transaction_id]
+        );
+        await db.execute("DELETE FROM transactions WHERE id = $1", [inst.transaction_id]);
+      }
+
+      const now = new Date().toISOString();
+      const revertedStatus = inst.delayed_due_date ? "delayed" : "scheduled";
+      await db.execute(
+        `UPDATE loan_installments SET
+          status = $1, paid_date = NULL, transaction_id = NULL, updated_at = $2
+         WHERE id = $3`,
+        [revertedStatus, now, inst.id]
+      );
+
+      return getLoanDetail(params.id);
+    })
+
     // ---------------- Transactions ----------------
     .get("/api/transactions", async ({ query }) => {
       const clauses: string[] = [];
@@ -767,8 +1910,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
       }
 
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      const includePlanned = query.includePlanned !== "false" && query.status !== "matched";
+      const cte = includePlanned ? TIMELINE_LEDGER_CTE : TRANSACTION_LEDGER_CTE;
       return db.queryAll(
-        `${TRANSACTION_LEDGER_CTE}
+        `${cte}
          SELECT t.*,
                 c.name as category_name,
                 c.color as category_color,
@@ -980,6 +2125,22 @@ export function createApp(db: DbClient, options?: AppOptions) {
       }
     )
     .delete("/api/transactions/:id", async ({ params }) => {
+      const tx = await db.queryOne<{ loan_installment_id: string | null }>(
+        "SELECT loan_installment_id FROM transactions WHERE id = $1",
+        [params.id]
+      );
+      if (tx?.loan_installment_id) {
+        const now = new Date().toISOString();
+        await db.execute(
+          `UPDATE loan_installments SET
+            status = CASE WHEN delayed_due_date IS NOT NULL THEN 'delayed' ELSE 'scheduled' END,
+            paid_date = NULL,
+            transaction_id = NULL,
+            updated_at = $1
+           WHERE id = $2`,
+          [now, tx.loan_installment_id]
+        );
+      }
       await db.execute(
         "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
         [params.id]
@@ -1796,14 +2957,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
         tx_count: number;
         unmatched_tx_count: number;
       }>(
-        `SELECT
+        `${OVERVIEW_FLOWS_CTE}
+         SELECT
           COALESCE(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END), 0) as income_ron,
           COALESCE(SUM(CASE WHEN type = 'expense' THEN amount_ron ELSE 0 END), 0) as expense_principal_ron,
           COALESCE(SUM(commission_ron), 0) as commissions_ron,
           COALESCE(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END), 0) as expenses_total_ron,
           CAST(COUNT(*) AS INTEGER) as tx_count,
-          CAST(COALESCE(SUM(CASE WHEN reconciliation_status = 'unmatched' THEN 1 ELSE 0 END), 0) AS INTEGER) as unmatched_tx_count
-         FROM transactions
+          CAST(COALESCE(SUM(CASE WHEN is_planned = 0 AND reconciliation_status = 'unmatched' THEN 1 ELSE 0 END), 0) AS INTEGER) as unmatched_tx_count
+         FROM timeline_flows
          WHERE date LIKE $1`,
         [monthLike]
       ))!;
@@ -1822,12 +2984,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
       ))!;
 
       const categoryBreakdown = await db.queryAll(
-        `SELECT c.id, c.name, c.color, c.monthly_limit_ron as "limitRon",
+        `${OVERVIEW_FLOWS_CTE}
+         SELECT c.id, c.name, c.color, c.monthly_limit_ron as "limitRon",
                 COALESCE(SUM(t.total_ron), 0) as "spentRon",
                 COALESCE(SUM(t.commission_ron), 0) as "commissionsRon",
                 CAST(COUNT(t.id) AS INTEGER) as "txCount"
          FROM categories c
-         LEFT JOIN transactions t ON t.category_id = c.id AND t.type = 'expense' AND t.date LIKE $1
+         LEFT JOIN timeline_flows t ON t.category_id = c.id AND t.type = 'expense' AND t.date LIKE $1
          WHERE c.type = 'expense'
          GROUP BY c.id, c.name, c.color, c.monthly_limit_ron
          ORDER BY "spentRon" DESC, c.name ASC`,
@@ -1840,11 +3003,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
         expense_ron: number;
         commission_ron: number;
       }>(
-        `SELECT date,
+        `${OVERVIEW_FLOWS_CTE}
+         SELECT date,
                 COALESCE(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END), 0) as income_ron,
                 COALESCE(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END), 0) as expense_ron,
                 COALESCE(SUM(commission_ron), 0) as commission_ron
-         FROM transactions
+         FROM timeline_flows
          WHERE date LIKE $1
          GROUP BY date`,
         [monthLike]
@@ -1869,11 +3033,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
             expense_ron: number;
             commission_ron: number;
           }>(
-            `SELECT
+            `${OVERVIEW_FLOWS_CTE}
+             SELECT
               COALESCE(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END), 0) as income_ron,
               COALESCE(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END), 0) as expense_ron,
               COALESCE(SUM(commission_ron), 0) as commission_ron
-             FROM transactions
+             FROM timeline_flows
              WHERE date LIKE $1`,
             [`${m}%`]
           ))!;
@@ -1890,13 +3055,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
       );
 
       const currencyBreakdown = await db.queryAll(
-        `SELECT original_currency as currency,
+        `${OVERVIEW_FLOWS_CTE}
+         SELECT original_currency as currency,
                 CAST(ROUND(CAST(SUM(original_amount) AS NUMERIC), 2) AS DOUBLE PRECISION) as "originalTotal",
                 CAST(ROUND(CAST(SUM(amount_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as "amountRon",
                 CAST(ROUND(CAST(SUM(commission_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as "commissionRon",
                 CAST(ROUND(CAST(SUM(total_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as "totalRon",
                 CAST(COUNT(*) AS INTEGER) as "txCount"
-         FROM transactions
+         FROM timeline_flows
          WHERE type = 'expense' AND date LIKE $1
          GROUP BY original_currency
          ORDER BY "totalRon" DESC`,
@@ -1919,16 +3085,52 @@ export function createApp(db: DbClient, options?: AppOptions) {
       );
 
       const topMerchants = await db.queryAll(
-        `SELECT MIN(CASE WHEN TRIM(merchant) != '' THEN merchant ELSE description END) as name,
+        `${OVERVIEW_FLOWS_CTE}
+         SELECT MIN(CASE WHEN TRIM(merchant) != '' THEN merchant ELSE description END) as name,
                 CAST(ROUND(CAST(SUM(total_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as "totalRon",
                 CAST(COUNT(*) AS INTEGER) as "txCount"
-         FROM transactions
+         FROM timeline_flows
          WHERE type = 'expense' AND date LIKE $1
          GROUP BY LOWER(CASE WHEN TRIM(merchant) != '' THEN merchant ELSE description END)
          ORDER BY "totalRon" DESC
          LIMIT 8`,
         [monthLike]
       );
+
+      const loansOverview = (await db.queryOne<{
+        loan_count: number;
+        total_remaining_ron: number;
+        monthly_due_ron: number;
+        delayed_count: number;
+      }>(
+        `SELECT
+          (SELECT CAST(COUNT(*) AS INTEGER) FROM loans) as loan_count,
+          COALESCE((
+            SELECT CAST(ROUND(CAST(SUM(li.principal_amount * COALESCE(fx.rate_to_ron, 1)) AS NUMERIC), 2) AS DOUBLE PRECISION)
+            FROM loan_installments li
+            JOIN loans l ON l.id = li.loan_id
+            LEFT JOIN fx_rates fx ON fx.currency = l.currency
+            WHERE li.status != 'paid'
+          ), 0) as total_remaining_ron,
+          COALESCE((
+            SELECT CAST(ROUND(CAST(SUM(li.total_amount * COALESCE(fx.rate_to_ron, 1)) AS NUMERIC), 2) AS DOUBLE PRECISION)
+            FROM loan_installments li
+            JOIN loans l ON l.id = li.loan_id
+            LEFT JOIN fx_rates fx ON fx.currency = l.currency
+            WHERE li.status != 'paid' AND li.effective_due_date LIKE $1
+          ), 0) as monthly_due_ron,
+          COALESCE((
+            SELECT CAST(COUNT(*) AS INTEGER) FROM loan_installments WHERE status = 'delayed'
+          ), 0) as delayed_count`,
+        [monthLike]
+      ))!;
+
+      const loansSummary = {
+        loanCount: Number(loansOverview.loan_count) || 0,
+        totalRemainingRon: round2(Number(loansOverview.total_remaining_ron) || 0),
+        monthlyInstallmentsDueRon: round2(Number(loansOverview.monthly_due_ron) || 0),
+        delayedCount: Number(loansOverview.delayed_count) || 0,
+      };
 
       const netRon = round2(summaryRow.income_ron - summaryRow.expenses_total_ron);
       const savingsRate =
@@ -2006,6 +3208,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           receiptItemsCount: receiptStats.items_count,
         },
         cardsSummary,
+        loansSummary,
         categoryBreakdown,
         dailySeries,
         monthlySeries,

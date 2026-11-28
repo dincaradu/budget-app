@@ -98,7 +98,136 @@ export interface Transaction {
   receipt_id: string | null;
   receipt_item_count?: number;
   bank_entry_id: string | null;
+  loan_id?: string | null;
+  loan_installment_id?: string | null;
+  loan_prepayment_id?: string | null;
+  is_planned?: number | boolean;
+  loan_installment_status?: "scheduled" | "delayed" | "paid" | null;
+  loan_scheduled_due_date?: string | null;
+  loan_installment_number?: number | null;
   notes: string;
+}
+
+export type LoanType = "mortgage" | "personal" | "auto" | "shopping" | "other";
+export type LoanScheduleMode = "generated" | "custom";
+export type PrepaymentStrategy = "reduce_term" | "reduce_installment";
+
+export interface CustomInstallmentInput {
+  installmentNumber?: number;
+  scheduledDueDate: string;
+  delayedDueDate?: string | null;
+  principalAmount: number;
+  interestAmount: number;
+  feeAmount?: number;
+  aprApplied?: number;
+  notes?: string;
+}
+
+export interface LoanInstallment {
+  id: string;
+  loan_id: string;
+  installment_number: number;
+  scheduled_due_date: string;
+  delayed_due_date: string | null;
+  effective_due_date: string;
+  principal_amount: number;
+  interest_amount: number;
+  fee_amount: number;
+  total_amount: number;
+  remaining_balance: number;
+  apr_applied: number;
+  status: "scheduled" | "delayed" | "paid";
+  paid_date: string | null;
+  transaction_id: string | null;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LoanRateChange {
+  id: string;
+  loan_id: string;
+  effective_from_installment: number;
+  effective_date: string;
+  previous_apr: number;
+  new_apr: number;
+  notes: string;
+  created_at: string;
+}
+
+export interface LoanPrepayment {
+  id: string;
+  loan_id: string;
+  payment_date: string;
+  amount: number;
+  fee_amount: number;
+  strategy: PrepaymentStrategy;
+  months_saved: number;
+  interest_saved: number;
+  card_id: string | null;
+  card_name?: string | null;
+  card_color?: string | null;
+  transaction_id: string | null;
+  notes: string;
+  created_at: string;
+}
+
+export interface Loan {
+  id: string;
+  name: string;
+  lender: string;
+  loan_type: LoanType;
+  schedule_mode: LoanScheduleMode;
+  principal: number;
+  currency: string;
+  annual_interest_rate: number;
+  current_apr: number;
+  term_months: number;
+  start_date: string;
+  due_day: number;
+  default_card_id: string | null;
+  default_card_name?: string | null;
+  default_card_color?: string | null;
+  default_category_id: string | null;
+  default_category_name?: string | null;
+  default_category_color?: string | null;
+  color: string;
+  notes: string;
+  fx_rate_to_ron: number;
+  principal_ron: number;
+  remaining_principal: number;
+  remaining_principal_ron: number;
+  total_paid_principal: number;
+  total_prepaid_amount: number;
+  total_paid_interest: number;
+  total_paid_fees: number;
+  total_paid_amount: number;
+  total_remaining_interest: number;
+  total_remaining_fees: number;
+  paid_installments_count: number;
+  remaining_installments_count: number;
+  total_installments_count: number;
+  delayed_installments_count: number;
+  next_installment: LoanInstallment | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LoanDetail {
+  loan: Loan;
+  installments: LoanInstallment[];
+  rateChanges: LoanRateChange[];
+  prepayments: LoanPrepayment[];
+}
+
+export interface PrepaymentPreview {
+  remainingPrincipalBefore: number;
+  newRemainingPrincipal: number;
+  monthsSaved: number;
+  interestSaved: number;
+  previousMonthlyPayment: number;
+  newMonthlyPayment: number;
+  remainingInstallmentsAfter: number;
 }
 
 export interface MatchSuggestion {
@@ -200,6 +329,12 @@ export interface OverviewReport {
     totalBalanceRon: number;
     debitBalanceRon: number;
     creditBalanceRon: number;
+  };
+  loansSummary?: {
+    loanCount: number;
+    totalRemainingRon: number;
+    monthlyInstallmentsDueRon: number;
+    delayedCount: number;
   };
   categoryBreakdown: Array<{
     id: string;

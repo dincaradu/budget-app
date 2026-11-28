@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ArrowLeftRight,
+  Banknote,
   BarChart3,
   CreditCard,
   Landmark,
@@ -12,6 +13,7 @@ import { api } from "./api";
 import { BankReconciliationTab } from "./components/BankReconciliationTab";
 import { BudgetsSettingsTab } from "./components/BudgetsSettingsTab";
 import { CardsTab } from "./components/CardsTab";
+import { LoansTab } from "./components/LoansTab";
 import { OverviewTab } from "./components/OverviewTab";
 import { ReceiptsTab } from "./components/ReceiptsTab";
 import { ThemeSelector } from "./components/ThemeSelector";
@@ -30,6 +32,7 @@ import type {
   CardTransfer,
   Category,
   FxRate,
+  Loan,
   OverviewReport,
   Receipt as ReceiptType,
   SettingsStatus,
@@ -44,10 +47,12 @@ export function App() {
     navigateToTab,
     setMonth,
     setReceiptId,
+    setLoanId,
     setTransactionFilters,
     setBankStatus,
     hrefForTab,
     hrefForReceipt,
+    hrefForLoan,
   } = useAppRoute();
   const tab = route.tab;
   const month = route.month;
@@ -56,6 +61,7 @@ export function App() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [cards, setCards] = useState<Card[]>([]);
   const [cardTransfers, setCardTransfers] = useState<CardTransfer[]>([]);
+  const [loans, setLoans] = useState<Loan[]>([]);
   const [fxRates, setFxRates] = useState<FxRate[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [allUnmatchedTx, setAllUnmatchedTx] = useState<Transaction[]>([]);
@@ -66,15 +72,16 @@ export function App() {
   const [settings, setSettings] = useState<SettingsStatus | null>(null);
 
   const refreshAll = useCallback(async () => {
-    const [ov, cats, cardList, transfers, rates, txs, unmatchedTxs, bank, imports, rcps, st] =
+    const [ov, cats, cardList, transfers, loanList, rates, txs, unmatchedTxs, bank, imports, rcps, st] =
       await Promise.all([
         api.getOverview(month),
         api.getCategories(),
         api.getCards(),
         api.getCardTransfers(),
+        api.getLoans(),
         api.getFxRates(),
         api.getTransactions({ month }),
-        api.getTransactions({ status: "unmatched" }),
+        api.getTransactions({ status: "unmatched", includePlanned: "false" }),
         api.getBankEntries("all"),
         api.getBankImports(),
         api.getReceipts(),
@@ -84,6 +91,7 @@ export function App() {
     setCategories(cats);
     setCards(cardList);
     setCardTransfers(transfers);
+    setLoans(loanList);
     setFxRates(rates);
     setTransactions(txs);
     setAllUnmatchedTx(unmatchedTxs);
@@ -99,11 +107,13 @@ export function App() {
   }, [refreshAll]);
 
   const unmatchedBankCount = bankEntries.filter((b) => b.status === "unmatched").length;
+  const activeLoansCount = loans.filter((l) => l.remaining_installments_count > 0).length;
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof BarChart3; badge?: number }> = [
     { id: "overview", label: "Charts & Reports", icon: BarChart3 },
     { id: "transactions", label: "Income & Expenses", icon: ArrowLeftRight },
     { id: "cards", label: "Cards", icon: CreditCard, badge: cards.length || undefined },
+    { id: "loans", label: "Loans", icon: Banknote, badge: activeLoansCount || undefined },
     { id: "bank", label: "Bank Matching", icon: Landmark, badge: unmatchedBankCount },
     { id: "receipts", label: "Receipts & Items", icon: Receipt },
     { id: "settings", label: "Budgets & AI", icon: Settings },
@@ -190,8 +200,13 @@ export function App() {
           <OverviewTab
             report={report}
             cards={cards}
+            loans={loans}
             hrefForTab={hrefForTab}
+            hrefForLoan={hrefForLoan}
             onNavigate={navigateToTab}
+            onOpenLoan={(id) =>
+              navigate({ ...createDefaultRoute("loans", month), loanId: id })
+            }
           />
         )}
         {tab === "transactions" && (
@@ -201,6 +216,7 @@ export function App() {
             categories={categories}
             cards={cards}
             fxRates={fxRates}
+            loans={loans}
             filterType={route.txType}
             filterStatus={route.txStatus}
             filterCardId={route.txCardId}
@@ -209,6 +225,10 @@ export function App() {
             hrefForReceipt={hrefForReceipt}
             onOpenReceipt={(id) =>
               navigate({ ...createDefaultRoute("receipts", month), receiptId: id })
+            }
+            hrefForLoan={hrefForLoan}
+            onOpenLoan={(id) =>
+              navigate({ ...createDefaultRoute("loans", month), loanId: id })
             }
             onChanged={refreshAll}
           />
@@ -220,6 +240,19 @@ export function App() {
             onViewCardTransactions={(cardId) =>
               navigate({ ...createDefaultRoute("transactions", month), txCardId: cardId })
             }
+            onChanged={refreshAll}
+          />
+        )}
+        {tab === "loans" && (
+          <LoansTab
+            month={month}
+            loans={loans}
+            cards={cards}
+            categories={categories}
+            fxRates={fxRates}
+            selectedLoanId={route.loanId}
+            hrefForLoan={hrefForLoan}
+            onSelectLoan={setLoanId}
             onChanged={refreshAll}
           />
         )}

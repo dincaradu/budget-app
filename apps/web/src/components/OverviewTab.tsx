@@ -1,6 +1,7 @@
 import {
   ArrowDownRight,
   ArrowUpRight,
+  Banknote,
   CreditCard,
   Landmark,
   Percent,
@@ -9,7 +10,7 @@ import {
 } from "lucide-react";
 import { formatRon } from "../api";
 import { isPlainLeftClick, type TabId } from "../router";
-import type { Card, OverviewReport } from "../types";
+import type { Card, Loan, OverviewReport } from "../types";
 import {
   CategoryDonutChart,
   DailySpendingTrendChart,
@@ -19,13 +20,19 @@ import {
 export function OverviewTab({
   report,
   cards,
+  loans,
   hrefForTab,
+  hrefForLoan,
   onNavigate,
+  onOpenLoan,
 }: {
   report: OverviewReport | null;
   cards: Card[];
+  loans: Loan[];
   hrefForTab: (tab: TabId) => string;
+  hrefForLoan: (loanId: string) => string;
   onNavigate: (tab: TabId) => void;
+  onOpenLoan: (loanId: string) => void;
 }) {
   if (!report) {
     return <div className="py-16 text-center text-slate-500 dark:text-slate-400">Loading reports...</div>;
@@ -160,6 +167,77 @@ export function OverviewTab({
                   {formatRon(card.current_balance_ron)}
                 </div>
               </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Loans & Debt Strip */}
+      {loans.length > 0 && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2">
+              <Banknote className="h-4 w-4 text-rose-500 dark:text-rose-400" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Loans & Remaining Debt (
+                {formatRon(
+                  report.loansSummary?.totalRemainingRon ??
+                    loans.reduce((s, l) => s + l.remaining_principal_ron, 0)
+                )}
+                )
+              </h3>
+              {report.loansSummary && report.loansSummary.monthlyInstallmentsDueRon > 0 && (
+                <span className="rounded-full bg-rose-50 dark:bg-rose-950/60 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300">
+                  {formatRon(report.loansSummary.monthlyInstallmentsDueRon)} due in {report.month}
+                </span>
+              )}
+            </div>
+            <a
+              href={hrefForTab("loans")}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigate("loans");
+                }
+              }}
+              className="text-xs font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+            >
+              Manage loans & schedules →
+            </a>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {loans.map((loan) => (
+              <a
+                key={loan.id}
+                href={hrefForLoan(loan.id)}
+                onClick={(e) => {
+                  if (isPlainLeftClick(e)) {
+                    e.preventDefault();
+                    onOpenLoan(loan.id);
+                  }
+                }}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5 flex items-center justify-between gap-2 hover:border-indigo-300 dark:hover:border-indigo-700 transition"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: loan.color }}
+                    />
+                    <span className="truncate">{loan.name}</span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+                    {loan.next_installment
+                      ? `Next: ${loan.next_installment.effective_due_date}`
+                      : "Paid in full"}
+                  </div>
+                </div>
+                <div className="text-right whitespace-nowrap">
+                  <div className="text-sm font-bold tabular-nums text-rose-600 dark:text-rose-400">
+                    {loan.remaining_principal.toFixed(2)} {loan.currency}
+                  </div>
+                </div>
+              </a>
             ))}
           </div>
         </div>

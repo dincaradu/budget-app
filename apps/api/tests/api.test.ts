@@ -902,11 +902,218 @@ describe("Budget API end-to-end flows", () => {
     ).map((t) => t.name);
 
     expect(txCols).toContain("card_id");
+    expect(txCols).toContain("loan_id");
+    expect(txCols).toContain("loan_installment_id");
+    expect(txCols).toContain("loan_prepayment_id");
     expect(impCols).toContain("card_id");
     expect(impCols).toContain("stored_filename");
     expect(impCols).toContain("mime_type");
     expect(impCols).toContain("file_size");
     expect(tables).toContain("cards");
     expect(tables).toContain("card_transfers");
+    expect(tables).toContain("loans");
+    expect(tables).toContain("loan_installments");
+    expect(tables).toContain("loan_rate_changes");
+    expect(tables).toContain("loan_prepayments");
+  });
+
+  test("manages generated mortgage loan, APR reset, timeline/overview inclusion, delay, pay/unpay, and advance repayment", async () => {
+    const { app } = await makeTestApp();
+
+    // Create a card with 10,000 RON initial balance
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "ING Debit",
+        cardType: "debit",
+        initialBalanceRon: 10000,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    // Create a 12-month generated loan at 6% APR starting 2026-11-01 due on day 15
+    const createRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Home Mortgage",
+        lender: "ING Bank",
+        loanType: "mortgage",
+        scheduleMode: "generated",
+        principal: 12000,
+        currency: "RON",
+        annualInterestRate: 6,
+        termMonths: 12,
+        startDate: "2026-11-01",
+        dueDay: 15,
+        defaultCardId: cardId,
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    const loanId = createRes.data.loan.id as string;
+    expect(createRes.data.installments.length).toBe(12);
+    expect(createRes.data.installments[0].scheduled_due_date).toBe("2026-11-15");
+    expect(createRes.data.installments[11].remaining_balance).toBe(0);
+
+    // Unpaid planned installment appears in 2026-11 timeline and overview, but NOT in card balance or includePlanned=false
+    const novTxRes = await req(app, "/api/transactions?month=2026-11");
+    expect(novTxRes.status).toBe(200);
+    expect(novTxRes.data.length).toBe(1);
+    expect(novTxRes.data[0].is_planned).toBe(1);
+    expect(novTxRes.data[0].loan_id).toBe(loanId);
+
+    const realOnlyRes = await req(app, "/api/transactions?month=2026-11&includePlanned=false");
+    expect(realOnlyRes.data.length).toBe(0);
+
+    const cardsBeforePay = await req(app, "/api/cards");
+    expect(cardsBeforePay.data[0].current_balance_ron).toBe(10000);
+
+    const ovBeforePay = await req(app, "/api/reports/overview?month=2026-11");
+    const firstInstallmentTotal = createRes.data.installments[0].total_amount as number;
+    expect(ovBeforePay.data.summary.expensesRon).toBe(firstInstallmentTotal);
+    expect(ovBeforePay.data.loansSummary.loanCount).toBe(1);
+    expect(ovBeforePay.data.loansSummary.monthlyInstallmentsDueRon).toBe(firstInstallmentTotal);
+
+    // Pay installment #1 -> creates real transaction & deducts from card balance
+    const inst1Id = createRes.data.installments[0].id as string;
+    const payRes = await req(app, `/api/loans/${loanId}/installments/${inst1Id}/pay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paidDate: "2026-11-15" }),
+    });
+    expect(payRes.status).toBe(200);
+    expect(payRes.data.loan.paid_installments_count).toBe(1);
+    expect(payRes.data.transaction.loan_installment_id).toBe(inst1Id);
+
+    const cardsAfterPay = await req(app, "/api/cards");
+    expect(cardsAfterPay.data[0].current_balance_ron).toBe(
+      Math.round((10000 - firstInstallmentTotal) * 100) / 100
+    );
+
+    // Change APR mid-loan starting from installment #2 (from 6% to 9%)
+    const aprRes = await req(app, `/api/loans/${loanId}/rate-change`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        newApr: 9,
+        effectiveFromInstallment: 2,
+        notes: "Fixed promo ended",
+      }),
+    });
+    expect(aprRes.status).toBe(200);
+    expect(aprRes.data.rateChanges.length).toBe(1);
+    expect(aprRes.data.installments[0].apr_applied).toBe(6); // paid installment untouched
+    expect(aprRes.data.installments[1].apr_applied).toBe(9);
+    expect(aprRes.data.installments[11].remaining_balance).toBe(0);
+
+    // Delay installment #2 from 2026-12-15 to 2027-01-05
+    const inst2Id = aprRes.data.installments[1].id as string;
+    const delayRes = await req(app, `/api/loans/${loanId}/installments/${inst2Id}/delay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delayedDueDate: "2027-01-05", notes: "Salary delayed" }),
+    });
+    expect(delayRes.status).toBe(200);
+    expect(delayRes.data.installments[1].status).toBe("delayed");
+    expect(delayRes.data.installments[1].effective_due_date).toBe("2027-01-05");
+
+    // 2026-12 should now have 0 installments; 2027-01 should have 2 (delayed #2 + scheduled #3)
+    const decTx = await req(app, "/api/transactions?month=2026-12");
+    expect(decTx.data.length).toBe(0);
+    const janTx = await req(app, "/api/transactions?month=2027-01");
+    expect(janTx.data.length).toBe(2);
+
+    // Reset delay back to original date
+    const resetDelayRes = await req(app, `/api/loans/${loanId}/installments/${inst2Id}/delay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delayedDueDate: null }),
+    });
+    expect(resetDelayRes.status).toBe(200);
+    expect(resetDelayRes.data.installments[1].status).toBe("scheduled");
+    expect(resetDelayRes.data.installments[1].effective_due_date).toBe("2026-12-15");
+
+    // Preview and execute advance repayment (reduce_term)
+    const previewRes = await req(app, `/api/loans/${loanId}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amount: 3000, strategy: "reduce_term", previewOnly: true }),
+    });
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.data.preview.monthsSaved).toBeGreaterThan(0);
+    expect(previewRes.data.preview.interestSaved).toBeGreaterThan(0);
+
+    const prepayRes = await req(app, `/api/loans/${loanId}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        amount: 3000,
+        feeAmount: 30,
+        paymentDate: "2026-11-20",
+        strategy: "reduce_term",
+        cardId,
+      }),
+    });
+    expect(prepayRes.status).toBe(200);
+    expect(prepayRes.data.prepayments.length).toBe(1);
+    expect(prepayRes.data.installments.length).toBeLessThan(12);
+    expect(prepayRes.data.transaction.commission_ron).toBe(30);
+
+    // Unpay installment #1 -> reverts status & restores card balance for that installment
+    const unpayRes = await req(app, `/api/loans/${loanId}/installments/${inst1Id}/unpay`, {
+      method: "POST",
+    });
+    expect(unpayRes.status).toBe(200);
+    expect(unpayRes.data.installments[0].status).toBe("scheduled");
+  });
+
+  test("supports custom shopping loan schedule saved as-is with commissions and reduce_installment prepayment", async () => {
+    const { app } = await makeTestApp();
+
+    const customRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Electronics Store 3 Rates",
+        lender: "tbi bank",
+        loanType: "shopping",
+        scheduleMode: "custom",
+        principal: 1200,
+        currency: "RON",
+        startDate: "2026-11-01",
+        dueDay: 20,
+        customInstallments: [
+          { scheduledDueDate: "2026-11-20", principalAmount: 400, interestAmount: 20, feeAmount: 10 },
+          { scheduledDueDate: "2026-12-20", principalAmount: 400, interestAmount: 15, feeAmount: 10 },
+          { scheduledDueDate: "2027-01-20", principalAmount: 400, interestAmount: 10, feeAmount: 10 },
+        ],
+      }),
+    });
+    expect(customRes.status).toBe(200);
+    expect(customRes.data.installments.length).toBe(3);
+    expect(customRes.data.installments[0].total_amount).toBe(430);
+    expect(customRes.data.installments[0].fee_amount).toBe(10);
+
+    const ovRes = await req(app, "/api/reports/overview?month=2026-11");
+    expect(ovRes.data.summary.expensesRon).toBe(430);
+    expect(ovRes.data.summary.commissionsRon).toBe(10);
+
+    // Prepay 600 with reduce_installment on custom schedule
+    const loanId = customRes.data.loan.id as string;
+    const prepayRes = await req(app, `/api/loans/${loanId}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        amount: 600,
+        paymentDate: "2026-11-10",
+        strategy: "reduce_installment",
+      }),
+    });
+    expect(prepayRes.status).toBe(200);
+    expect(prepayRes.data.installments.length).toBe(3);
+    expect(prepayRes.data.loan.remaining_principal).toBe(600);
+    expect(prepayRes.data.installments[0].principal_amount).toBe(200);
   });
 });

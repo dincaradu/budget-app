@@ -5,8 +5,15 @@ import type {
   CardTransfer,
   Category,
   ColumnMapping,
+  CustomInstallmentInput,
   FxRate,
+  Loan,
+  LoanDetail,
+  LoanScheduleMode,
+  LoanType,
   OverviewReport,
+  PrepaymentPreview,
+  PrepaymentStrategy,
   Receipt,
   SettingsStatus,
   Transaction,
@@ -327,6 +334,134 @@ export const api = {
     ),
   deleteReceipt: (id: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/receipts/${id}`, { method: "DELETE" }),
+
+  getLoans: () => jsonFetch<Loan[]>("/api/loans"),
+  getLoanDetail: (id: string) => jsonFetch<LoanDetail>(`/api/loans/${encodeURIComponent(id)}`),
+  createLoan: (body: {
+    name: string;
+    lender?: string;
+    loanType?: LoanType;
+    scheduleMode?: LoanScheduleMode;
+    principal: number;
+    currency?: string;
+    annualInterestRate?: number;
+    termMonths?: number;
+    startDate: string;
+    dueDay?: number;
+    defaultCardId?: string | null;
+    defaultCategoryId?: string | null;
+    color?: string;
+    notes?: string;
+    customInstallments?: CustomInstallmentInput[];
+  }) =>
+    jsonFetch<LoanDetail>("/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  updateLoan: (
+    id: string,
+    body: {
+      name?: string;
+      lender?: string;
+      loanType?: LoanType;
+      dueDay?: number;
+      defaultCardId?: string | null;
+      defaultCategoryId?: string | null;
+      color?: string;
+      notes?: string;
+      customInstallments?: CustomInstallmentInput[];
+    }
+  ) =>
+    jsonFetch<LoanDetail>(`/api/loans/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteLoan: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/loans/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  changeLoanApr: (
+    id: string,
+    body: {
+      newApr: number;
+      effectiveFromInstallment?: number;
+      effectiveDate?: string;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<LoanDetail>(`/api/loans/${encodeURIComponent(id)}/rate-change`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  previewLoanPrepayment: (
+    id: string,
+    body: {
+      amount: number;
+      strategy: PrepaymentStrategy;
+    }
+  ) =>
+    jsonFetch<{ preview: PrepaymentPreview }>(`/api/loans/${encodeURIComponent(id)}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...body, previewOnly: true }),
+    }),
+  prepayLoan: (
+    id: string,
+    body: {
+      amount: number;
+      feeAmount?: number;
+      paymentDate?: string;
+      strategy: PrepaymentStrategy;
+      cardId?: string | null;
+      categoryId?: string | null;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<LoanDetail>(`/api/loans/${encodeURIComponent(id)}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  delayLoanInstallment: (
+    loanId: string,
+    installmentId: string,
+    body: { delayedDueDate: string | null; notes?: string }
+  ) =>
+    jsonFetch<LoanDetail>(
+      `/api/loans/${encodeURIComponent(loanId)}/installments/${encodeURIComponent(installmentId)}/delay`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+  payLoanInstallment: (
+    loanId: string,
+    installmentId: string,
+    body: {
+      paidDate?: string;
+      cardId?: string | null;
+      categoryId?: string | null;
+      amountRon?: number;
+      exchangeRate?: number;
+      commissionRon?: number;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<LoanDetail & { transaction: Transaction }>(
+      `/api/loans/${encodeURIComponent(loanId)}/installments/${encodeURIComponent(installmentId)}/pay`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+  unpayLoanInstallment: (loanId: string, installmentId: string) =>
+    jsonFetch<LoanDetail>(
+      `/api/loans/${encodeURIComponent(loanId)}/installments/${encodeURIComponent(installmentId)}/unpay`,
+      { method: "POST" }
+    ),
 };
 
 export function formatRon(value: number): string {

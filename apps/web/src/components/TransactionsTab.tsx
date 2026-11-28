@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { CheckCircle2, Clock, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { CalendarClock, CheckCircle2, Clock, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { api, formatRon } from "../api";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
-import type { Card, Category, FxRate, Transaction } from "../types";
+import type { Card, Category, FxRate, Loan, Transaction } from "../types";
+import { DelayLoanInstallmentDialog, PayLoanInstallmentDialog } from "./LoanModals";
 import { TransactionModal } from "./TransactionModal";
 
 export function TransactionsTab({
@@ -11,6 +12,7 @@ export function TransactionsTab({
   categories,
   cards,
   fxRates,
+  loans,
   filterType,
   filterStatus,
   filterCardId,
@@ -18,6 +20,8 @@ export function TransactionsTab({
   onFilterChange,
   hrefForReceipt,
   onOpenReceipt,
+  hrefForLoan,
+  onOpenLoan,
   onChanged,
 }: {
   month: string;
@@ -25,6 +29,7 @@ export function TransactionsTab({
   categories: Category[];
   cards: Card[];
   fxRates: FxRate[];
+  loans: Loan[];
   filterType: TxTypeFilter;
   filterStatus: TxStatusFilter;
   filterCardId: string;
@@ -39,10 +44,14 @@ export function TransactionsTab({
   ) => void;
   hrefForReceipt: (id: string) => string;
   onOpenReceipt: (id: string) => void;
+  hrefForLoan: (id: string) => string;
+  onOpenLoan: (id: string) => void;
   onChanged: () => void;
 }) {
   const [addingTx, setAddingTx] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [delayTx, setDelayTx] = useState<Transaction | null>(null);
+  const [payTx, setPayTx] = useState<Transaction | null>(null);
 
   async function handleDelete(id: string) {
     await api.deleteTransaction(id);
@@ -160,16 +169,56 @@ export function TransactionsTab({
                 visibleTransactions.map((tx) => {
                   const rawBalance = tx.balance_after_ron ?? 0;
                   const balanceAfter = Math.abs(rawBalance) < 0.0001 ? 0 : rawBalance;
+                  const isPlanned = Boolean(tx.is_planned);
+                  const isDelayed = tx.loan_installment_status === "delayed";
                   return (
-                  <tr key={tx.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/60">
-                    <td className="px-4 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">{tx.date}</td>
+                  <tr
+                    key={tx.id}
+                    className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/60 ${
+                      isPlanned ? "bg-indigo-50/25 dark:bg-indigo-950/15" : ""
+                    }`}
+                  >
+                    <td className="px-4 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
+                      <div>{tx.date}</div>
+                      {isDelayed && tx.loan_scheduled_due_date && (
+                        <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                          was {tx.loan_scheduled_due_date}
+                        </div>
+                      )}
+                    </td>
                     <td className="px-4 py-3">
                       <div className="font-medium text-slate-900 dark:text-slate-100">{tx.description}</div>
-                      <div className="text-xs text-slate-400 dark:text-slate-500 flex items-center gap-2">
+                      <div className="text-xs text-slate-400 dark:text-slate-500 flex flex-wrap items-center gap-2">
                         {tx.merchant && <span>{tx.merchant}</span>}
-                        <span className="uppercase text-[10px] rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
-                          {tx.source}
-                        </span>
+                        {isPlanned ? (
+                          <span
+                            className={`uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold ${
+                              isDelayed
+                                ? "bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300"
+                                : "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300"
+                            }`}
+                          >
+                            {isDelayed ? "Delayed Loan" : "Scheduled Loan"}
+                          </span>
+                        ) : (
+                          <span className="uppercase text-[10px] rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
+                            {tx.source}
+                          </span>
+                        )}
+                        {tx.loan_id && (
+                          <a
+                            href={hrefForLoan(tx.loan_id)}
+                            onClick={(e) => {
+                              if (isPlainLeftClick(e)) {
+                                e.preventDefault();
+                                onOpenLoan(tx.loan_id!);
+                              }
+                            }}
+                            className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                          >
+                            View loan
+                          </a>
+                        )}
                         {tx.receipt_item_count ? (
                           tx.receipt_id ? (
                             <a
@@ -241,7 +290,11 @@ export function TransactionsTab({
                       {formatRon(balanceAfter)}
                     </td>
                     <td className="px-4 py-3 text-center">
-                      {tx.reconciliation_status === "matched" ? (
+                      {isPlanned ? (
+                        <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
+                          <CalendarClock className="h-3.5 w-3.5" /> Planned
+                        </span>
+                      ) : tx.reconciliation_status === "matched" ? (
                         <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
                           <CheckCircle2 className="h-3.5 w-3.5" /> Matched
                         </span>
@@ -252,26 +305,49 @@ export function TransactionsTab({
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center justify-end gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setEditingTx(tx)}
-                          title="Edit transaction"
-                          aria-label={`Edit ${tx.description}`}
-                          className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
-                        >
-                          <Pencil className="h-4 w-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(tx.id)}
-                          title="Delete transaction"
-                          aria-label={`Delete ${tx.description}`}
-                          className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
+                      {isPlanned && tx.loan_id && tx.loan_installment_id ? (
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setDelayTx(tx)}
+                            title="Delay / reschedule installment"
+                            className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                          >
+                            <CalendarClock className="h-3 w-3" />
+                            Delay
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPayTx(tx)}
+                            title="Mark installment paid"
+                            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                          >
+                            <CheckCircle2 className="h-3 w-3" />
+                            Pay
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setEditingTx(tx)}
+                            title="Edit transaction"
+                            aria-label={`Edit ${tx.description}`}
+                            className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDelete(tx.id)}
+                            title="Delete transaction"
+                            aria-label={`Delete ${tx.description}`}
+                            className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                   );
@@ -307,6 +383,58 @@ export function TransactionsTab({
           onClose={() => setEditingTx(null)}
           onSaved={() => {
             setEditingTx(null);
+            onChanged();
+          }}
+        />
+      )}
+
+      {delayTx && delayTx.loan_id && delayTx.loan_installment_id && (
+        <DelayLoanInstallmentDialog
+          loanId={delayTx.loan_id}
+          installmentId={delayTx.loan_installment_id}
+          loanName={loans.find((l) => l.id === delayTx.loan_id)?.name ?? delayTx.description}
+          currency={delayTx.original_currency}
+          installmentNumber={delayTx.loan_installment_number ?? 1}
+          scheduledDueDate={delayTx.loan_scheduled_due_date ?? delayTx.date}
+          currentEffectiveDueDate={delayTx.date}
+          totalAmount={
+            delayTx.exchange_rate > 0
+              ? Math.round((delayTx.total_ron / delayTx.exchange_rate) * 100) / 100
+              : delayTx.original_amount
+          }
+          isDelayed={delayTx.loan_installment_status === "delayed"}
+          initialNotes={delayTx.notes}
+          onClose={() => setDelayTx(null)}
+          onSaved={() => {
+            setDelayTx(null);
+            onChanged();
+          }}
+        />
+      )}
+
+      {payTx && payTx.loan_id && payTx.loan_installment_id && (
+        <PayLoanInstallmentDialog
+          loanId={payTx.loan_id}
+          installmentId={payTx.loan_installment_id}
+          loanName={loans.find((l) => l.id === payTx.loan_id)?.name ?? payTx.description}
+          currency={payTx.original_currency}
+          installmentNumber={payTx.loan_installment_number ?? 1}
+          effectiveDueDate={payTx.date}
+          principalAmount={payTx.original_amount}
+          interestAmount={0}
+          feeAmount={
+            payTx.exchange_rate > 0
+              ? Math.round((payTx.commission_ron / payTx.exchange_rate) * 100) / 100
+              : 0
+          }
+          defaultCardId={payTx.card_id}
+          defaultCategoryId={payTx.category_id}
+          cards={cards}
+          categories={categories}
+          fxRates={fxRates}
+          onClose={() => setPayTx(null)}
+          onSaved={() => {
+            setPayTx(null);
             onChanged();
           }}
         />

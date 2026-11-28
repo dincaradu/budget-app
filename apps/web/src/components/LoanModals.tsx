@@ -1,0 +1,1676 @@
+import { useEffect, useMemo, useState } from "react";
+import { CalendarClock, CheckCircle2, FastForward, Percent, Plus, Trash2, Upload, X } from "lucide-react";
+import { api, formatRon } from "../api";
+import type {
+  Card,
+  Category,
+  CustomInstallmentInput,
+  FxRate,
+  Loan,
+  LoanDetail,
+  LoanInstallment,
+  LoanScheduleMode,
+  LoanType,
+  PrepaymentPreview,
+  PrepaymentStrategy,
+} from "../types";
+
+const LOAN_COLORS = [
+  "#e11d48",
+  "#6366f1",
+  "#0ea5e9",
+  "#10b981",
+  "#f59e0b",
+  "#8b5cf6",
+  "#ec4899",
+  "#14b8a6",
+];
+
+const LOAN_CURRENCIES = ["RON", "EUR", "USD", "GBP", "CHF", "PLN", "HUF", "BGN"];
+
+const LOAN_TYPE_OPTIONS: Array<{ value: LoanType; label: string }> = [
+  { value: "mortgage", label: "Mortgage" },
+  { value: "personal", label: "Personal Loan" },
+  { value: "auto", label: "Auto Loan" },
+  { value: "shopping", label: "Shopping / BNPL" },
+  { value: "other", label: "Other" },
+];
+
+function todayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function addMonthsToDate(baseDate: string, monthsToAdd: number, dueDay: number): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(baseDate);
+  const y = match ? Number(match[1]) : new Date().getFullYear();
+  const m = match ? Number(match[2]) : new Date().getMonth() + 1;
+  const startDay = match ? Number(match[3]) : 1;
+  const clampedDay = Math.min(31, Math.max(1, Math.floor(dueDay || 1)));
+  const extra = startDay > clampedDay ? 1 : 0;
+  const totalMonth = m - 1 + extra + monthsToAdd;
+  const targetY = y + Math.floor(totalMonth / 12);
+  const targetM = ((totalMonth % 12) + 12) % 12;
+  const daysInMonth = new Date(Date.UTC(targetY, targetM + 1, 0)).getUTCDate();
+  const finalDay = Math.min(clampedDay, daysInMonth);
+  return `${targetY}-${String(targetM + 1).padStart(2, "0")}-${String(finalDay).padStart(2, "0")}`;
+}
+
+function estimateMonthlyPayment(principal: number, apr: number, termMonths: number): number {
+  if (principal <= 0 || termMonths <= 0) return 0;
+  if (apr <= 0) return Math.round((principal / termMonths) * 100) / 100;
+  const r = apr / 100 / 12;
+  const factor = Math.pow(1 + r, termMonths);
+  if (!Number.isFinite(factor) || factor <= 1) return Math.round((principal / termMonths) * 100) / 100;
+  return Math.round(((principal * (r * factor)) / (factor - 1)) * 100) / 100;
+}
+
+function round2(n: number): number {
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+interface EditableCustomRow {
+  scheduledDueDate: string;
+  principalAmount: string;
+  interestAmount: string;
+  feeAmount: string;
+  notes: string;
+}
+
+/** Modal for creating a new loan (auto-calculated or custom schedule) or editing loan settings. */
+export function LoanFormModal({
+  loanDetail,
+  cards,
+  categories,
+  onClose,
+  onSaved,
+}: {
+  loanDetail?: LoanDetail | null;
+  cards: Card[];
+  categories: Category[];
+  onClose: () => void;
+  onSaved: (detail: LoanDetail) => void;
+}) {
+  const existingLoan = loanDetail?.loan;
+  const isEdit = Boolean(existingLoan);
+  const expenseCategories = useMemo(
+    () => categories.filter((c) => c.type === "expense"),
+    [categories]
+  );
+
+  const defaultCatId =
+    existingLoan?.default_category_id ??
+    expenseCategories.find((c) => c.id === "cat_loans")?.id ??
+    expenseCategories[0]?.id ??
+    "";
+
+  const [name, setName] = useState(existingLoan?.name ?? "");
+  const [lender, setLender] = useState(existingLoan?.lender ?? "");
+  const [loanType, setLoanType] = useState<LoanType>(existingLoan?.loan_type ?? "mortgage");
+  const [scheduleMode, setScheduleMode] = useState<LoanScheduleMode>(
+    existingLoan?.schedule_mode ?? "generated"
+  );
+  const [principal, setPrincipal] = useState(
+    existingLoan ? String(existingLoan.principal) : ""
+  );
+  const [currency, setCurrency] = useState(existingLoan?.currency ?? "RON");
+  const [apr, setApr] = useState(
+    existingLoan ? String(existingLoan.annual_interest_rate) : "5.9"
+  );
+  const [termMonths, setTermMonths] = useState(
+    existingLoan ? String(existingLoan.term_months) : "60"
+  );
+  const [startDate, setStartDate] = useState(existingLoan?.start_date ?? todayIso());
+  const [dueDay, setDueDay] = useState(existingLoan ? String(existingLoan.due_day) : "15");
+  const [defaultCardId, setDefaultCardId] = useState(existingLoan?.default_card_id ?? "");
+  const [defaultCategoryId, setDefaultCategoryId] = useState(defaultCatId);
+  const [color, setColor] = useState(existingLoan?.color ?? "#e11d48");
+  const [notes, setNotes] = useState(existingLoan?.notes ?? "");
+
+  const [customRows, setCustomRows] = useState<EditableCustomRow[]>(() => {
+    if (loanDetail && loanDetail.loan.schedule_mode === "custom") {
+      const unpaid = loanDetail.installments.filter((i) => i.status !== "paid");
+      if (unpaid.length > 0) {
+        return unpaid.map((i) => ({
+          scheduledDueDate: i.scheduled_due_date,
+          principalAmount: String(i.principal_amount),
+          interestAmount: String(i.interest_amount),
+          feeAmount: String(i.fee_amount),
+          notes: i.notes ?? "",
+        }));
+      }
+    }
+    const base = todayIso();
+    return [
+      {
+        scheduledDueDate: addMonthsToDate(base, 0, 15),
+        principalAmount: "400",
+        interestAmount: "30",
+        feeAmount: "10",
+        notes: "",
+      },
+      {
+        scheduledDueDate: addMonthsToDate(base, 1, 15),
+        principalAmount: "400",
+        interestAmount: "25",
+        feeAmount: "10",
+        notes: "",
+      },
+    ];
+  });
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteText, setPasteText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !saving) onClose();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, saving]);
+
+  const parsedPrincipal = Number(principal) || 0;
+  const parsedApr = Number(apr) || 0;
+  const parsedTerm = Math.max(1, Math.floor(Number(termMonths) || 0));
+  const parsedDueDay = Math.min(31, Math.max(1, Math.floor(Number(dueDay) || 1)));
+
+  const estimatedPmt = estimateMonthlyPayment(parsedPrincipal, parsedApr, parsedTerm);
+  const estimatedTotalRepay = round2(estimatedPmt * parsedTerm);
+  const estimatedInterest = round2(Math.max(0, estimatedTotalRepay - parsedPrincipal));
+
+  const customTotals = useMemo(() => {
+    return customRows.reduce(
+      (acc, r) => {
+        const p = Math.max(0, Number(r.principalAmount) || 0);
+        const intr = Math.max(0, Number(r.interestAmount) || 0);
+        const fee = Math.max(0, Number(r.feeAmount) || 0);
+        return {
+          principal: round2(acc.principal + p),
+          interest: round2(acc.interest + intr),
+          fee: round2(acc.fee + fee),
+          total: round2(acc.total + p + intr + fee),
+        };
+      },
+      { principal: 0, interest: 0, fee: 0, total: 0 }
+    );
+  }, [customRows]);
+
+  function handleAddCustomRow() {
+    const lastDate = customRows[customRows.length - 1]?.scheduledDueDate || startDate;
+    const nextDate = addMonthsToDate(lastDate, 1, parsedDueDay);
+    setCustomRows((prev) => [
+      ...prev,
+      {
+        scheduledDueDate: nextDate,
+        principalAmount: "0",
+        interestAmount: "0",
+        feeAmount: "0",
+        notes: "",
+      },
+    ]);
+  }
+
+  function handleImportPastedRows() {
+    const lines = pasteText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const parsed: EditableCustomRow[] = [];
+    for (const line of lines) {
+      const parts = line.split(/[;\t,]+/).map((p) => p.trim());
+      if (parts.length < 2) continue;
+      const dateStr = parts[0];
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) continue;
+      const p = Number(parts[1]) || 0;
+      const intr = Number(parts[2] ?? 0) || 0;
+      const fee = Number(parts[3] ?? 0) || 0;
+      const rowNotes = parts[4] ?? "";
+      parsed.push({
+        scheduledDueDate: dateStr,
+        principalAmount: String(round2(p)),
+        interestAmount: String(round2(intr)),
+        feeAmount: String(round2(fee)),
+        notes: rowNotes,
+      });
+    }
+    if (parsed.length === 0) {
+      setError(
+        "Could not parse any rows. Format each line as: YYYY-MM-DD, principal, interest, fee"
+      );
+      return;
+    }
+    setError(null);
+    setCustomRows(parsed);
+    if (!principal || Number(principal) <= 0) {
+      const sumP = round2(parsed.reduce((s, r) => s + (Number(r.principalAmount) || 0), 0));
+      if (sumP > 0) setPrincipal(String(sumP));
+    }
+    setPasteOpen(false);
+    setPasteText("");
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    if (!name.trim()) {
+      setError("Loan name is required.");
+      return;
+    }
+    if (!isEdit && (!Number.isFinite(parsedPrincipal) || parsedPrincipal <= 0)) {
+      setError("Principal must be greater than 0.");
+      return;
+    }
+    if (!isEdit && scheduleMode === "generated") {
+      if (!Number.isFinite(parsedApr) || parsedApr < 0) {
+        setError("APR must be 0 or greater.");
+        return;
+      }
+      if (!Number.isFinite(parsedTerm) || parsedTerm < 1) {
+        setError("Term must be at least 1 month.");
+        return;
+      }
+    }
+
+    let customInstallmentsPayload: CustomInstallmentInput[] | undefined;
+    if (scheduleMode === "custom") {
+      if (customRows.length === 0) {
+        setError("Custom schedule requires at least one installment row.");
+        return;
+      }
+      customInstallmentsPayload = customRows.map((row, idx) => ({
+        installmentNumber: idx + 1,
+        scheduledDueDate: row.scheduledDueDate.trim(),
+        principalAmount: Math.max(0, Number(row.principalAmount) || 0),
+        interestAmount: Math.max(0, Number(row.interestAmount) || 0),
+        feeAmount: Math.max(0, Number(row.feeAmount) || 0),
+        notes: row.notes.trim(),
+      }));
+    }
+
+    setSaving(true);
+    try {
+      let saved: LoanDetail;
+      if (existingLoan) {
+        saved = await api.updateLoan(existingLoan.id, {
+          name: name.trim(),
+          lender: lender.trim(),
+          loanType,
+          dueDay: parsedDueDay,
+          defaultCardId: defaultCardId || null,
+          defaultCategoryId: defaultCategoryId || null,
+          color,
+          notes: notes.trim(),
+          ...(existingLoan.schedule_mode === "custom"
+            ? { customInstallments: customInstallmentsPayload }
+            : {}),
+        });
+      } else {
+        saved = await api.createLoan({
+          name: name.trim(),
+          lender: lender.trim(),
+          loanType,
+          scheduleMode,
+          principal: parsedPrincipal,
+          currency,
+          annualInterestRate: scheduleMode === "generated" ? parsedApr : 0,
+          termMonths: scheduleMode === "generated" ? parsedTerm : customRows.length,
+          startDate,
+          dueDay: parsedDueDay,
+          defaultCardId: defaultCardId || null,
+          defaultCategoryId: defaultCategoryId || null,
+          color,
+          notes: notes.trim(),
+          customInstallments: customInstallmentsPayload,
+        });
+      }
+      onSaved(saved);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save loan");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="w-full max-w-3xl rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[92vh] overflow-y-auto"
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            {isEdit ? `Edit Loan — ${existingLoan?.name}` : "Add New Loan"}
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {!isEdit && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium">
+                <button
+                  type="button"
+                  onClick={() => setScheduleMode("generated")}
+                  className={`rounded-md px-3.5 py-1.5 transition ${
+                    scheduleMode === "generated"
+                      ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                      : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                  }`}
+                >
+                  Auto-Calculated (APR & Term)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScheduleMode("custom")}
+                  className={`rounded-md px-3.5 py-1.5 transition ${
+                    scheduleMode === "custom"
+                      ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                      : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                  }`}
+                >
+                  Custom Schedule (Shopping / Exact)
+                </button>
+              </div>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                {scheduleMode === "generated"
+                  ? "Generates month-by-month amortization; supports APR changes later."
+                  : "Save exact monthly principal, interest & commissions as-is."}
+              </span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div className="sm:col-span-2 lg:col-span-2">
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Loan Name
+              </label>
+              <input
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. Home Mortgage, Car Lease, Laptop 12 Rates"
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Loan Type
+              </label>
+              <select
+                value={loanType}
+                onChange={(e) => setLoanType(e.target.value as LoanType)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+              >
+                {LOAN_TYPE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Lender / Bank
+              </label>
+              <input
+                type="text"
+                value={lender}
+                onChange={(e) => setLender(e.target.value)}
+                placeholder="e.g. ING, Banca Transilvania, tbi"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+              />
+            </div>
+
+            {!isEdit && (
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    Principal Amount
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      value={principal}
+                      onChange={(e) => setPrincipal(e.target.value)}
+                      placeholder="100000"
+                      required
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+                    />
+                    <select
+                      value={currency}
+                      onChange={(e) => setCurrency(e.target.value)}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 text-sm"
+                    >
+                      {LOAN_CURRENCIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    Start Date
+                  </label>
+                  <input
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    required
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+                  />
+                </div>
+              </>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Monthly Due Day (1–31)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={31}
+                value={dueDay}
+                onChange={(e) => setDueDay(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+              />
+            </div>
+
+            {!isEdit && scheduleMode === "generated" && (
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    Annual Interest Rate (APR %)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={apr}
+                    onChange={(e) => setApr(e.target.value)}
+                    required
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    Term (Months)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={600}
+                    value={termMonths}
+                    onChange={(e) => setTermMonths(e.target.value)}
+                    required
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+                  />
+                </div>
+              </>
+            )}
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Default Card (for Payments)
+              </label>
+              <select
+                value={defaultCardId}
+                onChange={(e) => setDefaultCardId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+              >
+                <option value="">No default card</option>
+                {cards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Timeline Expense Category
+              </label>
+              <select
+                value={defaultCategoryId}
+                onChange={(e) => setDefaultCategoryId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+              >
+                {expenseCategories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {!isEdit && scheduleMode === "generated" && parsedPrincipal > 0 && (
+            <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 px-4 py-3 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">Estimated Monthly Installment</div>
+                <div className="text-base font-bold text-indigo-700 dark:text-indigo-300">
+                  {estimatedPmt.toFixed(2)} {currency}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">Total Interest ({parsedTerm} mo)</div>
+                <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                  {estimatedInterest.toFixed(2)} {currency}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">First Scheduled Due Date</div>
+                <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                  {addMonthsToDate(startDate, 0, parsedDueDay)}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {scheduleMode === "custom" && (
+            <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    {isEdit ? "Unpaid Custom Installments" : "Month-by-Month Schedule"} ({customRows.length} rows)
+                  </h4>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Total Principal: {customTotals.principal.toFixed(2)} · Interest:{" "}
+                    {customTotals.interest.toFixed(2)} · Fees/Commissions: {customTotals.fee.toFixed(2)} ·{" "}
+                    <strong>Sum: {customTotals.total.toFixed(2)} {currency}</strong>
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPasteOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Paste CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAddCustomRow}
+                    className="inline-flex items-center gap-1 rounded-lg bg-slate-900 dark:bg-slate-700 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add Month
+                  </button>
+                </div>
+              </div>
+
+              {pasteOpen && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-3 space-y-2">
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                    Paste lines formatted as <code>YYYY-MM-DD, principal, interest, fee</code> (comma,
+                    semicolon, or tab separated):
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={pasteText}
+                    onChange={(e) => setPasteText(e.target.value)}
+                    placeholder={"2026-12-15, 400.00, 35.00, 12.50\n2027-01-15, 400.00, 30.00, 12.50"}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono text-slate-800 dark:text-slate-200"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPasteOpen(false)}
+                      className="rounded-lg px-2.5 py-1 text-xs text-slate-500 hover:text-slate-700"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleImportPastedRows}
+                      className="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-500"
+                    >
+                      Import Rows
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="max-h-60 overflow-y-auto overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-700 text-left text-slate-500 dark:text-slate-400">
+                      <th className="py-1.5 pr-2">#</th>
+                      <th className="py-1.5 pr-2">Due Date</th>
+                      <th className="py-1.5 pr-2">Principal</th>
+                      <th className="py-1.5 pr-2">Interest</th>
+                      <th className="py-1.5 pr-2">Fee / Comm.</th>
+                      <th className="py-1.5 pr-2 text-right">Total</th>
+                      <th className="py-1.5" />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {customRows.map((row, idx) => {
+                      const rowTotal = round2(
+                        (Number(row.principalAmount) || 0) +
+                          (Number(row.interestAmount) || 0) +
+                          (Number(row.feeAmount) || 0)
+                      );
+                      return (
+                        <tr key={idx}>
+                          <td className="py-1.5 pr-2 text-slate-400">{idx + 1}</td>
+                          <td className="py-1.5 pr-2">
+                            <input
+                              type="date"
+                              value={row.scheduledDueDate}
+                              onChange={(e) =>
+                                setCustomRows((prev) =>
+                                  prev.map((r, i) =>
+                                    i === idx ? { ...r, scheduledDueDate: e.target.value } : r
+                                  )
+                                )
+                              }
+                              className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs"
+                            />
+                          </td>
+                          <td className="py-1.5 pr-2">
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={row.principalAmount}
+                              onChange={(e) =>
+                                setCustomRows((prev) =>
+                                  prev.map((r, i) =>
+                                    i === idx ? { ...r, principalAmount: e.target.value } : r
+                                  )
+                                )
+                              }
+                              className="w-24 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs"
+                            />
+                          </td>
+                          <td className="py-1.5 pr-2">
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={row.interestAmount}
+                              onChange={(e) =>
+                                setCustomRows((prev) =>
+                                  prev.map((r, i) =>
+                                    i === idx ? { ...r, interestAmount: e.target.value } : r
+                                  )
+                                )
+                              }
+                              className="w-24 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs"
+                            />
+                          </td>
+                          <td className="py-1.5 pr-2">
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={row.feeAmount}
+                              onChange={(e) =>
+                                setCustomRows((prev) =>
+                                  prev.map((r, i) =>
+                                    i === idx ? { ...r, feeAmount: e.target.value } : r
+                                  )
+                                )
+                              }
+                              className="w-24 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs"
+                            />
+                          </td>
+                          <td className="py-1.5 pr-2 text-right font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                            {rowTotal.toFixed(2)}
+                          </td>
+                          <td className="py-1.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCustomRows((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              disabled={customRows.length <= 1}
+                              className="rounded p-1 text-slate-400 hover:text-rose-600 disabled:opacity-30"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
+            <div>
+              <span className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
+                Accent Color
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {LOAN_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => setColor(c)}
+                    className={`h-6 w-6 rounded-full border-2 transition ${
+                      color === c ? "border-slate-900 dark:border-white scale-110" : "border-transparent"
+                    }`}
+                    style={{ backgroundColor: c }}
+                  />
+                ))}
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Notes
+              </label>
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="e.g. Fixed 3 years at 5.9%, then IRCC + 2.5%"
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+              />
+            </div>
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {saving ? "Saving..." : isEdit ? "Save Changes" : "Create Loan"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/** Modal to set a new APR from a chosen unpaid installment onward. */
+export function RateChangeModal({
+  loan,
+  installments,
+  onClose,
+  onSaved,
+}: {
+  loan: Loan;
+  installments: LoanInstallment[];
+  onClose: () => void;
+  onSaved: (detail: LoanDetail) => void;
+}) {
+  const unpaid = useMemo(
+    () => installments.filter((i) => i.status !== "paid"),
+    [installments]
+  );
+  const [newApr, setNewApr] = useState(String(loan.current_apr));
+  const [effectiveFromInstallment, setEffectiveFromInstallment] = useState(
+    String(unpaid[0]?.installment_number ?? 1)
+  );
+  const [notes, setNotes] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    const parsedApr = Number(newApr);
+    if (!Number.isFinite(parsedApr) || parsedApr < 0) {
+      setError("APR must be 0 or greater.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const updated = await api.changeLoanApr(loan.id, {
+        newApr: parsedApr,
+        effectiveFromInstallment: Number(effectiveFromInstallment),
+        notes: notes.trim(),
+      });
+      onSaved(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update APR");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Percent className="h-4 w-4 text-indigo-500" />
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Set New Interest Rate (APR)
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          Re-amortize remaining installments from the selected month onward. Already paid installments
+          stay untouched.
+        </p>
+
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+              New Annual Interest Rate (APR %)
+            </label>
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              value={newApr}
+              onChange={(e) => setNewApr(e.target.value)}
+              required
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+              Effective From Installment
+            </label>
+            <select
+              value={effectiveFromInstallment}
+              onChange={(e) => setEffectiveFromInstallment(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+            >
+              {unpaid.map((inst) => (
+                <option key={inst.id} value={inst.installment_number}>
+                  #{inst.installment_number} · {inst.effective_due_date} (currently {inst.apr_applied}%)
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+              Reason / Note
+            </label>
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. Fixed 3-year promo ended, IRCC reset"
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+            />
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {saving ? "Recalculating..." : "Apply New APR"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/** Modal to repay loan principal in advance with live savings preview. */
+export function PrepaymentModal({
+  loan,
+  cards,
+  categories,
+  onClose,
+  onSaved,
+}: {
+  loan: Loan;
+  cards: Card[];
+  categories: Category[];
+  onClose: () => void;
+  onSaved: (detail: LoanDetail) => void;
+}) {
+  const expenseCategories = useMemo(
+    () => categories.filter((c) => c.type === "expense"),
+    [categories]
+  );
+  const [strategy, setStrategy] = useState<PrepaymentStrategy>("reduce_term");
+  const [amount, setAmount] = useState(
+    String(Math.min(loan.remaining_principal, Math.round(loan.remaining_principal * 0.1 * 100) / 100 || 100))
+  );
+  const [feeAmount, setFeeAmount] = useState("0");
+  const [paymentDate, setPaymentDate] = useState(todayIso);
+  const [cardId, setCardId] = useState(loan.default_card_id ?? "");
+  const [categoryId, setCategoryId] = useState(
+    loan.default_category_id ?? expenseCategories.find((c) => c.id === "cat_loans")?.id ?? ""
+  );
+  const [notes, setNotes] = useState("");
+  const [preview, setPreview] = useState<PrepaymentPreview | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const parsed = Number(amount);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      setPreview(null);
+      setPreviewError(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.previewLoanPrepayment(loan.id, {
+          amount: parsed,
+          strategy,
+        });
+        if (!cancelled) {
+          setPreview(res.preview);
+          setPreviewError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setPreview(null);
+          setPreviewError(err instanceof Error ? err.message : "Invalid prepayment amount");
+        }
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [amount, strategy, loan.id]);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    const parsedAmount = Number(amount);
+    const parsedFee = Number(feeAmount) || 0;
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      setError("Advance repayment amount must be greater than 0.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const updated = await api.prepayLoan(loan.id, {
+        amount: parsedAmount,
+        feeAmount: parsedFee,
+        paymentDate,
+        strategy,
+        cardId: cardId || null,
+        categoryId: categoryId || null,
+        notes: notes.trim(),
+      });
+      onSaved(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to apply prepayment");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <FastForward className="h-4 w-4 text-emerald-500" />
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Repay in Advance
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-3.5">
+          <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium w-full">
+            <button
+              type="button"
+              onClick={() => setStrategy("reduce_term")}
+              className={`flex-1 rounded-md px-3 py-1.5 transition ${
+                strategy === "reduce_term"
+                  ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                  : "text-slate-600 dark:text-slate-400"
+              }`}
+            >
+              Reduce Term (Finish Earlier)
+            </button>
+            <button
+              type="button"
+              onClick={() => setStrategy("reduce_installment")}
+              className={`flex-1 rounded-md px-3 py-1.5 transition ${
+                strategy === "reduce_installment"
+                  ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                  : "text-slate-600 dark:text-slate-400"
+              }`}
+            >
+              Lower Monthly Installment
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Principal Amount ({loan.currency})
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                max={loan.remaining_principal}
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+              <span className="text-[11px] text-slate-400">
+                Remaining: {loan.remaining_principal.toFixed(2)} {loan.currency}
+              </span>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Early Repayment Fee ({loan.currency})
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={feeAmount}
+                onChange={(e) => setFeeAmount(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Payment Date
+              </label>
+              <input
+                type="date"
+                value={paymentDate}
+                onChange={(e) => setPaymentDate(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Pay From Card
+              </label>
+              <select
+                value={cardId}
+                onChange={(e) => setCardId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              >
+                <option value="">No card / Cash</option>
+                {cards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+              Category & Notes
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <select
+                value={categoryId}
+                onChange={(e) => setCategoryId(e.target.value)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              >
+                {expenseCategories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Optional note"
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+          </div>
+
+          {preview && (
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 grid grid-cols-2 gap-2.5 text-xs">
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">New Remaining Principal</div>
+                <div className="font-bold text-slate-900 dark:text-slate-100">
+                  {preview.newRemainingPrincipal.toFixed(2)} {loan.currency}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">Interest Saved</div>
+                <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                  {preview.interestSaved.toFixed(2)} {loan.currency}
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">Months Saved</div>
+                <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                  {preview.monthsSaved} months ({preview.remainingInstallmentsAfter} left)
+                </div>
+              </div>
+              <div>
+                <div className="text-slate-500 dark:text-slate-400">Monthly Installment</div>
+                <div className="font-bold text-slate-900 dark:text-slate-100">
+                  {preview.previousMonthlyPayment.toFixed(2)} → {preview.newMonthlyPayment.toFixed(2)}{" "}
+                  {loan.currency}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {(previewError || error) && (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error || previewError}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving || Boolean(previewError)}
+              className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              {saving ? "Applying..." : "Confirm Repayment"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/** Modal to delay an unpaid installment to a new date or restore its original schedule date. */
+export function DelayLoanInstallmentDialog({
+  loanId,
+  installmentId,
+  loanName,
+  currency,
+  installmentNumber,
+  scheduledDueDate,
+  currentEffectiveDueDate,
+  totalAmount,
+  isDelayed,
+  initialNotes,
+  onClose,
+  onSaved,
+}: {
+  loanId: string;
+  installmentId: string;
+  loanName: string;
+  currency: string;
+  installmentNumber: number;
+  scheduledDueDate: string;
+  currentEffectiveDueDate: string;
+  totalAmount: number;
+  isDelayed: boolean;
+  initialNotes?: string;
+  onClose: () => void;
+  onSaved: (detail: LoanDetail) => void;
+}) {
+  const [delayedDueDate, setDelayedDueDate] = useState(currentEffectiveDueDate);
+  const [notes, setNotes] = useState(initialNotes ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submitDate(targetDate: string | null) {
+    setError(null);
+    if (targetDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+      setError("Please select a valid date.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const updated = await api.delayLoanInstallment(loanId, installmentId, {
+        delayedDueDate: targetDate,
+        notes: notes.trim(),
+      });
+      onSaved(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delay installment");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <CalendarClock className="h-4 w-4 text-amber-500" />
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Reschedule Installment #{installmentNumber}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 text-xs space-y-1">
+          <div className="font-semibold text-slate-800 dark:text-slate-200">{loanName}</div>
+          <div className="text-slate-500 dark:text-slate-400">
+            Original due date: <strong>{scheduledDueDate}</strong> · Amount:{" "}
+            <strong>
+              {totalAmount.toFixed(2)} {currency}
+            </strong>
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitDate(delayedDueDate === scheduledDueDate ? null : delayedDueDate);
+          }}
+          className="space-y-3"
+        >
+          <div>
+            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+              New Payment Date
+            </label>
+            <input
+              type="date"
+              value={delayedDueDate}
+              onChange={(e) => setDelayedDueDate(e.target.value)}
+              required
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+              Reason / Note
+            </label>
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g. Waiting for salary on the 25th"
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+            />
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="flex flex-wrap justify-between gap-2 pt-2">
+            {isDelayed ? (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => submitDate(null)}
+                className="rounded-lg border border-amber-200 dark:border-amber-800 px-3 py-2 text-xs font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+              >
+                Reset to {scheduledDueDate}
+              </button>
+            ) : (
+              <span />
+            )}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50"
+              >
+                {saving ? "Saving..." : "Save Date"}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/** Modal to mark a scheduled or delayed installment as paid and create the linked expense transaction. */
+export function PayLoanInstallmentDialog({
+  loanId,
+  installmentId,
+  loanName,
+  currency,
+  installmentNumber,
+  effectiveDueDate,
+  principalAmount,
+  interestAmount,
+  feeAmount,
+  defaultCardId,
+  defaultCategoryId,
+  cards,
+  categories,
+  fxRates,
+  onClose,
+  onSaved,
+}: {
+  loanId: string;
+  installmentId: string;
+  loanName: string;
+  currency: string;
+  installmentNumber: number;
+  effectiveDueDate: string;
+  principalAmount: number;
+  interestAmount: number;
+  feeAmount: number;
+  defaultCardId: string | null;
+  defaultCategoryId: string | null;
+  cards: Card[];
+  categories: Category[];
+  fxRates: FxRate[];
+  onClose: () => void;
+  onSaved: (detail: LoanDetail) => void;
+}) {
+  const expenseCategories = useMemo(
+    () => categories.filter((c) => c.type === "expense"),
+    [categories]
+  );
+  const defaultRate = useMemo(() => {
+    if (currency === "RON") return 1;
+    return fxRates.find((r) => r.currency === currency)?.rate_to_ron ?? 1;
+  }, [currency, fxRates]);
+
+  const baseAmount = round2(principalAmount + interestAmount);
+  const [paidDate, setPaidDate] = useState(effectiveDueDate);
+  const [cardId, setCardId] = useState(defaultCardId ?? "");
+  const [categoryId, setCategoryId] = useState(
+    defaultCategoryId ?? expenseCategories.find((c) => c.id === "cat_loans")?.id ?? ""
+  );
+  const [exchangeRate, setExchangeRate] = useState(String(defaultRate));
+  const [commissionRon, setCommissionRon] = useState(String(round2(feeAmount * defaultRate)));
+  const [notes, setNotes] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const parsedRate = currency === "RON" ? 1 : Number(exchangeRate) || 1;
+  const parsedComm = Number(commissionRon) || 0;
+  const totalRon = round2(baseAmount * parsedRate + parsedComm);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setSaving(true);
+    try {
+      const updated = await api.payLoanInstallment(loanId, installmentId, {
+        paidDate,
+        cardId: cardId || null,
+        categoryId: categoryId || null,
+        exchangeRate: currency !== "RON" ? parsedRate : undefined,
+        commissionRon: parsedComm,
+        notes: notes.trim(),
+      });
+      onSaved(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to record payment");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Mark Installment #{installmentNumber} Paid
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 text-xs space-y-1">
+          <div className="font-semibold text-slate-800 dark:text-slate-200">{loanName}</div>
+          <div className="text-slate-500 dark:text-slate-400">
+            Principal {principalAmount.toFixed(2)} + Interest {interestAmount.toFixed(2)}
+            {feeAmount > 0 ? ` + Fee ${feeAmount.toFixed(2)}` : ""} {currency}
+          </div>
+          <div className="font-semibold text-slate-900 dark:text-slate-100">
+            Total settled: {formatRon(totalRon)}
+          </div>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Payment Date
+              </label>
+              <input
+                type="date"
+                value={paidDate}
+                onChange={(e) => setPaidDate(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Paid From Card
+              </label>
+              <select
+                value={cardId}
+                onChange={(e) => setCardId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              >
+                <option value="">No card / Cash</option>
+                {cards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Category
+              </label>
+              <select
+                value={categoryId}
+                onChange={(e) => setCategoryId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              >
+                {expenseCategories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Commission / Fee (RON)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={commissionRon}
+                onChange={(e) => setCommissionRon(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            {currency !== "RON" && (
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                  Exchange Rate ({currency} → RON)
+                </label>
+                <input
+                  type="number"
+                  step="0.0001"
+                  min="0.0001"
+                  value={exchangeRate}
+                  onChange={(e) => setExchangeRate(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                />
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+              Notes
+            </label>
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Optional payment note"
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+            />
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              {saving ? "Recording..." : "Mark Paid"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,823 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ArrowLeft,
+  CalendarClock,
+  CheckCircle2,
+  FastForward,
+  Landmark,
+  Pencil,
+  Percent,
+  Plus,
+  RotateCcw,
+  Trash2,
+} from "lucide-react";
+import { api, formatRon } from "../api";
+import { isPlainLeftClick } from "../router";
+import type {
+  Card,
+  Category,
+  FxRate,
+  Loan,
+  LoanDetail,
+  LoanInstallment,
+} from "../types";
+import {
+  DelayLoanInstallmentDialog,
+  LoanFormModal,
+  PayLoanInstallmentDialog,
+  PrepaymentModal,
+  RateChangeModal,
+} from "./LoanModals";
+
+type ScheduleFilter = "all" | "unpaid" | "delayed" | "paid";
+
+/** Loans portfolio view and detailed month-by-month amortization schedule manager. */
+export function LoansTab({
+  month,
+  loans,
+  cards,
+  categories,
+  fxRates,
+  selectedLoanId,
+  hrefForLoan,
+  onSelectLoan,
+  onChanged,
+}: {
+  month: string;
+  loans: Loan[];
+  cards: Card[];
+  categories: Category[];
+  fxRates: FxRate[];
+  selectedLoanId: string | null;
+  hrefForLoan: (loanId: string) => string;
+  onSelectLoan: (loanId: string | null) => void;
+  onChanged: () => void;
+}) {
+  const [detail, setDetail] = useState<LoanDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [scheduleFilter, setScheduleFilter] = useState<ScheduleFilter>("all");
+
+  const [creatingLoan, setCreatingLoan] = useState(false);
+  const [editingDetail, setEditingDetail] = useState<LoanDetail | null>(null);
+  const [changingApr, setChangingApr] = useState(false);
+  const [prepaying, setPrepaying] = useState(false);
+  const [delayTarget, setDelayTarget] = useState<LoanInstallment | null>(null);
+  const [payTarget, setPayTarget] = useState<LoanInstallment | null>(null);
+
+  const loadDetail = useCallback(async (id: string) => {
+    setLoadingDetail(true);
+    setDetailError(null);
+    try {
+      const res = await api.getLoanDetail(id);
+      setDetail(res);
+    } catch (err) {
+      setDetail(null);
+      setDetailError(err instanceof Error ? err.message : "Failed to load loan details");
+    } finally {
+      setLoadingDetail(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (selectedLoanId) {
+      loadDetail(selectedLoanId);
+    } else {
+      setDetail(null);
+      setDetailError(null);
+    }
+  }, [selectedLoanId, loadDetail]);
+
+  const portfolioStats = useMemo(() => {
+    const totalRemainingRon = loans.reduce((s, l) => s + l.remaining_principal_ron, 0);
+    const totalOriginalRon = loans.reduce((s, l) => s + l.principal_ron, 0);
+    const delayedCount = loans.reduce((s, l) => s + l.delayed_installments_count, 0);
+    const nextMonthDueRon = loans.reduce((s, l) => {
+      if (l.next_installment && l.next_installment.effective_due_date.startsWith(month)) {
+        return s + l.next_installment.total_amount * l.fx_rate_to_ron;
+      }
+      return s;
+    }, 0);
+    return { totalRemainingRon, totalOriginalRon, delayedCount, nextMonthDueRon };
+  }, [loans, month]);
+
+  async function handleDeleteLoan(id: string) {
+    await api.deleteLoan(id);
+    if (selectedLoanId === id) {
+      onSelectLoan(null);
+    }
+    onChanged();
+  }
+
+  async function handleUnpay(inst: LoanInstallment) {
+    if (!detail) return;
+    const updated = await api.unpayLoanInstallment(detail.loan.id, inst.id);
+    setDetail(updated);
+    onChanged();
+  }
+
+  // ---------------- Detail View ----------------
+  if (selectedLoanId) {
+    if (loadingDetail && !detail) {
+      return (
+        <div className="py-16 text-center text-sm text-slate-500 dark:text-slate-400">
+          Loading loan schedule...
+        </div>
+      );
+    }
+
+    if (detailError || !detail) {
+      return (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-3">
+          <p className="text-sm text-rose-600 dark:text-rose-400">
+            {detailError || "Loan not found"}
+          </p>
+          <button
+            type="button"
+            onClick={() => onSelectLoan(null)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Back to Loans
+          </button>
+        </div>
+      );
+    }
+
+    const { loan, installments, rateChanges, prepayments } = detail;
+    const paidPct =
+      loan.principal > 0
+        ? Math.min(100, Math.round(((loan.principal - loan.remaining_principal) / loan.principal) * 100))
+        : 0;
+
+    const visibleInstallments = installments.filter((inst) => {
+      if (scheduleFilter === "unpaid") return inst.status !== "paid";
+      if (scheduleFilter === "delayed") return inst.status === "delayed";
+      if (scheduleFilter === "paid") return inst.status === "paid";
+      return true;
+    });
+
+    return (
+      <div className="space-y-6">
+        {/* Top bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onSelectLoan(null)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              All Loans
+            </button>
+            <div>
+              <div className="flex items-center gap-2">
+                <span
+                  className="h-3 w-3 rounded-full"
+                  style={{ backgroundColor: loan.color }}
+                />
+                <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                  {loan.name}
+                </h2>
+                <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold uppercase text-slate-600 dark:text-slate-300">
+                  {loan.loan_type}
+                </span>
+                <span className="rounded-full bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-700 dark:text-indigo-300">
+                  {loan.schedule_mode === "generated" ? "Auto Amortization" : "Custom Schedule"}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {loan.lender ? `${loan.lender} · ` : ""}
+                Started {loan.start_date} · Due day {loan.due_day}
+                {loan.default_card_name ? ` · Default card: ${loan.default_card_name}` : ""}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {loan.schedule_mode === "generated" && loan.remaining_installments_count > 0 && (
+              <button
+                type="button"
+                onClick={() => setChangingApr(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 px-3 py-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50"
+              >
+                <Percent className="h-3.5 w-3.5" />
+                Change APR
+              </button>
+            )}
+            {loan.remaining_principal > 0 && (
+              <button
+                type="button"
+                onClick={() => setPrepaying(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                <FastForward className="h-3.5 w-3.5" />
+                Repay in Advance
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setEditingDetail(detail)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+              Edit
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDeleteLoan(loan.id)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-900/70 px-3 py-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete
+            </button>
+          </div>
+        </div>
+
+        {/* Loan KPI strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Remaining Principal
+            </div>
+            <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
+              {loan.remaining_principal.toFixed(2)} {loan.currency}
+            </div>
+            {loan.currency !== "RON" && (
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                ≈ {formatRon(loan.remaining_principal_ron)}
+              </div>
+            )}
+            <div className="mt-2 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+              <div
+                className="h-full rounded-full transition-all"
+                style={{ width: `${paidPct}%`, backgroundColor: loan.color }}
+              />
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              {paidPct}% repaid of {loan.principal.toFixed(2)} {loan.currency}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Current APR & Progress
+            </div>
+            <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
+              {loan.schedule_mode === "generated" ? `${loan.current_apr}% APR` : "Custom"}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {loan.paid_installments_count} paid · {loan.remaining_installments_count} remaining
+              {loan.delayed_installments_count > 0
+                ? ` · ${loan.delayed_installments_count} delayed`
+                : ""}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Next Installment Due
+            </div>
+            {loan.next_installment ? (
+              <>
+                <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
+                  {loan.next_installment.total_amount.toFixed(2)} {loan.currency}
+                </div>
+                <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Due {loan.next_installment.effective_due_date} (#
+                  {loan.next_installment.installment_number})
+                </div>
+              </>
+            ) : (
+              <div className="mt-1.5 text-base font-bold text-emerald-600 dark:text-emerald-400">
+                Fully Paid
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Total Paid / Remaining Interest
+            </div>
+            <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
+              {loan.total_paid_amount.toFixed(2)} {loan.currency}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Future interest: {loan.total_remaining_interest.toFixed(2)} {loan.currency}
+              {loan.total_remaining_fees > 0
+                ? ` · Fees: ${loan.total_remaining_fees.toFixed(2)}`
+                : ""}
+            </div>
+          </div>
+        </div>
+
+        {/* History panels if any */}
+        {(rateChanges.length > 0 || prepayments.length > 0) && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {rateChanges.length > 0 && (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-2.5">
+                  APR Change History
+                </h3>
+                <div className="space-y-2 text-xs">
+                  {rateChanges.map((rc) => (
+                    <div
+                      key={rc.id}
+                      className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-800/60 px-3 py-2"
+                    >
+                      <div>
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          {rc.previous_apr}% → {rc.new_apr}%
+                        </span>{" "}
+                        <span className="text-slate-500 dark:text-slate-400">
+                          from #{rc.effective_from_installment} ({rc.effective_date})
+                        </span>
+                        {rc.notes && (
+                          <div className="text-[11px] text-slate-400">{rc.notes}</div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {prepayments.length > 0 && (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-2.5">
+                  Advance Repayments
+                </h3>
+                <div className="space-y-2 text-xs">
+                  {prepayments.map((lp) => (
+                    <div
+                      key={lp.id}
+                      className="flex items-center justify-between rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2"
+                    >
+                      <div>
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          {lp.amount.toFixed(2)} {loan.currency}
+                        </span>{" "}
+                        <span className="text-slate-500 dark:text-slate-400">
+                          on {lp.payment_date} ·{" "}
+                          {lp.strategy === "reduce_term" ? "Reduced term" : "Lowered installment"}
+                        </span>
+                        {lp.notes && (
+                          <div className="text-[11px] text-slate-400">{lp.notes}</div>
+                        )}
+                      </div>
+                      <div className="text-right text-emerald-700 dark:text-emerald-400 font-semibold">
+                        -{lp.months_saved} mo · {lp.interest_saved.toFixed(2)} int. saved
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Amortization Schedule Table */}
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-4 py-3">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Month-by-Month Amortization Schedule ({visibleInstallments.length})
+            </h3>
+            <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium">
+              {(["all", "unpaid", "delayed", "paid"] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setScheduleFilter(f)}
+                  className={`rounded-md px-2.5 py-1 capitalize transition ${
+                    scheduleFilter === f
+                      ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                      : "text-slate-600 dark:text-slate-400"
+                  }`}
+                >
+                  {f}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-left font-medium text-slate-500 dark:text-slate-400">
+                  <th className="px-4 py-2.5">#</th>
+                  <th className="px-4 py-2.5">Due Date</th>
+                  <th className="px-4 py-2.5 text-right">Principal</th>
+                  <th className="px-4 py-2.5 text-right">Interest</th>
+                  <th className="px-4 py-2.5 text-right">Fees</th>
+                  <th className="px-4 py-2.5 text-right">Total ({loan.currency})</th>
+                  <th className="px-4 py-2.5 text-right">Remaining</th>
+                  <th className="px-4 py-2.5 text-center">APR</th>
+                  <th className="px-4 py-2.5 text-center">Status</th>
+                  <th className="px-4 py-2.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {visibleInstallments.length === 0 ? (
+                  <tr>
+                    <td colSpan={10} className="px-4 py-8 text-center text-slate-400">
+                      No installments match this filter.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleInstallments.map((inst) => (
+                    <tr
+                      key={inst.id}
+                      className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/50 ${
+                        inst.status === "paid" ? "opacity-75" : ""
+                      }`}
+                    >
+                      <td className="px-4 py-2.5 font-mono text-slate-500">
+                        {inst.installment_number}
+                      </td>
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">
+                          {inst.effective_due_date}
+                        </div>
+                        {inst.delayed_due_date && (
+                          <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                            Original: {inst.scheduled_due_date}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-slate-700 dark:text-slate-300">
+                        {inst.principal_amount.toFixed(2)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-slate-600 dark:text-slate-400">
+                        {inst.interest_amount.toFixed(2)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-rose-600 dark:text-rose-400">
+                        {inst.fee_amount > 0 ? inst.fee_amount.toFixed(2) : "—"}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {inst.total_amount.toFixed(2)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-slate-500 dark:text-slate-400">
+                        {inst.remaining_balance.toFixed(2)}
+                      </td>
+                      <td className="px-4 py-2.5 text-center text-slate-500">
+                        {loan.schedule_mode === "generated" ? `${inst.apr_applied}%` : "—"}
+                      </td>
+                      <td className="px-4 py-2.5 text-center">
+                        {inst.status === "paid" ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                            <CheckCircle2 className="h-3 w-3" /> Paid {inst.paid_date}
+                          </span>
+                        ) : inst.status === "delayed" ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                            <CalendarClock className="h-3 w-3" /> Delayed
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                            Scheduled
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        {inst.status === "paid" ? (
+                          <button
+                            type="button"
+                            onClick={() => handleUnpay(inst)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Undo
+                          </button>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setDelayTarget(inst)}
+                              className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                            >
+                              <CalendarClock className="h-3 w-3" />
+                              Delay
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPayTarget(inst)}
+                              className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                            >
+                              <CheckCircle2 className="h-3 w-3" />
+                              Pay
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {editingDetail && (
+          <LoanFormModal
+            loanDetail={editingDetail}
+            cards={cards}
+            categories={categories}
+            onClose={() => setEditingDetail(null)}
+            onSaved={(updated) => {
+              setEditingDetail(null);
+              setDetail(updated);
+              onChanged();
+            }}
+          />
+        )}
+
+        {changingApr && (
+          <RateChangeModal
+            loan={loan}
+            installments={installments}
+            onClose={() => setChangingApr(false)}
+            onSaved={(updated) => {
+              setChangingApr(false);
+              setDetail(updated);
+              onChanged();
+            }}
+          />
+        )}
+
+        {prepaying && (
+          <PrepaymentModal
+            loan={loan}
+            cards={cards}
+            categories={categories}
+            onClose={() => setPrepaying(false)}
+            onSaved={(updated) => {
+              setPrepaying(false);
+              setDetail(updated);
+              onChanged();
+            }}
+          />
+        )}
+
+        {delayTarget && (
+          <DelayLoanInstallmentDialog
+            loanId={loan.id}
+            installmentId={delayTarget.id}
+            loanName={loan.name}
+            currency={loan.currency}
+            installmentNumber={delayTarget.installment_number}
+            scheduledDueDate={delayTarget.scheduled_due_date}
+            currentEffectiveDueDate={delayTarget.effective_due_date}
+            totalAmount={delayTarget.total_amount}
+            isDelayed={delayTarget.status === "delayed"}
+            initialNotes={delayTarget.notes}
+            onClose={() => setDelayTarget(null)}
+            onSaved={(updated) => {
+              setDelayTarget(null);
+              setDetail(updated);
+              onChanged();
+            }}
+          />
+        )}
+
+        {payTarget && (
+          <PayLoanInstallmentDialog
+            loanId={loan.id}
+            installmentId={payTarget.id}
+            loanName={loan.name}
+            currency={loan.currency}
+            installmentNumber={payTarget.installment_number}
+            effectiveDueDate={payTarget.effective_due_date}
+            principalAmount={payTarget.principal_amount}
+            interestAmount={payTarget.interest_amount}
+            feeAmount={payTarget.fee_amount}
+            defaultCardId={loan.default_card_id}
+            defaultCategoryId={loan.default_category_id}
+            cards={cards}
+            categories={categories}
+            fxRates={fxRates}
+            onClose={() => setPayTarget(null)}
+            onSaved={(updated) => {
+              setPayTarget(null);
+              setDetail(updated);
+              onChanged();
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
+  // ---------------- Portfolio List View ----------------
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+            Loans & Amortization Schedules
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Track mortgages, personal loans, and shopping installments. Scheduled payments flow into
+            your monthly timeline & reports automatically.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setCreatingLoan(true)}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 transition"
+        >
+          <Plus className="h-4 w-4" />
+          Add Loan
+        </button>
+      </div>
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Active Loans</div>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100">
+            {loans.length}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Original: {formatRon(portfolioStats.totalOriginalRon)}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Total Remaining Debt
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-rose-600 dark:text-rose-400">
+            {formatRon(portfolioStats.totalRemainingRon)}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Across all currencies (RON eq.)
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Due in {month}
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100">
+            {formatRon(portfolioStats.nextMonthDueRon)}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Included in cashflow timeline
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Delayed Installments
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-amber-600 dark:text-amber-400">
+            {portfolioStats.delayedCount}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Rescheduled to custom dates
+          </div>
+        </div>
+      </div>
+
+      {loans.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-12 text-center space-y-3">
+          <Landmark className="mx-auto h-10 w-10 text-slate-400" />
+          <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+            No loans tracked yet
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            Add a mortgage with auto-calculated amortization (supporting future APR changes) or a
+            shopping loan with your exact month-by-month breakdown.
+          </p>
+          <button
+            type="button"
+            onClick={() => setCreatingLoan(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+          >
+            <Plus className="h-4 w-4" />
+            Add Your First Loan
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {loans.map((loan) => {
+            const pct =
+              loan.principal > 0
+                ? Math.min(
+                    100,
+                    Math.round(((loan.principal - loan.remaining_principal) / loan.principal) * 100)
+                  )
+                : 0;
+            return (
+              <div
+                key={loan.id}
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs flex flex-col justify-between gap-4 hover:border-indigo-300 dark:hover:border-indigo-700 transition"
+              >
+                <div className="space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <a
+                      href={hrefForLoan(loan.id)}
+                      onClick={(e) => {
+                        if (isPlainLeftClick(e)) {
+                          e.preventDefault();
+                          onSelectLoan(loan.id);
+                        }
+                      }}
+                      className="min-w-0 group"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: loan.color }}
+                        />
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 truncate">
+                          {loan.name}
+                        </h3>
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {loan.lender || loan.loan_type} ·{" "}
+                        {loan.schedule_mode === "generated"
+                          ? `${loan.current_apr}% APR`
+                          : "Custom schedule"}
+                      </p>
+                    </a>
+                    {loan.delayed_installments_count > 0 && (
+                      <span className="shrink-0 rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300">
+                        {loan.delayed_installments_count} delayed
+                      </span>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-xs text-slate-500 dark:text-slate-400">Remaining</span>
+                      <span className="text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                        {loan.remaining_principal.toFixed(2)} {loan.currency}
+                      </span>
+                    </div>
+                    {loan.currency !== "RON" && (
+                      <div className="text-right text-[11px] text-slate-400">
+                        ≈ {formatRon(loan.remaining_principal_ron)}
+                      </div>
+                    )}
+                    <div className="mt-2 h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all"
+                        style={{ width: `${pct}%`, backgroundColor: loan.color }}
+                      />
+                    </div>
+                    <div className="mt-1 flex justify-between text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>{pct}% repaid</span>
+                      <span>
+                        {loan.paid_installments_count}/{loan.total_installments_count} installments
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="border-t border-slate-100 dark:border-slate-800 pt-3 flex items-center justify-between gap-2 text-xs">
+                  <div className="text-slate-600 dark:text-slate-400">
+                    {loan.next_installment ? (
+                      <>
+                        Next: <strong>{loan.next_installment.effective_due_date}</strong> ·{" "}
+                        {loan.next_installment.total_amount.toFixed(2)} {loan.currency}
+                      </>
+                    ) : (
+                      <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                        Paid in full
+                      </span>
+                    )}
+                  </div>
+                  <a
+                    href={hrefForLoan(loan.id)}
+                    onClick={(e) => {
+                      if (isPlainLeftClick(e)) {
+                        e.preventDefault();
+                        onSelectLoan(loan.id);
+                      }
+                    }}
+                    className="shrink-0 font-semibold text-indigo-600 hover:text-indigo-500 dark:text-indigo-400"
+                  >
+                    Schedule →
+                  </a>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {creatingLoan && (
+        <LoanFormModal
+          cards={cards}
+          categories={categories}
+          onClose={() => setCreatingLoan(false)}
+          onSaved={(saved) => {
+            setCreatingLoan(false);
+            onChanged();
+            onSelectLoan(saved.loan.id);
+          }}
+        />
+      )}
+    </div>
+  );
+}

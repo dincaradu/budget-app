@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 
-export type TabId = "overview" | "transactions" | "cards" | "bank" | "receipts" | "settings";
+export type TabId = "overview" | "transactions" | "cards" | "loans" | "bank" | "receipts" | "settings";
 export type TxTypeFilter = "all" | "income" | "expense";
 export type TxStatusFilter = "all" | "matched" | "unmatched";
 export type BankStatusFilter = "unmatched" | "matched" | "all";
@@ -10,6 +10,7 @@ export interface AppRoute {
   tab: TabId;
   month: string;
   receiptId: string | null;
+  loanId: string | null;
   txType: TxTypeFilter;
   txStatus: TxStatusFilter;
   txCardId: string;
@@ -21,6 +22,7 @@ export const TAB_TITLES: Record<TabId, string> = {
   overview: "Charts & Reports",
   transactions: "Income & Expenses",
   cards: "Cards",
+  loans: "Loans",
   bank: "Bank Matching",
   receipts: "Receipts & Items",
   settings: "Budgets & AI",
@@ -44,6 +46,7 @@ export function createDefaultRoute(tab: TabId, month: string): AppRoute {
     tab,
     month: isValidMonth(month) ? month : getDefaultMonth(),
     receiptId: null,
+    loanId: null,
     txType: "all",
     txStatus: "all",
     txCardId: "all",
@@ -71,11 +74,18 @@ export function parseRoute(
 
   let tab: TabId = "overview";
   let receiptId: string | null = null;
+  let loanId: string | null = null;
 
   if (segments.length === 0 || (segments.length === 1 && segments[0] === "overview")) {
     tab = "overview";
   } else if (segments.length === 1 && segments[0] === "cards") {
     tab = "cards";
+  } else if (segments[0] === "loans" && segments.length <= 2) {
+    tab = "loans";
+    if (segments.length === 2) {
+      const decoded = safeDecodeSegment(segments[1]);
+      loanId = decoded.trim().length > 0 ? decoded : null;
+    }
   } else if (segments.length === 1 && segments[0] === "transactions") {
     tab = "transactions";
   } else if (segments.length === 1 && segments[0] === "bank") {
@@ -96,6 +106,7 @@ export function parseRoute(
 
   const route = createDefaultRoute(tab, month);
   route.receiptId = tab === "receipts" ? receiptId : null;
+  route.loanId = tab === "loans" ? loanId : null;
 
   if (tab === "transactions") {
     const rawType = params.get("type");
@@ -126,6 +137,8 @@ export function buildRouteUrl(route: AppRoute, defaultMonth = getDefaultMonth())
   let pathname = "/";
   if (route.tab === "cards") {
     pathname = "/cards";
+  } else if (route.tab === "loans") {
+    pathname = route.loanId ? `/loans/${encodeURIComponent(route.loanId)}` : "/loans";
   } else if (route.tab === "transactions") {
     pathname = "/transactions";
   } else if (route.tab === "bank") {
@@ -262,6 +275,19 @@ export function useAppRoute() {
     [navigate]
   );
 
+  const setLoanId = useCallback(
+    (loanId: string | null, options?: { replace?: boolean }) => {
+      navigate(
+        {
+          ...createDefaultRoute("loans", routeRef.current.month),
+          loanId,
+        },
+        options
+      );
+    },
+    [navigate]
+  );
+
   const setTransactionFilters = useCallback(
     (
       patch: Partial<{
@@ -277,6 +303,7 @@ export function useAppRoute() {
           ...current,
           tab: "transactions",
           receiptId: null,
+          loanId: null,
           txType: patch.txType ?? current.txType,
           txStatus: patch.txStatus ?? current.txStatus,
           txCardId: patch.txCardId ?? current.txCardId,
@@ -295,6 +322,7 @@ export function useAppRoute() {
           ...routeRef.current,
           tab: "bank",
           receiptId: null,
+          loanId: null,
           bankStatus,
         },
         { replace: true }
@@ -320,15 +348,29 @@ export function useAppRoute() {
     [defaultMonth, route.month]
   );
 
+  const hrefForLoan = useCallback(
+    (loanId: string) =>
+      buildRouteUrl(
+        {
+          ...createDefaultRoute("loans", route.month),
+          loanId,
+        },
+        defaultMonth
+      ),
+    [defaultMonth, route.month]
+  );
+
   return {
     route,
     navigate,
     navigateToTab,
     setMonth,
     setReceiptId,
+    setLoanId,
     setTransactionFilters,
     setBankStatus,
     hrefForTab,
     hrefForReceipt,
+    hrefForLoan,
   };
 }
