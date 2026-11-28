@@ -18,6 +18,21 @@ export interface AppOptions {
   uploadsDir?: string;
 }
 
+const TRANSACTION_LEDGER_CTE = `
+  WITH ledger AS (
+    SELECT t.*,
+           ROUND(
+             SUM(CASE WHEN t.type = 'income' THEN t.total_ron ELSE -t.total_ron END)
+             OVER (
+               ORDER BY t.date ASC, t.created_at ASC, t.id ASC
+               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+             ),
+             2
+           ) as balance_after_ron
+    FROM transactions t
+  )
+`;
+
 function hashBankEntry(
   bookingDate: string,
   direction: string,
@@ -68,6 +83,21 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
   const uploadsDir =
     options?.uploadsDir ?? resolve(import.meta.dir, "../uploads/receipts");
   mkdirSync(uploadsDir, { recursive: true });
+
+  function getTransactionById(id: string) {
+    return db
+      .query(
+        `${TRANSACTION_LEDGER_CTE}
+         SELECT t.*,
+                c.name as category_name,
+                c.color as category_color,
+                (SELECT COUNT(*) FROM receipt_items ri WHERE ri.receipt_id = t.receipt_id) as receipt_item_count
+         FROM ledger t
+         LEFT JOIN categories c ON c.id = t.category_id
+         WHERE t.id = ?`
+      )
+      .get(id);
+  }
 
   return new Elysia()
     .use(cors())
@@ -236,14 +266,15 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
       return db
         .query(
-          `SELECT t.*,
+          `${TRANSACTION_LEDGER_CTE}
+           SELECT t.*,
                   c.name as category_name,
                   c.color as category_color,
                   (SELECT COUNT(*) FROM receipt_items ri WHERE ri.receipt_id = t.receipt_id) as receipt_item_count
-           FROM transactions t
+           FROM ledger t
            LEFT JOIN categories c ON c.id = t.category_id
            ${where}
-           ORDER BY t.date DESC, t.created_at DESC`
+           ORDER BY t.date DESC, t.created_at DESC, t.id DESC`
         )
         .all(...params);
     })
@@ -289,13 +320,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           now
         );
 
-        return db
-          .query(
-            `SELECT t.*, c.name as category_name, c.color as category_color
-             FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
-             WHERE t.id = ?`
-          )
-          .get(id);
+        return getTransactionById(id);
       },
       {
         body: t.Object({
@@ -405,16 +430,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           params.id
         );
 
-        return db
-          .query(
-            `SELECT t.*,
-                    c.name as category_name,
-                    c.color as category_color,
-                    (SELECT COUNT(*) FROM receipt_items ri WHERE ri.receipt_id = t.receipt_id) as receipt_item_count
-             FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
-             WHERE t.id = ?`
-          )
-          .get(params.id);
+        return getTransactionById(params.id);
       },
       {
         body: t.Object({

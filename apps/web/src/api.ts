@@ -218,7 +218,8 @@ export const api = {
 };
 
 export function formatRon(value: number): string {
-  return `${value.toLocaleString("en-US", {
+  const safe = Math.abs(value) < 0.0001 ? 0 : value;
+  return `${safe.toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })} RON`;

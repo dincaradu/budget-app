@@ -27,6 +27,7 @@ export interface Transaction {
   exchange_rate: number;
   commission_ron: number;
   total_ron: number;
+  balance_after_ron?: number;
   source: "manual" | "receipt" | "bank_import";
   reconciliation_status: "unmatched" | "matched";
   receipt_id: string | null;

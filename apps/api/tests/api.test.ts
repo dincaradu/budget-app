@@ -346,4 +346,128 @@ describe("Budget API end-to-end flows", () => {
     });
     expect(blankDescRes.status).toBe(400);
   });
+
+  test("computes cumulative balance_after_ron across months, filters, edits, and deletes", async () => {
+    const { app } = makeTestApp();
+
+    // 1. October income with commission: net total_ron = 1000 - 10 = 990
+    const octIncome = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-10-28",
+        description: "October Freelance",
+        categoryId: "cat_freelance",
+        originalAmount: 1000,
+        originalCurrency: "RON",
+        commissionRon: 10,
+      }),
+    });
+    expect(octIncome.status).toBe(200);
+    expect(octIncome.data.total_ron).toBe(990);
+    expect(octIncome.data.balance_after_ron).toBe(990);
+
+    // 2. November expense exceeding carry-over balance (goes negative): 990 - 1200 = -210
+    const novBigExpense = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-02",
+        description: "Rent",
+        categoryId: "cat_housing",
+        originalAmount: 1200,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(novBigExpense.status).toBe(200);
+    expect(novBigExpense.data.balance_after_ron).toBe(-210);
+
+    // 3. Same-day subsequent income & expense (small delay ensures distinct created_at)
+    const novSalary = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-11-05",
+        description: "Salary",
+        categoryId: "cat_salary",
+        originalAmount: 2000,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(novSalary.status).toBe(200);
+    expect(novSalary.data.balance_after_ron).toBe(1790);
+
+    await Bun.sleep(2);
+
+    const novCoffee = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-05",
+        description: "Coffee",
+        categoryId: "cat_dining",
+        originalAmount: 25.5,
+        originalCurrency: "RON",
+        commissionRon: 1.5,
+      }),
+    });
+    expect(novCoffee.status).toBe(200);
+    expect(novCoffee.data.total_ron).toBe(27);
+    expect(novCoffee.data.balance_after_ron).toBe(1763);
+
+    // 4. Query November transactions: newest-first order with carry-over balance
+    const novList = await req(app, "/api/transactions?month=2026-11");
+    expect(novList.status).toBe(200);
+    expect(novList.data.map((t: { id: string }) => t.id)).toEqual([
+      novCoffee.data.id,
+      novSalary.data.id,
+      novBigExpense.data.id,
+    ]);
+    expect(novList.data.map((t: { balance_after_ron: number }) => t.balance_after_ron)).toEqual([
+      1763,
+      1790,
+      -210,
+    ]);
+
+    // 5. Filtering by type preserves each row's true ledger balance_after_ron
+    const novExpenses = await req(app, "/api/transactions?month=2026-11&type=expense");
+    expect(novExpenses.status).toBe(200);
+    expect(novExpenses.data.map((t: { id: string }) => t.id)).toEqual([
+      novCoffee.data.id,
+      novBigExpense.data.id,
+    ]);
+    expect(novExpenses.data.map((t: { balance_after_ron: number }) => t.balance_after_ron)).toEqual([
+      1763,
+      -210,
+    ]);
+
+    // 6. Edit October income and delete Rent -> downstream November balances update
+    const octPatch = await req(app, `/api/transactions/${octIncome.data.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ originalAmount: 1500, commissionRon: 0 }),
+    });
+    expect(octPatch.status).toBe(200);
+    expect(octPatch.data.balance_after_ron).toBe(1500);
+
+    const delRent = await req(app, `/api/transactions/${novBigExpense.data.id}`, {
+      method: "DELETE",
+    });
+    expect(delRent.status).toBe(200);
+
+    const novAfterUpdate = await req(app, "/api/transactions?month=2026-11");
+    expect(novAfterUpdate.status).toBe(200);
+    expect(novAfterUpdate.data.map((t: { id: string }) => t.id)).toEqual([
+      novCoffee.data.id,
+      novSalary.data.id,
+    ]);
+    expect(novAfterUpdate.data.map((t: { balance_after_ron: number }) => t.balance_after_ron)).toEqual([
+      3473, // 1500 + 2000 - 27
+      3500, // 1500 + 2000
+    ]);
+  });
 });

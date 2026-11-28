@@ -103,6 +103,7 @@ export function TransactionsTab({
                 <th className="px-4 py-3 text-right">Original</th>
                 <th className="px-4 py-3 text-right">Commission</th>
                 <th className="px-4 py-3 text-right">Total (RON)</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">Balance (RON)</th>
                 <th className="px-4 py-3 text-center">Bank</th>
                 <th className="px-4 py-3" />
               </tr>
@@ -110,12 +111,15 @@ export function TransactionsTab({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {visibleTransactions.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
+                  <td colSpan={9} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
                     No transactions found for {month}.
                   </td>
                 </tr>
               ) : (
-                visibleTransactions.map((tx) => (
+                visibleTransactions.map((tx) => {
+                  const rawBalance = tx.balance_after_ron ?? 0;
+                  const balanceAfter = Math.abs(rawBalance) < 0.0001 ? 0 : rawBalance;
+                  return (
                   <tr key={tx.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/60">
                     <td className="px-4 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">{tx.date}</td>
                     <td className="px-4 py-3">
@@ -156,6 +160,15 @@ export function TransactionsTab({
                       {tx.type === "income" ? "+" : "-"}
                       {formatRon(tx.total_ron)}
                     </td>
+                    <td
+                      className={`px-4 py-3 text-right whitespace-nowrap font-semibold tabular-nums ${
+                        balanceAfter < 0
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-slate-800 dark:text-slate-200"
+                      }`}
+                    >
+                      {formatRon(balanceAfter)}
+                    </td>
                     <td className="px-4 py-3 text-center">
                       {tx.reconciliation_status === "matched" ? (
                         <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
@@ -190,7 +203,8 @@ export function TransactionsTab({
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
