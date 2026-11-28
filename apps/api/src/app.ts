@@ -32,6 +32,15 @@ import {
 } from "./services/loans";
 import { findMatchSuggestions, type BankEntryRecord } from "./services/reconciliation";
 import { parseReceiptWithAi } from "./services/receiptAi";
+import {
+  addMonthsYm,
+  computeOccurrencesForRule,
+  normalizeMonthlyEquivalent,
+  parseYearMonth,
+  type RecurringExpenseType,
+  type RecurringFrequency,
+  type RecurringOccurrenceStatus,
+} from "./services/recurring";
 
 export interface AppOptions {
   uploadsDir?: string;
@@ -46,6 +55,10 @@ const TRANSACTION_LEDGER_CTE = `
            li_paid.status as loan_installment_status,
            li_paid.scheduled_due_date as loan_scheduled_due_date,
            li_paid.installment_number as loan_installment_number,
+           ro_billed.status as recurring_occurrence_status,
+           re_billed.is_variable as recurring_is_variable,
+           re_billed.expense_type as recurring_expense_type,
+           ro_billed.period_month as recurring_period_month,
            CAST(
              ROUND(
                CAST(
@@ -60,6 +73,8 @@ const TRANSACTION_LEDGER_CTE = `
            ) as balance_after_ron
     FROM transactions t
     LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
+    LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
+    LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
   )
 `;
 
@@ -87,15 +102,23 @@ const TIMELINE_LEDGER_CTE = `
            t.loan_id,
            t.loan_installment_id,
            t.loan_prepayment_id,
+           t.recurring_expense_id,
+           t.recurring_occurrence_id,
            t.notes,
            t.created_at,
            t.updated_at,
            0 as is_planned,
            li_paid.status as loan_installment_status,
            li_paid.scheduled_due_date as loan_scheduled_due_date,
-           li_paid.installment_number as loan_installment_number
+           li_paid.installment_number as loan_installment_number,
+           ro_billed.status as recurring_occurrence_status,
+           re_billed.is_variable as recurring_is_variable,
+           re_billed.expense_type as recurring_expense_type,
+           ro_billed.period_month as recurring_period_month
     FROM transactions t
     LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
+    LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
+    LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
     UNION ALL
     SELECT ('plan_' || li.id) as id,
            'expense' as type,
@@ -119,17 +142,63 @@ const TIMELINE_LEDGER_CTE = `
            l.id as loan_id,
            li.id as loan_installment_id,
            CAST(NULL AS TEXT) as loan_prepayment_id,
+           CAST(NULL AS TEXT) as recurring_expense_id,
+           CAST(NULL AS TEXT) as recurring_occurrence_id,
            li.notes as notes,
            li.created_at as created_at,
            li.updated_at as updated_at,
            1 as is_planned,
            li.status as loan_installment_status,
            li.scheduled_due_date as loan_scheduled_due_date,
-           li.installment_number as loan_installment_number
+           li.installment_number as loan_installment_number,
+           CAST(NULL AS TEXT) as recurring_occurrence_status,
+           CAST(NULL AS INTEGER) as recurring_is_variable,
+           CAST(NULL AS TEXT) as recurring_expense_type,
+           CAST(NULL AS TEXT) as recurring_period_month
     FROM loan_installments li
     JOIN loans l ON l.id = li.loan_id
     LEFT JOIN fx_rates fx ON fx.currency = l.currency
     WHERE li.status IN ('scheduled', 'delayed')
+    UNION ALL
+    SELECT ('rec_' || ro.id) as id,
+           'expense' as type,
+           ro.due_date as date,
+           re.name as description,
+           re.merchant as merchant,
+           COALESCE(re.default_category_id, 'cat_other') as category_id,
+           re.default_card_id as card_id,
+           CAST(ROUND(CAST(re.amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
+           re.currency as original_currency,
+           CAST(ROUND(CAST(re.amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
+           CAST(COALESCE(fx.rate_to_ron, 1) AS DOUBLE PRECISION) as exchange_rate,
+           COALESCE(fx.source, 'manual') as exchange_rate_source,
+           fx.rate_date as exchange_rate_date,
+           CAST(0 AS DOUBLE PRECISION) as commission_ron,
+           CAST(ROUND(CAST(re.amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as total_ron,
+           'manual' as source,
+           'unmatched' as reconciliation_status,
+           CAST(NULL AS TEXT) as receipt_id,
+           CAST(NULL AS TEXT) as bank_entry_id,
+           CAST(NULL AS TEXT) as loan_id,
+           CAST(NULL AS TEXT) as loan_installment_id,
+           CAST(NULL AS TEXT) as loan_prepayment_id,
+           re.id as recurring_expense_id,
+           ro.id as recurring_occurrence_id,
+           ro.notes as notes,
+           ro.created_at as created_at,
+           ro.updated_at as updated_at,
+           1 as is_planned,
+           CAST(NULL AS TEXT) as loan_installment_status,
+           CAST(NULL AS TEXT) as loan_scheduled_due_date,
+           CAST(NULL AS INTEGER) as loan_installment_number,
+           ro.status as recurring_occurrence_status,
+           re.is_variable as recurring_is_variable,
+           re.expense_type as recurring_expense_type,
+           ro.period_month as recurring_period_month
+    FROM recurring_occurrences ro
+    JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
+    LEFT JOIN fx_rates fx ON fx.currency = re.currency
+    WHERE ro.status = 'simulated' AND re.is_active = 1
   ),
   ledger AS (
     SELECT t.*,
@@ -183,6 +252,24 @@ const OVERVIEW_FLOWS_CTE = `
     JOIN loans l ON l.id = li.loan_id
     LEFT JOIN fx_rates fx ON fx.currency = l.currency
     WHERE li.status IN ('scheduled', 'delayed')
+    UNION ALL
+    SELECT ('rec_' || ro.id) as id,
+           'expense' as type,
+           ro.due_date as date,
+           re.name as description,
+           CASE WHEN TRIM(re.merchant) != '' THEN re.merchant ELSE re.name END as merchant,
+           COALESCE(re.default_category_id, 'cat_other') as category_id,
+           CAST(ROUND(CAST(re.amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
+           re.currency as original_currency,
+           CAST(ROUND(CAST(re.amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
+           CAST(0 AS DOUBLE PRECISION) as commission_ron,
+           CAST(ROUND(CAST(re.amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as total_ron,
+           'unmatched' as reconciliation_status,
+           1 as is_planned
+    FROM recurring_occurrences ro
+    JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
+    LEFT JOIN fx_rates fx ON fx.currency = re.currency
+    WHERE ro.status = 'simulated' AND re.is_active = 1
   )
 `;
 
@@ -637,6 +724,250 @@ export function createApp(db: DbClient, options?: AppOptions) {
     ]);
 
     return { loan, installments, rateChanges, prepayments };
+  }
+
+  interface RecurringExpenseRow {
+    id: string;
+    name: string;
+    merchant: string;
+    expense_type: RecurringExpenseType;
+    is_variable: number;
+    amount: number;
+    currency: string;
+    frequency: RecurringFrequency;
+    billing_day: number;
+    start_date: string;
+    end_date: string | null;
+    is_active: number;
+    default_category_id: string | null;
+    default_card_id: string | null;
+    color: string;
+    notes: string;
+    created_at: string;
+    updated_at: string;
+  }
+
+  interface RecurringOccurrenceRow {
+    id: string;
+    recurring_expense_id: string;
+    period_month: string;
+    due_date: string;
+    status: RecurringOccurrenceStatus;
+    billed_amount: number | null;
+    billed_date: string | null;
+    transaction_id: string | null;
+    notes: string;
+    created_at: string;
+    updated_at: string;
+  }
+
+  async function resolveRecurringCategoryId(
+    expenseType: RecurringExpenseType,
+    requestedId?: string | null
+  ): Promise<string | null> {
+    if (requestedId && requestedId.trim()) {
+      return requestedId.trim();
+    }
+    const preferred =
+      expenseType === "subscription"
+        ? "cat_subscriptions"
+        : expenseType === "rent" || expenseType === "hoa" || expenseType === "utility"
+          ? "cat_housing"
+          : expenseType === "service_charge"
+            ? "cat_fees"
+            : "cat_other";
+    if (await categoryExists(preferred)) return preferred;
+    if (await categoryExists("cat_other")) return "cat_other";
+    const fallback = await db.queryOne<{ id: string }>(
+      "SELECT id FROM categories WHERE type = 'expense' ORDER BY name ASC LIMIT 1"
+    );
+    return fallback?.id ?? null;
+  }
+
+  async function ensureRecurringOccurrencesUpTo(
+    upToMonth: string,
+    onlyRuleId?: string
+  ): Promise<void> {
+    if (!parseYearMonth(upToMonth)) return;
+    const rules = onlyRuleId
+      ? await db.queryAll<RecurringExpenseRow>(
+          "SELECT * FROM recurring_expenses WHERE id = $1 AND is_active = 1",
+          [onlyRuleId]
+        )
+      : await db.queryAll<RecurringExpenseRow>(
+          "SELECT * FROM recurring_expenses WHERE is_active = 1"
+        );
+
+    if (rules.length === 0) return;
+    const now = new Date().toISOString();
+
+    for (const rule of rules) {
+      const computed = computeOccurrencesForRule(
+        {
+          start_date: rule.start_date,
+          end_date: rule.end_date,
+          frequency: rule.frequency,
+          billing_day: Number(rule.billing_day),
+        },
+        upToMonth
+      );
+      for (const occ of computed) {
+        await db.execute(
+          `INSERT INTO recurring_occurrences (
+            id, recurring_expense_id, period_month, due_date, status,
+            billed_amount, billed_date, transaction_id, notes, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, 'simulated', NULL, NULL, NULL, '', $5, $6)
+          ON CONFLICT (recurring_expense_id, period_month) DO NOTHING`,
+          [newId("ro"), rule.id, occ.periodMonth, occ.dueDate, now, now]
+        );
+      }
+    }
+  }
+
+  function formatOccurrenceWithRule(
+    occ: RecurringOccurrenceRow,
+    rule: RecurringExpenseRow,
+    fxRateToRon: number
+  ) {
+    const effectiveAmount =
+      occ.status === "billed" && occ.billed_amount !== null
+        ? round2(Number(occ.billed_amount))
+        : round2(Number(rule.amount));
+    const effectiveDate = occ.status === "billed" && occ.billed_date ? occ.billed_date : occ.due_date;
+    return {
+      ...occ,
+      effective_amount: effectiveAmount,
+      effective_date: effectiveDate,
+      currency: rule.currency,
+      fx_rate_to_ron: fxRateToRon,
+      amount_ron: round2(effectiveAmount * fxRateToRon),
+    };
+  }
+
+  async function buildRecurringSummary(
+    rule: RecurringExpenseRow & {
+      default_card_name?: string | null;
+      default_card_color?: string | null;
+      default_category_name?: string | null;
+      default_category_color?: string | null;
+    },
+    targetMonth: string
+  ) {
+    const [occurrences, fxRateToRon] = await Promise.all([
+      db.queryAll<RecurringOccurrenceRow>(
+        "SELECT * FROM recurring_occurrences WHERE recurring_expense_id = $1 ORDER BY period_month ASC",
+        [rule.id]
+      ),
+      getRateToRon(db, rule.currency),
+    ]);
+
+    const enrichedOccurrences = occurrences.map((occ) =>
+      formatOccurrenceWithRule(occ, rule, fxRateToRon)
+    );
+    const billedCount = enrichedOccurrences.filter((o) => o.status === "billed").length;
+    const simulatedCount = enrichedOccurrences.filter((o) => o.status === "simulated").length;
+    const skippedCount = enrichedOccurrences.filter((o) => o.status === "skipped").length;
+    const currentMonthOccurrence =
+      enrichedOccurrences.find((o) => o.period_month === targetMonth) ?? null;
+    const nextOccurrence =
+      enrichedOccurrences.find(
+        (o) => o.status === "simulated" && o.period_month >= targetMonth
+      ) ??
+      enrichedOccurrences.find((o) => o.status === "simulated") ??
+      null;
+
+    const amount = round2(Number(rule.amount));
+    const amountRon = round2(amount * fxRateToRon);
+    const monthlyEquivalentRon = round2(
+      normalizeMonthlyEquivalent(amount, rule.frequency) * fxRateToRon
+    );
+
+    return {
+      ...rule,
+      is_variable: Boolean(rule.is_variable),
+      is_active: Boolean(rule.is_active),
+      amount,
+      fx_rate_to_ron: fxRateToRon,
+      amount_ron: amountRon,
+      monthly_equivalent_ron: monthlyEquivalentRon,
+      billed_count: billedCount,
+      simulated_count: simulatedCount,
+      skipped_count: skippedCount,
+      current_month_occurrence: currentMonthOccurrence,
+      next_occurrence: nextOccurrence,
+    };
+  }
+
+  async function listRecurringEnriched(targetMonth: string) {
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const defaultHorizon = addMonthsYm(currentMonth, 6);
+    const horizon = targetMonth > defaultHorizon ? targetMonth : defaultHorizon;
+    await ensureRecurringOccurrencesUpTo(horizon);
+
+    const rules = await db.queryAll<
+      RecurringExpenseRow & {
+        default_card_name: string | null;
+        default_card_color: string | null;
+        default_category_name: string | null;
+        default_category_color: string | null;
+      }
+    >(
+      `SELECT re.*,
+              c.name as default_card_name,
+              c.color as default_card_color,
+              cat.name as default_category_name,
+              cat.color as default_category_color
+       FROM recurring_expenses re
+       LEFT JOIN cards c ON c.id = re.default_card_id
+       LEFT JOIN categories cat ON cat.id = re.default_category_id
+       ORDER BY re.is_active DESC, re.billing_day ASC, re.name ASC`
+    );
+
+    return Promise.all(rules.map((r) => buildRecurringSummary(r, targetMonth)));
+  }
+
+  async function getRecurringDetail(id: string, targetMonth?: string) {
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const effectiveTarget = targetMonth && parseYearMonth(targetMonth) ? targetMonth : currentMonth;
+    const defaultHorizon = addMonthsYm(currentMonth, 12);
+    const horizon = effectiveTarget > defaultHorizon ? effectiveTarget : defaultHorizon;
+    await ensureRecurringOccurrencesUpTo(horizon, id);
+
+    const ruleRow = await db.queryOne<
+      RecurringExpenseRow & {
+        default_card_name: string | null;
+        default_card_color: string | null;
+        default_category_name: string | null;
+        default_category_color: string | null;
+      }
+    >(
+      `SELECT re.*,
+              c.name as default_card_name,
+              c.color as default_card_color,
+              cat.name as default_category_name,
+              cat.color as default_category_color
+       FROM recurring_expenses re
+       LEFT JOIN cards c ON c.id = re.default_card_id
+       LEFT JOIN categories cat ON cat.id = re.default_category_id
+       WHERE re.id = $1`,
+      [id]
+    );
+    if (!ruleRow) return null;
+
+    const [recurring, rawOccurrences, fxRateToRon] = await Promise.all([
+      buildRecurringSummary(ruleRow, effectiveTarget),
+      db.queryAll<RecurringOccurrenceRow>(
+        "SELECT * FROM recurring_occurrences WHERE recurring_expense_id = $1 ORDER BY period_month DESC",
+        [id]
+      ),
+      getRateToRon(db, ruleRow.currency),
+    ]);
+
+    const occurrences = rawOccurrences.map((occ) =>
+      formatOccurrenceWithRule(occ, ruleRow, fxRateToRon)
+    );
+
+    return { recurring, occurrences };
   }
 
   async function processBankStatementImport(params: {
@@ -1967,6 +2298,476 @@ export function createApp(db: DbClient, options?: AppOptions) {
       return getLoanDetail(params.id);
     })
 
+    // ---------------- Recurring Expenses ----------------
+    .get("/api/recurring-expenses", async ({ query }) => {
+      const currentMonth = new Date().toISOString().slice(0, 7);
+      const targetMonth =
+        query.month && parseYearMonth(query.month) ? query.month : currentMonth;
+      return listRecurringEnriched(targetMonth);
+    })
+    .get("/api/recurring-expenses/:id", async ({ params, query, set }) => {
+      const detail = await getRecurringDetail(params.id, query.month);
+      if (!detail) {
+        set.status = 404;
+        return { error: "Recurring expense not found" };
+      }
+      return detail;
+    })
+    .post(
+      "/api/recurring-expenses",
+      async ({ body, set }) => {
+        const name = body.name.trim();
+        if (!name) {
+          set.status = 400;
+          return { error: "Recurring expense name is required" };
+        }
+        const defaultCardId = normalizeCardId(body.defaultCardId);
+        if (defaultCardId && !(await cardExists(defaultCardId))) {
+          set.status = 400;
+          return { error: "Default card not found" };
+        }
+        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId))) {
+          set.status = 400;
+          return { error: "Default category not found" };
+        }
+        const expenseType: RecurringExpenseType = body.expenseType ?? "subscription";
+        const defaultCategoryId = await resolveRecurringCategoryId(
+          expenseType,
+          body.defaultCategoryId
+        );
+        const frequency: RecurringFrequency = body.frequency ?? "monthly";
+        const billingDay = Math.min(31, Math.max(1, Math.floor(body.billingDay ?? 1)));
+        const currency = (body.currency ?? "RON").trim().toUpperCase() || "RON";
+        const amount = round2(body.amount);
+        const isVariable = body.isVariable ? 1 : 0;
+        const isActive = body.isActive === false ? 0 : 1;
+        const endDate = body.endDate && body.endDate.trim() ? body.endDate.trim() : null;
+        if (endDate && endDate < body.startDate) {
+          set.status = 400;
+          return { error: "End date must be on or after start date" };
+        }
+        const color = (body.color ?? "#6366f1").trim();
+        const now = new Date().toISOString();
+        const id = newId("rec");
+
+        await db.execute(
+          `INSERT INTO recurring_expenses (
+            id, name, merchant, expense_type, is_variable, amount, currency,
+            frequency, billing_day, start_date, end_date, is_active,
+            default_category_id, default_card_id, color, notes, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+          [
+            id,
+            name,
+            (body.merchant ?? "").trim(),
+            expenseType,
+            isVariable,
+            amount,
+            currency,
+            frequency,
+            billingDay,
+            body.startDate.trim(),
+            endDate,
+            isActive,
+            defaultCategoryId,
+            defaultCardId,
+            color,
+            (body.notes ?? "").trim(),
+            now,
+            now,
+          ]
+        );
+
+        return getRecurringDetail(id);
+      },
+      {
+        body: t.Object({
+          name: t.String({ minLength: 1 }),
+          merchant: t.Optional(t.String()),
+          expenseType: t.Optional(
+            t.Union([
+              t.Literal("subscription"),
+              t.Literal("rent"),
+              t.Literal("tax"),
+              t.Literal("service_charge"),
+              t.Literal("hoa"),
+              t.Literal("utility"),
+              t.Literal("insurance"),
+              t.Literal("other"),
+            ])
+          ),
+          isVariable: t.Optional(t.Boolean()),
+          amount: t.Number({ minimum: 0.01 }),
+          currency: t.Optional(t.String()),
+          frequency: t.Optional(
+            t.Union([t.Literal("monthly"), t.Literal("quarterly"), t.Literal("yearly")])
+          ),
+          billingDay: t.Optional(t.Integer({ minimum: 1, maximum: 31 })),
+          startDate: t.String({ minLength: 10 }),
+          endDate: t.Optional(t.Nullable(t.String())),
+          isActive: t.Optional(t.Boolean()),
+          defaultCategoryId: t.Optional(t.Nullable(t.String())),
+          defaultCardId: t.Optional(t.Nullable(t.String())),
+          color: t.Optional(t.String({ minLength: 3 })),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .patch(
+      "/api/recurring-expenses/:id",
+      async ({ params, body, set }) => {
+        const existing = await db.queryOne<RecurringExpenseRow>(
+          "SELECT * FROM recurring_expenses WHERE id = $1",
+          [params.id]
+        );
+        if (!existing) {
+          set.status = 404;
+          return { error: "Recurring expense not found" };
+        }
+        if (body.name !== undefined && body.name.trim().length === 0) {
+          set.status = 400;
+          return { error: "Name cannot be empty" };
+        }
+        const nextCardId =
+          body.defaultCardId !== undefined
+            ? normalizeCardId(body.defaultCardId)
+            : existing.default_card_id;
+        if (nextCardId && !(await cardExists(nextCardId))) {
+          set.status = 400;
+          return { error: "Default card not found" };
+        }
+        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId))) {
+          set.status = 400;
+          return { error: "Default category not found" };
+        }
+
+        const nextName = body.name !== undefined ? body.name.trim() : existing.name;
+        const nextMerchant =
+          body.merchant !== undefined ? body.merchant.trim() : existing.merchant;
+        const nextExpenseType = body.expenseType ?? existing.expense_type;
+        const nextIsVariable =
+          body.isVariable !== undefined ? (body.isVariable ? 1 : 0) : existing.is_variable;
+        const nextAmount =
+          body.amount !== undefined ? round2(body.amount) : Number(existing.amount);
+        const nextCurrency =
+          body.currency !== undefined
+            ? body.currency.trim().toUpperCase() || "RON"
+            : existing.currency;
+        const nextFrequency = body.frequency ?? existing.frequency;
+        const nextBillingDay =
+          body.billingDay !== undefined
+            ? Math.min(31, Math.max(1, Math.floor(body.billingDay)))
+            : Number(existing.billing_day);
+        const nextStartDate =
+          body.startDate !== undefined ? body.startDate.trim() : existing.start_date;
+        const nextEndDate =
+          body.endDate !== undefined
+            ? body.endDate && body.endDate.trim()
+              ? body.endDate.trim()
+              : null
+            : existing.end_date;
+        if (nextEndDate && nextEndDate < nextStartDate) {
+          set.status = 400;
+          return { error: "End date must be on or after start date" };
+        }
+        const nextIsActive =
+          body.isActive !== undefined ? (body.isActive ? 1 : 0) : existing.is_active;
+        const nextCategoryId =
+          body.defaultCategoryId !== undefined
+            ? body.defaultCategoryId
+            : existing.default_category_id;
+        const nextColor = body.color !== undefined ? body.color.trim() : existing.color;
+        const nextNotes = body.notes !== undefined ? body.notes.trim() : existing.notes;
+
+        const scheduleChanged =
+          nextStartDate !== existing.start_date ||
+          nextEndDate !== existing.end_date ||
+          nextFrequency !== existing.frequency ||
+          nextBillingDay !== Number(existing.billing_day) ||
+          nextIsActive !== Number(existing.is_active);
+
+        const now = new Date().toISOString();
+        await db.execute(
+          `UPDATE recurring_expenses SET
+            name = $1, merchant = $2, expense_type = $3, is_variable = $4,
+            amount = $5, currency = $6, frequency = $7, billing_day = $8,
+            start_date = $9, end_date = $10, is_active = $11,
+            default_category_id = $12, default_card_id = $13, color = $14, notes = $15, updated_at = $16
+           WHERE id = $17`,
+          [
+            nextName,
+            nextMerchant,
+            nextExpenseType,
+            nextIsVariable,
+            nextAmount,
+            nextCurrency,
+            nextFrequency,
+            nextBillingDay,
+            nextStartDate,
+            nextEndDate,
+            nextIsActive,
+            nextCategoryId,
+            nextCardId,
+            nextColor,
+            nextNotes,
+            now,
+            params.id,
+          ]
+        );
+
+        if (scheduleChanged) {
+          // Only delete unconfirmed simulated occurrences; billed & skipped occurrences stay untouched!
+          await db.execute(
+            "DELETE FROM recurring_occurrences WHERE recurring_expense_id = $1 AND status = 'simulated'",
+            [params.id]
+          );
+        }
+
+        return getRecurringDetail(params.id);
+      },
+      {
+        body: t.Object({
+          name: t.Optional(t.String({ minLength: 1 })),
+          merchant: t.Optional(t.String()),
+          expenseType: t.Optional(
+            t.Union([
+              t.Literal("subscription"),
+              t.Literal("rent"),
+              t.Literal("tax"),
+              t.Literal("service_charge"),
+              t.Literal("hoa"),
+              t.Literal("utility"),
+              t.Literal("insurance"),
+              t.Literal("other"),
+            ])
+          ),
+          isVariable: t.Optional(t.Boolean()),
+          amount: t.Optional(t.Number({ minimum: 0.01 })),
+          currency: t.Optional(t.String()),
+          frequency: t.Optional(
+            t.Union([t.Literal("monthly"), t.Literal("quarterly"), t.Literal("yearly")])
+          ),
+          billingDay: t.Optional(t.Integer({ minimum: 1, maximum: 31 })),
+          startDate: t.Optional(t.String({ minLength: 10 })),
+          endDate: t.Optional(t.Nullable(t.String())),
+          isActive: t.Optional(t.Boolean()),
+          defaultCategoryId: t.Optional(t.Nullable(t.String())),
+          defaultCardId: t.Optional(t.Nullable(t.String())),
+          color: t.Optional(t.String({ minLength: 3 })),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .delete("/api/recurring-expenses/:id", async ({ params }) => {
+      await db.execute("DELETE FROM recurring_expenses WHERE id = $1", [params.id]);
+      return { deleted: true };
+    })
+    .post(
+      "/api/recurring-expenses/:id/occurrences/:occurrenceId/confirm",
+      async ({ params, body, set }) => {
+        const rule = await db.queryOne<RecurringExpenseRow>(
+          "SELECT * FROM recurring_expenses WHERE id = $1",
+          [params.id]
+        );
+        if (!rule) {
+          set.status = 404;
+          return { error: "Recurring expense not found" };
+        }
+        const occ = await db.queryOne<RecurringOccurrenceRow>(
+          "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
+          [params.occurrenceId, params.id]
+        );
+        if (!occ) {
+          set.status = 404;
+          return { error: "Occurrence not found" };
+        }
+        if (occ.status === "billed") {
+          set.status = 400;
+          return { error: "Occurrence is already confirmed as billed" };
+        }
+
+        const cardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : rule.default_card_id;
+        if (cardId && !(await cardExists(cardId))) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId))) {
+          set.status = 400;
+          return { error: "Category not found" };
+        }
+        const categoryId =
+          body.categoryId !== undefined
+            ? body.categoryId
+            : await resolveRecurringCategoryId(rule.expense_type, rule.default_category_id);
+
+        const now = new Date().toISOString();
+        const billedDate = body.billedDate?.trim() || occ.due_date;
+        const originalAmount = round2(
+          body.amount !== undefined ? body.amount : Number(rule.amount)
+        );
+        const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+          await normalizeToRon(
+            db,
+            originalAmount,
+            rule.currency,
+            body.amountRon,
+            body.exchangeRate,
+            billedDate
+          );
+        const commissionRon = round2(body.commissionRon ?? 0);
+        const totalRon = computeTotalRon("expense", amountRon, commissionRon);
+        const txId = newId("tx");
+        const notes = (body.notes ?? occ.notes ?? rule.notes ?? "").trim();
+
+        await db.execute(
+          `INSERT INTO transactions (
+            id, type, date, description, merchant, category_id, card_id,
+            original_amount, original_currency, amount_ron, exchange_rate,
+            exchange_rate_source, exchange_rate_date,
+            commission_ron, total_ron, source, reconciliation_status,
+            receipt_id, bank_entry_id, recurring_expense_id, recurring_occurrence_id,
+            notes, created_at, updated_at
+          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'manual', 'unmatched', NULL, NULL, $15, $16, $17, $18, $19)`,
+          [
+            txId,
+            billedDate,
+            rule.name,
+            rule.merchant,
+            categoryId,
+            cardId,
+            originalAmount,
+            rule.currency,
+            amountRon,
+            exchangeRate,
+            exchangeRateSource,
+            exchangeRateDate,
+            commissionRon,
+            totalRon,
+            rule.id,
+            occ.id,
+            notes,
+            now,
+            now,
+          ]
+        );
+
+        await db.execute(
+          `UPDATE recurring_occurrences SET
+            status = 'billed',
+            billed_amount = $1,
+            billed_date = $2,
+            transaction_id = $3,
+            notes = $4,
+            updated_at = $5
+           WHERE id = $6`,
+          [originalAmount, billedDate, txId, notes, now, occ.id]
+        );
+
+        return {
+          ...(await getRecurringDetail(rule.id)),
+          transaction: await getTransactionById(txId),
+        };
+      },
+      {
+        body: t.Object({
+          amount: t.Optional(t.Number({ minimum: 0.01 })),
+          billedDate: t.Optional(t.String()),
+          cardId: t.Optional(t.Nullable(t.String())),
+          categoryId: t.Optional(t.Nullable(t.String())),
+          amountRon: t.Optional(t.Number({ minimum: 0 })),
+          exchangeRate: t.Optional(t.Number({ minimum: 0 })),
+          commissionRon: t.Optional(t.Number({ minimum: 0 })),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/recurring-expenses/:id/occurrences/:occurrenceId/unconfirm",
+      async ({ params, set }) => {
+        const occ = await db.queryOne<RecurringOccurrenceRow>(
+          "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
+          [params.occurrenceId, params.id]
+        );
+        if (!occ) {
+          set.status = 404;
+          return { error: "Occurrence not found" };
+        }
+        if (occ.status !== "billed") {
+          set.status = 400;
+          return { error: "Occurrence is not billed" };
+        }
+
+        if (occ.transaction_id) {
+          await db.execute(
+            "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
+            [occ.transaction_id]
+          );
+          await db.execute("DELETE FROM transactions WHERE id = $1", [occ.transaction_id]);
+        }
+
+        const now = new Date().toISOString();
+        await db.execute(
+          `UPDATE recurring_occurrences SET
+            status = 'simulated',
+            billed_amount = NULL,
+            billed_date = NULL,
+            transaction_id = NULL,
+            updated_at = $1
+           WHERE id = $2`,
+          [now, occ.id]
+        );
+
+        return getRecurringDetail(params.id);
+      }
+    )
+    .post(
+      "/api/recurring-expenses/:id/occurrences/:occurrenceId/skip",
+      async ({ params, set }) => {
+        const occ = await db.queryOne<RecurringOccurrenceRow>(
+          "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
+          [params.occurrenceId, params.id]
+        );
+        if (!occ) {
+          set.status = 404;
+          return { error: "Occurrence not found" };
+        }
+        if (occ.status !== "simulated") {
+          set.status = 400;
+          return { error: "Only simulated occurrences can be skipped" };
+        }
+        const now = new Date().toISOString();
+        await db.execute(
+          "UPDATE recurring_occurrences SET status = 'skipped', updated_at = $1 WHERE id = $2",
+          [now, occ.id]
+        );
+        return getRecurringDetail(params.id);
+      }
+    )
+    .post(
+      "/api/recurring-expenses/:id/occurrences/:occurrenceId/unskip",
+      async ({ params, set }) => {
+        const occ = await db.queryOne<RecurringOccurrenceRow>(
+          "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
+          [params.occurrenceId, params.id]
+        );
+        if (!occ) {
+          set.status = 404;
+          return { error: "Occurrence not found" };
+        }
+        if (occ.status !== "skipped") {
+          set.status = 400;
+          return { error: "Occurrence is not skipped" };
+        }
+        const now = new Date().toISOString();
+        await db.execute(
+          "UPDATE recurring_occurrences SET status = 'simulated', updated_at = $1 WHERE id = $2",
+          [now, occ.id]
+        );
+        return getRecurringDetail(params.id);
+      }
+    )
+
     // ---------------- Transactions ----------------
     .get("/api/transactions", async ({ query }) => {
       const clauses: string[] = [];
@@ -2013,6 +2814,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
       const includePlanned = query.includePlanned !== "false" && query.status !== "matched";
+      if (includePlanned) {
+        const targetMonth =
+          query.month && parseYearMonth(query.month)
+            ? query.month
+            : new Date().toISOString().slice(0, 7);
+        await ensureRecurringOccurrencesUpTo(targetMonth);
+      }
       const cte = includePlanned ? TIMELINE_LEDGER_CTE : TRANSACTION_LEDGER_CTE;
       return db.queryAll(
         `${cte}
@@ -2125,6 +2933,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           exchange_rate_source: string;
           exchange_rate_date: string | null;
           commission_ron: number;
+          recurring_occurrence_id: string | null;
           notes: string;
         }>("SELECT * FROM transactions WHERE id = $1", [params.id]);
 
@@ -2223,6 +3032,21 @@ export function createApp(db: DbClient, options?: AppOptions) {
           ]
         );
 
+        if (existing.recurring_occurrence_id) {
+          await db.execute(
+            `UPDATE recurring_occurrences SET
+              billed_amount = $1, billed_date = $2, notes = $3, updated_at = $4
+             WHERE id = $5`,
+            [
+              nextOriginalAmount,
+              nextDate,
+              body.notes?.trim() ?? existing.notes,
+              now,
+              existing.recurring_occurrence_id,
+            ]
+          );
+        }
+
         return getTransactionById(params.id);
       },
       {
@@ -2243,8 +3067,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
       }
     )
     .delete("/api/transactions/:id", async ({ params }) => {
-      const tx = await db.queryOne<{ loan_installment_id: string | null }>(
-        "SELECT loan_installment_id FROM transactions WHERE id = $1",
+      const tx = await db.queryOne<{
+        loan_installment_id: string | null;
+        recurring_occurrence_id: string | null;
+      }>(
+        "SELECT loan_installment_id, recurring_occurrence_id FROM transactions WHERE id = $1",
         [params.id]
       );
       if (tx?.loan_installment_id) {
@@ -2257,6 +3084,19 @@ export function createApp(db: DbClient, options?: AppOptions) {
             updated_at = $1
            WHERE id = $2`,
           [now, tx.loan_installment_id]
+        );
+      }
+      if (tx?.recurring_occurrence_id) {
+        const now = new Date().toISOString();
+        await db.execute(
+          `UPDATE recurring_occurrences SET
+            status = 'simulated',
+            billed_amount = NULL,
+            billed_date = NULL,
+            transaction_id = NULL,
+            updated_at = $1
+           WHERE id = $2`,
+          [now, tx.recurring_occurrence_id]
         );
       }
       await db.execute(
@@ -3088,6 +3928,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
     .get("/api/reports/overview", async ({ query }) => {
       const month = query.month || new Date().toISOString().slice(0, 7);
       const monthLike = `${month}%`;
+      if (parseYearMonth(month)) {
+        await ensureRecurringOccurrencesUpTo(month);
+      }
 
       const summaryRow = (await db.queryOne<{
         income_ron: number;
@@ -3272,6 +4115,49 @@ export function createApp(db: DbClient, options?: AppOptions) {
         delayedCount: Number(loansOverview.delayed_count) || 0,
       };
 
+      const recurringOverview = (await db.queryOne<{
+        active_count: number;
+        simulated_count: number;
+        billed_count: number;
+        monthly_total_ron: number;
+      }>(
+        `SELECT
+          (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE is_active = 1) as active_count,
+          COALESCE((
+            SELECT CAST(COUNT(*) AS INTEGER)
+            FROM recurring_occurrences ro
+            JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
+            WHERE re.is_active = 1 AND ro.period_month = $1 AND ro.status = 'simulated'
+          ), 0) as simulated_count,
+          COALESCE((
+            SELECT CAST(COUNT(*) AS INTEGER)
+            FROM recurring_occurrences ro
+            WHERE ro.period_month = $1 AND ro.status = 'billed'
+          ), 0) as billed_count,
+          COALESCE((
+            SELECT CAST(ROUND(CAST(SUM(
+              CASE
+                WHEN ro.status = 'billed' THEN COALESCE(tx.total_ron, COALESCE(ro.billed_amount, re.amount) * COALESCE(fx.rate_to_ron, 1))
+                ELSE re.amount * COALESCE(fx.rate_to_ron, 1)
+              END
+            ) AS NUMERIC), 2) AS DOUBLE PRECISION)
+            FROM recurring_occurrences ro
+            JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
+            LEFT JOIN fx_rates fx ON fx.currency = re.currency
+            LEFT JOIN transactions tx ON tx.id = ro.transaction_id
+            WHERE ro.period_month = $1
+              AND ((ro.status = 'simulated' AND re.is_active = 1) OR ro.status = 'billed')
+          ), 0) as monthly_total_ron`,
+        [month]
+      ))!;
+
+      const recurringSummary = {
+        activeCount: Number(recurringOverview.active_count) || 0,
+        monthlyTotalRon: round2(Number(recurringOverview.monthly_total_ron) || 0),
+        simulatedCount: Number(recurringOverview.simulated_count) || 0,
+        billedCount: Number(recurringOverview.billed_count) || 0,
+      };
+
       const netRon = round2(summaryRow.income_ron - summaryRow.expenses_total_ron);
       const savingsRate =
         summaryRow.income_ron > 0
@@ -3349,6 +4235,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         },
         cardsSummary,
         loansSummary,
+        recurringSummary,
         categoryBreakdown,
         dailySeries,
         monthlySeries,

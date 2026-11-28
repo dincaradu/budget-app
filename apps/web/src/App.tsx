@@ -7,6 +7,7 @@ import {
   CreditCard,
   Landmark,
   Receipt,
+  Repeat,
   Settings,
   Wallet,
 } from "lucide-react";
@@ -19,6 +20,7 @@ import { LoansTab } from "./components/LoansTab";
 import { MonthPicker } from "./components/MonthPicker";
 import { OverviewTab } from "./components/OverviewTab";
 import { ReceiptsTab } from "./components/ReceiptsTab";
+import { RecurringTab } from "./components/RecurringTab";
 import { ThemeSelector } from "./components/ThemeSelector";
 import { TransactionsTab } from "./components/TransactionsTab";
 import {
@@ -38,6 +40,7 @@ import type {
   Loan,
   OverviewReport,
   Receipt as ReceiptType,
+  RecurringExpense,
   SettingsStatus,
   Transaction,
 } from "./types";
@@ -51,11 +54,13 @@ export function App() {
     setMonth,
     setReceiptId,
     setLoanId,
+    setRecurringId,
     setTransactionFilters,
     setBankStatus,
     hrefForTab,
     hrefForReceipt,
     hrefForLoan,
+    hrefForRecurring,
   } = useAppRoute();
   const tab = route.tab;
   const month = route.month;
@@ -65,6 +70,7 @@ export function App() {
   const [cards, setCards] = useState<Card[]>([]);
   const [cardTransfers, setCardTransfers] = useState<CardTransfer[]>([]);
   const [loans, setLoans] = useState<Loan[]>([]);
+  const [recurringExpenses, setRecurringExpenses] = useState<RecurringExpense[]>([]);
   const [fxRates, setFxRates] = useState<FxRate[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [allUnmatchedTx, setAllUnmatchedTx] = useState<Transaction[]>([]);
@@ -75,26 +81,41 @@ export function App() {
   const [settings, setSettings] = useState<SettingsStatus | null>(null);
 
   const refreshAll = useCallback(async () => {
-    const [ov, cats, cardList, transfers, loanList, rates, txs, unmatchedTxs, bank, imports, rcps, st] =
-      await Promise.all([
-        api.getOverview(month),
-        api.getCategories(),
-        api.getCards(),
-        api.getCardTransfers(),
-        api.getLoans(),
-        api.getFxRates(),
-        api.getTransactions({ month }),
-        api.getTransactions({ status: "unmatched", includePlanned: "false" }),
-        api.getBankEntries("all"),
-        api.getBankImports(),
-        api.getReceipts(),
-        api.getSettings(),
-      ]);
+    const [
+      ov,
+      cats,
+      cardList,
+      transfers,
+      loanList,
+      recurringList,
+      rates,
+      txs,
+      unmatchedTxs,
+      bank,
+      imports,
+      rcps,
+      st,
+    ] = await Promise.all([
+      api.getOverview(month),
+      api.getCategories(),
+      api.getCards(),
+      api.getCardTransfers(),
+      api.getLoans(),
+      api.getRecurringExpenses(month),
+      api.getFxRates(),
+      api.getTransactions({ month }),
+      api.getTransactions({ status: "unmatched", includePlanned: "false" }),
+      api.getBankEntries("all"),
+      api.getBankImports(),
+      api.getReceipts(),
+      api.getSettings(),
+    ]);
     setReport(ov);
     setCategories(cats);
     setCards(cardList);
     setCardTransfers(transfers);
     setLoans(loanList);
+    setRecurringExpenses(recurringList);
     setFxRates(rates);
     setTransactions(txs);
     setAllUnmatchedTx(unmatchedTxs);
@@ -111,10 +132,12 @@ export function App() {
 
   const unmatchedBankCount = bankEntries.filter((b) => b.status === "unmatched").length;
   const activeLoansCount = loans.filter((l) => l.remaining_installments_count > 0).length;
+  const activeRecurringCount = recurringExpenses.filter((r) => r.is_active).length;
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof BarChart3; badge?: number }> = [
     { id: "overview", label: "Charts & Reports", icon: BarChart3 },
     { id: "transactions", label: "Income & Expenses", icon: ArrowLeftRight },
+    { id: "recurring", label: "Recurring", icon: Repeat, badge: activeRecurringCount || undefined },
     { id: "cards", label: "Cards", icon: CreditCard, badge: cards.length || undefined },
     { id: "loans", label: "Loans", icon: Banknote, badge: activeLoansCount || undefined },
     { id: "bank", label: "Bank Matching", icon: Landmark, badge: unmatchedBankCount },
@@ -244,6 +267,23 @@ export function App() {
             onOpenLoan={(id) =>
               navigate({ ...createDefaultRoute("loans", month), loanId: id })
             }
+            hrefForRecurring={hrefForRecurring}
+            onOpenRecurring={(id) =>
+              navigate({ ...createDefaultRoute("recurring", month), recurringId: id })
+            }
+            onChanged={refreshAll}
+          />
+        )}
+        {tab === "recurring" && (
+          <RecurringTab
+            month={month}
+            recurringExpenses={recurringExpenses}
+            cards={cards}
+            categories={categories}
+            fxRates={fxRates}
+            selectedRecurringId={route.recurringId}
+            hrefForRecurring={hrefForRecurring}
+            onSelectRecurring={setRecurringId}
             onChanged={refreshAll}
           />
         )}

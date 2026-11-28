@@ -40,6 +40,13 @@ describe("URL router helpers", () => {
     expect(parseRoute("/loans", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("loans", DEFAULT_MONTH)
     );
+    expect(parseRoute("/recurring", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("recurring", DEFAULT_MONTH)
+    );
+    expect(parseRoute("/recurring/rec_123", "", DEFAULT_MONTH)).toEqual({
+      ...createDefaultRoute("recurring", DEFAULT_MONTH),
+      recurringId: "rec_123",
+    });
     expect(parseRoute("/bank", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("bank", DEFAULT_MONTH)
     );
@@ -99,6 +106,7 @@ describe("URL router helpers", () => {
       month: "2026-08",
       receiptId: null,
       loanId: null,
+      recurringId: null,
       txType: "expense",
       txStatus: "unmatched",
       txCardId: "card_ing",
@@ -176,6 +184,8 @@ describe("URL router helpers", () => {
       "/cards?month=2026-03",
       "/loans",
       "/loans/loan_abc_123?month=2026-04",
+      "/recurring",
+      "/recurring/rec_abc_123?month=2026-04",
       "/transactions",
       "/transactions?month=2026-05&type=expense&status=unmatched&card=card_1&q=mega+image",
       "/bank",

@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { CalendarClock, CheckCircle2, Clock, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { CalendarClock, CheckCircle2, Clock, Lock, Pencil, Plus, Search, SkipForward, Trash2 } from "lucide-react";
 import { api, formatRon } from "../api";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
 import type { Card, Category, FxRate, Loan, Transaction } from "../types";
 import { DelayLoanInstallmentDialog, PayLoanInstallmentDialog } from "./LoanModals";
+import { ConfirmRecurringDialog } from "./RecurringModals";
 import { TransactionModal } from "./TransactionModal";
 
 export function TransactionsTab({
@@ -22,6 +23,8 @@ export function TransactionsTab({
   onOpenReceipt,
   hrefForLoan,
   onOpenLoan,
+  hrefForRecurring,
+  onOpenRecurring,
   onChanged,
 }: {
   month: string;
@@ -46,18 +49,27 @@ export function TransactionsTab({
   onOpenReceipt: (id: string) => void;
   hrefForLoan: (id: string) => string;
   onOpenLoan: (id: string) => void;
+  hrefForRecurring: (id: string) => string;
+  onOpenRecurring: (id: string) => void;
   onChanged: () => void;
 }) {
   const [addingTx, setAddingTx] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [delayTx, setDelayTx] = useState<Transaction | null>(null);
   const [payTx, setPayTx] = useState<Transaction | null>(null);
+  const [confirmRecurringTx, setConfirmRecurringTx] = useState<Transaction | null>(null);
 
   async function handleDelete(id: string) {
     await api.deleteTransaction(id);
     if (editingTx?.id === id) {
       setEditingTx(null);
     }
+    onChanged();
+  }
+
+  async function handleSkipRecurring(tx: Transaction) {
+    if (!tx.recurring_expense_id || !tx.recurring_occurrence_id) return;
+    await api.skipRecurringOccurrence(tx.recurring_expense_id, tx.recurring_occurrence_id);
     onChanged();
   }
 
@@ -171,6 +183,8 @@ export function TransactionsTab({
                   const balanceAfter = Math.abs(rawBalance) < 0.0001 ? 0 : rawBalance;
                   const isPlanned = Boolean(tx.is_planned);
                   const isDelayed = tx.loan_installment_status === "delayed";
+                  const isSimulatedRecurring = Boolean(isPlanned && tx.recurring_expense_id);
+                  const isBilledRecurring = Boolean(!isPlanned && tx.recurring_expense_id);
                   return (
                   <tr
                     key={tx.id}
@@ -190,7 +204,18 @@ export function TransactionsTab({
                       <div className="font-medium text-slate-900 dark:text-slate-100">{tx.description}</div>
                       <div className="text-xs text-slate-400 dark:text-slate-500 flex flex-wrap items-center gap-2">
                         {tx.merchant && <span>{tx.merchant}</span>}
-                        {isPlanned ? (
+                        {isSimulatedRecurring ? (
+                          <>
+                            <span className="uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300">
+                              Simulated
+                            </span>
+                            {Boolean(tx.recurring_is_variable) && (
+                              <span className="uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300">
+                                Variable
+                              </span>
+                            )}
+                          </>
+                        ) : isPlanned ? (
                           <span
                             className={`uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold ${
                               isDelayed
@@ -200,10 +225,29 @@ export function TransactionsTab({
                           >
                             {isDelayed ? "Delayed Loan" : "Scheduled Loan"}
                           </span>
+                        ) : isBilledRecurring ? (
+                          <span className="inline-flex items-center gap-1 uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300">
+                            <Lock className="h-2.5 w-2.5" />
+                            Billed
+                          </span>
                         ) : (
                           <span className="uppercase text-[10px] rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
                             {tx.source}
                           </span>
+                        )}
+                        {tx.recurring_expense_id && (
+                          <a
+                            href={hrefForRecurring(tx.recurring_expense_id)}
+                            onClick={(e) => {
+                              if (isPlainLeftClick(e)) {
+                                e.preventDefault();
+                                onOpenRecurring(tx.recurring_expense_id!);
+                              }
+                            }}
+                            className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                          >
+                            View recurring
+                          </a>
                         )}
                         {tx.loan_id && (
                           <a
@@ -316,7 +360,11 @@ export function TransactionsTab({
                       {formatRon(balanceAfter)}
                     </td>
                     <td className="px-4 py-3 text-center">
-                      {isPlanned ? (
+                      {isSimulatedRecurring ? (
+                        <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
+                          <CalendarClock className="h-3.5 w-3.5" /> Simulated
+                        </span>
+                      ) : isPlanned ? (
                         <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
                           <CalendarClock className="h-3.5 w-3.5" /> Planned
                         </span>
@@ -331,7 +379,28 @@ export function TransactionsTab({
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      {isPlanned && tx.loan_id && tx.loan_installment_id ? (
+                      {isSimulatedRecurring && tx.recurring_expense_id && tx.recurring_occurrence_id ? (
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleSkipRecurring(tx)}
+                            title="Skip this occurrence"
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <SkipForward className="h-3 w-3" />
+                            Skip
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRecurringTx(tx)}
+                            title="Adjust amount & confirm as billed"
+                            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                          >
+                            <CheckCircle2 className="h-3 w-3" />
+                            Confirm
+                          </button>
+                        </div>
+                      ) : isPlanned && tx.loan_id && tx.loan_installment_id ? (
                         <div className="inline-flex items-center justify-end gap-1">
                           <button
                             type="button"
@@ -465,6 +534,34 @@ export function TransactionsTab({
           }}
         />
       )}
+
+      {confirmRecurringTx &&
+        confirmRecurringTx.recurring_expense_id &&
+        confirmRecurringTx.recurring_occurrence_id && (
+          <ConfirmRecurringDialog
+            recurringId={confirmRecurringTx.recurring_expense_id}
+            occurrenceId={confirmRecurringTx.recurring_occurrence_id}
+            name={confirmRecurringTx.description}
+            merchant={confirmRecurringTx.merchant}
+            periodMonth={
+              confirmRecurringTx.recurring_period_month ?? confirmRecurringTx.date.slice(0, 7)
+            }
+            dueDate={confirmRecurringTx.date}
+            configuredAmount={confirmRecurringTx.original_amount}
+            currency={confirmRecurringTx.original_currency}
+            isVariable={Boolean(confirmRecurringTx.recurring_is_variable)}
+            defaultCardId={confirmRecurringTx.card_id}
+            defaultCategoryId={confirmRecurringTx.category_id}
+            cards={cards}
+            categories={categories}
+            fxRates={fxRates}
+            onClose={() => setConfirmRecurringTx(null)}
+            onSaved={() => {
+              setConfirmRecurringTx(null);
+              onChanged();
+            }}
+          />
+        )}
     </div>
   );
 }

@@ -19,6 +19,10 @@ import type {
   PrepaymentPreview,
   PrepaymentStrategy,
   Receipt,
+  RecurringExpense,
+  RecurringExpenseDetail,
+  RecurringExpenseType,
+  RecurringFrequency,
   SettingsStatus,
   Transaction,
 } from "./types";
@@ -485,6 +489,105 @@ export const api = {
   unpayLoanInstallment: (loanId: string, installmentId: string) =>
     jsonFetch<LoanDetail>(
       `/api/loans/${encodeURIComponent(loanId)}/installments/${encodeURIComponent(installmentId)}/unpay`,
+      { method: "POST" }
+    ),
+
+  getRecurringExpenses: (month?: string) =>
+    jsonFetch<RecurringExpense[]>(
+      `/api/recurring-expenses${month ? `?month=${encodeURIComponent(month)}` : ""}`
+    ),
+  getRecurringExpenseDetail: (id: string, month?: string) =>
+    jsonFetch<RecurringExpenseDetail>(
+      `/api/recurring-expenses/${encodeURIComponent(id)}${
+        month ? `?month=${encodeURIComponent(month)}` : ""
+      }`
+    ),
+  createRecurringExpense: (body: {
+    name: string;
+    merchant?: string;
+    expenseType?: RecurringExpenseType;
+    isVariable?: boolean;
+    amount: number;
+    currency?: string;
+    frequency?: RecurringFrequency;
+    billingDay?: number;
+    startDate: string;
+    endDate?: string | null;
+    isActive?: boolean;
+    defaultCategoryId?: string | null;
+    defaultCardId?: string | null;
+    color?: string;
+    notes?: string;
+  }) =>
+    jsonFetch<RecurringExpenseDetail>("/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  updateRecurringExpense: (
+    id: string,
+    body: {
+      name?: string;
+      merchant?: string;
+      expenseType?: RecurringExpenseType;
+      isVariable?: boolean;
+      amount?: number;
+      currency?: string;
+      frequency?: RecurringFrequency;
+      billingDay?: number;
+      startDate?: string;
+      endDate?: string | null;
+      isActive?: boolean;
+      defaultCategoryId?: string | null;
+      defaultCardId?: string | null;
+      color?: string;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<RecurringExpenseDetail>(`/api/recurring-expenses/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteRecurringExpense: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/recurring-expenses/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  confirmRecurringOccurrence: (
+    recurringId: string,
+    occurrenceId: string,
+    body: {
+      amount?: number;
+      billedDate?: string;
+      cardId?: string | null;
+      categoryId?: string | null;
+      amountRon?: number;
+      exchangeRate?: number;
+      commissionRon?: number;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<RecurringExpenseDetail & { transaction: Transaction }>(
+      `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+  unconfirmRecurringOccurrence: (recurringId: string, occurrenceId: string) =>
+    jsonFetch<RecurringExpenseDetail>(
+      `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/unconfirm`,
+      { method: "POST" }
+    ),
+  skipRecurringOccurrence: (recurringId: string, occurrenceId: string) =>
+    jsonFetch<RecurringExpenseDetail>(
+      `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/skip`,
+      { method: "POST" }
+    ),
+  unskipRecurringOccurrence: (recurringId: string, occurrenceId: string) =>
+    jsonFetch<RecurringExpenseDetail>(
+      `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/unskip`,
       { method: "POST" }
     ),
 };

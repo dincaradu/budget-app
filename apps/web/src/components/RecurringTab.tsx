@@ -1,0 +1,951 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ArrowLeft,
+  CalendarClock,
+  CheckCircle2,
+  Lock,
+  PauseCircle,
+  Pencil,
+  PlayCircle,
+  Plus,
+  Repeat,
+  RotateCcw,
+  Search,
+  SkipForward,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react";
+import { api, formatRon } from "../api";
+import { isPlainLeftClick } from "../router";
+import type {
+  Card,
+  Category,
+  FxRate,
+  RecurringExpense,
+  RecurringExpenseDetail,
+  RecurringExpenseType,
+  RecurringOccurrence,
+} from "../types";
+import {
+  ConfirmRecurringDialog,
+  FREQUENCY_LABELS,
+  RECURRING_TYPE_LABELS,
+  RECURRING_TYPE_OPTIONS,
+  RecurringFormModal,
+} from "./RecurringModals";
+
+type OccurrenceFilter = "all" | "simulated" | "billed" | "skipped";
+
+/** Recurring expenses manager with month-by-month simulation and billed-occurrence locking. */
+export function RecurringTab({
+  month,
+  recurringExpenses,
+  cards,
+  categories,
+  fxRates,
+  selectedRecurringId,
+  hrefForRecurring,
+  onSelectRecurring,
+  onChanged,
+}: {
+  month: string;
+  recurringExpenses: RecurringExpense[];
+  cards: Card[];
+  categories: Category[];
+  fxRates: FxRate[];
+  selectedRecurringId: string | null;
+  hrefForRecurring: (recurringId: string) => string;
+  onSelectRecurring: (recurringId: string | null) => void;
+  onChanged: () => void;
+}) {
+  const [detail, setDetail] = useState<RecurringExpenseDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [occurrenceFilter, setOccurrenceFilter] = useState<OccurrenceFilter>("all");
+
+  const [search, setSearch] = useState("");
+  const [typeFilter, setTypeFilter] = useState<RecurringExpenseType | "all">("all");
+  const [variabilityFilter, setVariabilityFilter] = useState<"all" | "fixed" | "variable">("all");
+  const [activeFilter, setActiveFilter] = useState<"all" | "active" | "paused">("all");
+
+  const [creating, setCreating] = useState(false);
+  const [editingRule, setEditingRule] = useState<RecurringExpense | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<{
+    rule: RecurringExpense;
+    occurrence: RecurringOccurrence;
+  } | null>(null);
+
+  const loadDetail = useCallback(
+    async (id: string) => {
+      setLoadingDetail(true);
+      setDetailError(null);
+      try {
+        const res = await api.getRecurringExpenseDetail(id, month);
+        setDetail(res);
+      } catch (err) {
+        setDetail(null);
+        setDetailError(
+          err instanceof Error ? err.message : "Failed to load recurring expense details"
+        );
+      } finally {
+        setLoadingDetail(false);
+      }
+    },
+    [month]
+  );
+
+  useEffect(() => {
+    if (selectedRecurringId) {
+      loadDetail(selectedRecurringId);
+    } else {
+      setDetail(null);
+      setDetailError(null);
+    }
+  }, [selectedRecurringId, loadDetail]);
+
+  const stats = useMemo(() => {
+    const active = recurringExpenses.filter((r) => r.is_active);
+    const fixedCount = active.filter((r) => !r.is_variable).length;
+    const variableCount = active.filter((r) => r.is_variable).length;
+    const monthlyEquivalentRon = active.reduce((s, r) => s + r.monthly_equivalent_ron, 0);
+
+    let monthBilledRon = 0;
+    let monthSimulatedRon = 0;
+    let monthBilledCount = 0;
+    let monthSimulatedCount = 0;
+    for (const r of recurringExpenses) {
+      const occ = r.current_month_occurrence;
+      if (!occ) continue;
+      if (occ.status === "billed") {
+        monthBilledRon += occ.amount_ron;
+        monthBilledCount++;
+      } else if (occ.status === "simulated" && r.is_active) {
+        monthSimulatedRon += occ.amount_ron;
+        monthSimulatedCount++;
+      }
+    }
+
+    return {
+      activeCount: active.length,
+      fixedCount,
+      variableCount,
+      monthlyEquivalentRon,
+      monthTotalRon: monthBilledRon + monthSimulatedRon,
+      monthBilledCount,
+      monthSimulatedCount,
+    };
+  }, [recurringExpenses]);
+
+  const visibleRules = useMemo(() => {
+    return recurringExpenses.filter((r) => {
+      if (typeFilter !== "all" && r.expense_type !== typeFilter) return false;
+      if (variabilityFilter === "fixed" && r.is_variable) return false;
+      if (variabilityFilter === "variable" && !r.is_variable) return false;
+      if (activeFilter === "active" && !r.is_active) return false;
+      if (activeFilter === "paused" && r.is_active) return false;
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        return (
+          r.name.toLowerCase().includes(q) ||
+          r.merchant.toLowerCase().includes(q) ||
+          (r.default_category_name ?? "").toLowerCase().includes(q) ||
+          RECURRING_TYPE_LABELS[r.expense_type].toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [recurringExpenses, typeFilter, variabilityFilter, activeFilter, search]);
+
+  async function handleToggleActive(rule: RecurringExpense) {
+    const updated = await api.updateRecurringExpense(rule.id, { isActive: !rule.is_active });
+    if (detail?.recurring.id === rule.id) {
+      setDetail(updated);
+    }
+    onChanged();
+  }
+
+  async function handleDeleteRule(id: string) {
+    await api.deleteRecurringExpense(id);
+    if (selectedRecurringId === id) {
+      onSelectRecurring(null);
+    }
+    onChanged();
+  }
+
+  async function handleUnconfirm(ruleId: string, occurrenceId: string) {
+    const updated = await api.unconfirmRecurringOccurrence(ruleId, occurrenceId);
+    setDetail(updated);
+    onChanged();
+  }
+
+  async function handleSkip(ruleId: string, occurrenceId: string) {
+    const updated = await api.skipRecurringOccurrence(ruleId, occurrenceId);
+    setDetail(updated);
+    onChanged();
+  }
+
+  async function handleUnskip(ruleId: string, occurrenceId: string) {
+    const updated = await api.unskipRecurringOccurrence(ruleId, occurrenceId);
+    setDetail(updated);
+    onChanged();
+  }
+
+  // ---------------- Detail View ----------------
+  if (selectedRecurringId) {
+    if (loadingDetail && !detail) {
+      return (
+        <div className="py-16 text-center text-sm text-slate-500 dark:text-slate-400">
+          Loading recurring schedule...
+        </div>
+      );
+    }
+
+    if (detailError || !detail) {
+      return (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center space-y-3">
+          <p className="text-sm text-rose-600 dark:text-rose-400">
+            {detailError || "Recurring expense not found"}
+          </p>
+          <button
+            type="button"
+            onClick={() => onSelectRecurring(null)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Back to Recurring Expenses
+          </button>
+        </div>
+      );
+    }
+
+    const { recurring, occurrences } = detail;
+    const visibleOccurrences = occurrences.filter((occ) => {
+      if (occurrenceFilter === "all") return true;
+      return occ.status === occurrenceFilter;
+    });
+
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onSelectRecurring(null)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              All Recurring
+            </button>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="h-3 w-3 rounded-full"
+                  style={{ backgroundColor: recurring.color }}
+                />
+                <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                  {recurring.name}
+                </h2>
+                <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold uppercase text-slate-600 dark:text-slate-300">
+                  {RECURRING_TYPE_LABELS[recurring.expense_type]}
+                </span>
+                {recurring.is_variable ? (
+                  <span className="rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-800 dark:text-amber-300">
+                    Variable Monthly
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-700 dark:text-indigo-300">
+                    Fixed
+                  </span>
+                )}
+                {!recurring.is_active && (
+                  <span className="rounded-full bg-slate-200 dark:bg-slate-700 px-2 py-0.5 text-[10px] font-semibold uppercase text-slate-600 dark:text-slate-300">
+                    Paused
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {recurring.merchant ? `${recurring.merchant} · ` : ""}
+                {FREQUENCY_LABELS[recurring.frequency]} on day {recurring.billing_day} · Since{" "}
+                {recurring.start_date}
+                {recurring.end_date ? ` until ${recurring.end_date}` : ""}
+                {recurring.default_card_name ? ` · Card: ${recurring.default_card_name}` : ""}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleToggleActive(recurring)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              {recurring.is_active ? (
+                <>
+                  <PauseCircle className="h-3.5 w-3.5 text-amber-500" />
+                  Pause
+                </>
+              ) : (
+                <>
+                  <PlayCircle className="h-3.5 w-3.5 text-emerald-500" />
+                  Resume
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditingRule(recurring)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+              Edit Rule / Amount
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDeleteRule(recurring.id)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-900/70 px-3 py-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              {recurring.is_variable ? "Simulated Baseline Amount" : "Configured Amount"}
+            </div>
+            <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
+              {recurring.amount.toFixed(2)} {recurring.currency}
+            </div>
+            {recurring.currency !== "RON" && (
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                ≈ {formatRon(recurring.amount_ron)} ({FREQUENCY_LABELS[recurring.frequency]})
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Monthly Equivalent
+            </div>
+            <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
+              {formatRon(recurring.monthly_equivalent_ron)}
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {recurring.default_category_name ?? "Uncategorized"}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Occurrences Status
+            </div>
+            <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
+              {recurring.billed_count} billed
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {recurring.simulated_count} simulated · {recurring.skipped_count} skipped
+            </div>
+          </div>
+        </div>
+
+        {recurring.notes && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+            <span className="font-semibold text-slate-800 dark:text-slate-200">Notes: </span>
+            {recurring.notes}
+          </div>
+        )}
+
+        {/* Occurrences table */}
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-3.5">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Month-by-Month Schedule
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Simulated months follow the rule&apos;s current amount ({recurring.amount.toFixed(2)}{" "}
+                {recurring.currency}); billed months stay locked at their confirmed amount.
+              </p>
+            </div>
+            <div className="flex items-center gap-1 text-xs">
+              {(["all", "simulated", "billed", "skipped"] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setOccurrenceFilter(f)}
+                  className={`rounded-lg px-2.5 py-1 font-medium capitalize transition ${
+                    occurrenceFilter === f
+                      ? "bg-indigo-600 text-white"
+                      : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  {f}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-left text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <th className="px-4 py-3">Period</th>
+                  <th className="px-4 py-3">Effective Date</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3 text-right">Amount</th>
+                  <th className="px-4 py-3 text-right">RON Equiv.</th>
+                  <th className="px-4 py-3">Notes</th>
+                  <th className="px-4 py-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {visibleOccurrences.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={7}
+                      className="px-4 py-8 text-center text-xs text-slate-400 dark:text-slate-500"
+                    >
+                      No occurrences matching this filter.
+                    </td>
+                  </tr>
+                ) : (
+                  visibleOccurrences.map((occ) => {
+                    const isBilled = occ.status === "billed";
+                    const isSimulated = occ.status === "simulated";
+                    const isSkipped = occ.status === "skipped";
+                    const diffFromRule =
+                      isBilled && occ.billed_amount !== null
+                        ? Math.round((occ.effective_amount - recurring.amount) * 100) / 100
+                        : 0;
+                    return (
+                      <tr
+                        key={occ.id}
+                        className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/50 ${
+                          occ.period_month === month
+                            ? "bg-indigo-50/30 dark:bg-indigo-950/20"
+                            : ""
+                        }`}
+                      >
+                        <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          {occ.period_month}
+                          {occ.period_month === month && (
+                            <span className="ml-2 rounded bg-indigo-100 dark:bg-indigo-950/80 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                              Selected
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          {occ.effective_date}
+                          {isBilled && occ.billed_date && occ.billed_date !== occ.due_date && (
+                            <span className="ml-1.5 text-[10px] text-slate-400">
+                              (due {occ.due_date})
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          {isBilled ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                              <Lock className="h-3 w-3" />
+                              Billed (Locked)
+                            </span>
+                          ) : isSkipped ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                              <SkipForward className="h-3 w-3" />
+                              Skipped
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-indigo-100 dark:bg-indigo-950/70 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
+                              <CalendarClock className="h-3 w-3" />
+                              Simulated
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap font-semibold text-slate-900 dark:text-slate-100">
+                          {occ.effective_amount.toFixed(2)} {occ.currency}
+                          {diffFromRule !== 0 && (
+                            <div
+                              className={`text-[10px] font-medium ${
+                                diffFromRule > 0
+                                  ? "text-amber-600 dark:text-amber-400"
+                                  : "text-emerald-600 dark:text-emerald-400"
+                              }`}
+                            >
+                              {diffFromRule > 0 ? "+" : ""}
+                              {diffFromRule.toFixed(2)} vs rule
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-slate-600 dark:text-slate-300">
+                          {formatRon(occ.amount_ron)}
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 max-w-xs truncate">
+                          {occ.notes || "—"}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          {isSimulated && (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setConfirmTarget({ rule: recurring, occurrence: occ })}
+                                className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                              >
+                                <CheckCircle2 className="h-3 w-3" />
+                                Adjust &amp; Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSkip(recurring.id, occ.id)}
+                                title="Skip this period"
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                <SkipForward className="h-3 w-3" />
+                                Skip
+                              </button>
+                            </div>
+                          )}
+                          {isBilled && (
+                            <button
+                              type="button"
+                              onClick={() => handleUnconfirm(recurring.id, occ.id)}
+                              className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Revert to Simulated
+                            </button>
+                          )}
+                          {isSkipped && (
+                            <button
+                              type="button"
+                              onClick={() => handleUnskip(recurring.id, occ.id)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Restore
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {editingRule && (
+          <RecurringFormModal
+            recurring={editingRule}
+            defaultMonth={month}
+            cards={cards}
+            categories={categories}
+            onClose={() => setEditingRule(null)}
+            onSaved={(updated) => {
+              setEditingRule(null);
+              setDetail(updated);
+              onChanged();
+            }}
+          />
+        )}
+
+        {confirmTarget && (
+          <ConfirmRecurringDialog
+            recurringId={confirmTarget.rule.id}
+            occurrenceId={confirmTarget.occurrence.id}
+            name={confirmTarget.rule.name}
+            merchant={confirmTarget.rule.merchant}
+            periodMonth={confirmTarget.occurrence.period_month}
+            dueDate={confirmTarget.occurrence.due_date}
+            configuredAmount={confirmTarget.rule.amount}
+            currency={confirmTarget.rule.currency}
+            isVariable={confirmTarget.rule.is_variable}
+            defaultCardId={confirmTarget.rule.default_card_id}
+            defaultCategoryId={confirmTarget.rule.default_category_id}
+            cards={cards}
+            categories={categories}
+            fxRates={fxRates}
+            onClose={() => setConfirmTarget(null)}
+            onSaved={() => {
+              setConfirmTarget(null);
+              loadDetail(recurring.id);
+              onChanged();
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
+  // ---------------- List View ----------------
+  return (
+    <div className="space-y-6">
+      {/* KPI strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Active Recurring Rules
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100">
+            {stats.activeCount}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {stats.fixedCount} fixed · {stats.variableCount} variable
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Est. Monthly Baseline
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100">
+            {formatRon(stats.monthlyEquivalentRon)}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Normalized across frequencies
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Due in {month}
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100">
+            {formatRon(stats.monthTotalRon)}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {stats.monthBilledCount} billed · {stats.monthSimulatedCount} simulated
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Variable Bills
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-amber-600 dark:text-amber-400">
+            {stats.variableCount}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Adjust &amp; confirm when billed
+          </div>
+        </div>
+      </div>
+
+      {/* Filters & Action Bar */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400 dark:text-slate-500" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search subscriptions, HOA, utilities, rent..."
+            className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 pl-9 pr-3 py-1.5 text-sm text-slate-900 dark:text-slate-100"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <select
+            value={typeFilter}
+            onChange={(e) => setTypeFilter(e.target.value as RecurringExpenseType | "all")}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
+          >
+            <option value="all">All types</option>
+            {RECURRING_TYPE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={variabilityFilter}
+            onChange={(e) =>
+              setVariabilityFilter(e.target.value as "all" | "fixed" | "variable")
+            }
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
+          >
+            <option value="all">Fixed &amp; Variable</option>
+            <option value="fixed">Fixed only</option>
+            <option value="variable">Variable only</option>
+          </select>
+
+          <select
+            value={activeFilter}
+            onChange={(e) => setActiveFilter(e.target.value as "all" | "active" | "paused")}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
+          >
+            <option value="all">All statuses</option>
+            <option value="active">Active</option>
+            <option value="paused">Paused</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setCreating(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 transition"
+          >
+            <Plus className="h-4 w-4" />
+            Add Recurring Expense
+          </button>
+        </div>
+      </div>
+
+      {/* Rules Grid */}
+      {visibleRules.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-12 text-center space-y-3">
+          <Repeat className="h-8 w-8 mx-auto text-slate-400" />
+          <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+            {recurringExpenses.length === 0
+              ? "No recurring expenses configured yet"
+              : "No recurring expenses match your filters"}
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            Add rent, subscriptions, HOA fees, utilities, taxes, or service charges. They will be
+            simulated month-by-month in Income &amp; Expenses until confirmed as billed.
+          </p>
+          {recurringExpenses.length === 0 && (
+            <button
+              type="button"
+              onClick={() => setCreating(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+            >
+              <Plus className="h-4 w-4" />
+              Add First Recurring Expense
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {visibleRules.map((rule) => {
+            const monthOcc = rule.current_month_occurrence;
+            return (
+              <div
+                key={rule.id}
+                className={`rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs space-y-4 transition ${
+                  !rule.is_active ? "opacity-70" : ""
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: rule.color }}
+                      />
+                      <a
+                        href={hrefForRecurring(rule.id)}
+                        onClick={(e) => {
+                          if (isPlainLeftClick(e)) {
+                            e.preventDefault();
+                            onSelectRecurring(rule.id);
+                          }
+                        }}
+                        className="text-sm font-bold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400 truncate"
+                      >
+                        {rule.name}
+                      </a>
+                      <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                        {RECURRING_TYPE_LABELS[rule.expense_type]}
+                      </span>
+                      {rule.is_variable ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                          <SlidersHorizontal className="h-2.5 w-2.5" />
+                          Variable
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                          Fixed
+                        </span>
+                      )}
+                      {!rule.is_active && (
+                        <span className="rounded-full bg-slate-200 dark:bg-slate-700 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                          Paused
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      {rule.merchant ? `${rule.merchant} · ` : ""}
+                      {FREQUENCY_LABELS[rule.frequency]} · Day {rule.billing_day}
+                    </p>
+                  </div>
+
+                  <div className="text-right shrink-0">
+                    <div className="text-base font-bold text-slate-900 dark:text-slate-100">
+                      {rule.amount.toFixed(2)} {rule.currency}
+                    </div>
+                    {rule.currency !== "RON" && (
+                      <div className="text-[11px] text-slate-400">
+                        ≈ {formatRon(rule.amount_ron)}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {rule.default_category_name && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-slate-700 dark:text-slate-200">
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: rule.default_category_color ?? "#64748b" }}
+                      />
+                      {rule.default_category_name}
+                    </span>
+                  )}
+                  {rule.default_card_name && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-slate-700 dark:text-slate-200">
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: rule.default_card_color ?? "#6366f1" }}
+                      />
+                      {rule.default_card_name}
+                    </span>
+                  )}
+                </div>
+
+                {/* Selected month status bar */}
+                <div className="rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  {monthOcc ? (
+                    <>
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-500 dark:text-slate-400">{month}:</span>
+                        {monthOcc.status === "billed" ? (
+                          <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-300">
+                            <Lock className="h-3 w-3" />
+                            Billed {monthOcc.effective_amount.toFixed(2)} {monthOcc.currency}
+                          </span>
+                        ) : monthOcc.status === "skipped" ? (
+                          <span className="font-medium text-slate-500 dark:text-slate-400">
+                            Skipped
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 font-semibold text-indigo-700 dark:text-indigo-300">
+                            <CalendarClock className="h-3 w-3" />
+                            Simulated {monthOcc.effective_amount.toFixed(2)} {monthOcc.currency}
+                          </span>
+                        )}
+                      </div>
+                      {monthOcc.status === "simulated" && rule.is_active && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmTarget({ rule, occurrence: monthOcc })}
+                          className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                        >
+                          <CheckCircle2 className="h-3 w-3" />
+                          Confirm &amp; Bill
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <span className="text-slate-400 dark:text-slate-500">
+                      Not scheduled in {month}
+                    </span>
+                  )}
+                </div>
+
+                {/* Footer actions */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                  <a
+                    href={hrefForRecurring(rule.id)}
+                    onClick={(e) => {
+                      if (isPlainLeftClick(e)) {
+                        e.preventDefault();
+                        onSelectRecurring(rule.id);
+                      }
+                    }}
+                    className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                  >
+                    View schedule ({rule.billed_count} billed · {rule.simulated_count} simulated) →
+                  </a>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setEditingRule(rule)}
+                      title="Edit recurring expense"
+                      className="rounded p-1.5 text-slate-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleActive(rule)}
+                      title={rule.is_active ? "Pause" : "Resume"}
+                      className="rounded p-1.5 text-slate-400 hover:bg-amber-50 dark:hover:bg-amber-950/60 hover:text-amber-600 dark:hover:text-amber-400"
+                    >
+                      {rule.is_active ? (
+                        <PauseCircle className="h-3.5 w-3.5" />
+                      ) : (
+                        <PlayCircle className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteRule(rule.id)}
+                      title="Delete recurring expense"
+                      className="rounded p-1.5 text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {creating && (
+        <RecurringFormModal
+          defaultMonth={month}
+          cards={cards}
+          categories={categories}
+          onClose={() => setCreating(false)}
+          onSaved={() => {
+            setCreating(false);
+            onChanged();
+          }}
+        />
+      )}
+
+      {editingRule && (
+        <RecurringFormModal
+          recurring={editingRule}
+          defaultMonth={month}
+          cards={cards}
+          categories={categories}
+          onClose={() => setEditingRule(null)}
+          onSaved={() => {
+            setEditingRule(null);
+            onChanged();
+          }}
+        />
+      )}
+
+      {confirmTarget && (
+        <ConfirmRecurringDialog
+          recurringId={confirmTarget.rule.id}
+          occurrenceId={confirmTarget.occurrence.id}
+          name={confirmTarget.rule.name}
+          merchant={confirmTarget.rule.merchant}
+          periodMonth={confirmTarget.occurrence.period_month}
+          dueDate={confirmTarget.occurrence.due_date}
+          configuredAmount={confirmTarget.rule.amount}
+          currency={confirmTarget.rule.currency}
+          isVariable={confirmTarget.rule.is_variable}
+          defaultCardId={confirmTarget.rule.default_card_id}
+          defaultCategoryId={confirmTarget.rule.default_category_id}
+          cards={cards}
+          categories={categories}
+          fxRates={fxRates}
+          onClose={() => setConfirmTarget(null)}
+          onSaved={() => {
+            setConfirmTarget(null);
+            onChanged();
+          }}
+        />
+      )}
+    </div>
+  );
+}

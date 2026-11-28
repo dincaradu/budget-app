@@ -1116,4 +1116,238 @@ describe("Budget API end-to-end flows", () => {
     expect(prepayRes.data.loan.remaining_principal).toBe(600);
     expect(prepayRes.data.installments[0].principal_amount).toBe(200);
   });
+
+  test("simulates recurring expenses month-by-month, updates only unconfirmed simulated items on amount change, and locks confirmed billed occurrences", async () => {
+    const { app } = await makeTestApp();
+
+    // Create a card to test default card assignment and live balance impact upon confirmation
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Main Debit",
+        cardType: "debit",
+        initialBalanceRon: 5000,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    // 1. Create a variable HOA recurring expense (baseline 450 RON) starting 2026-11-01
+    const hoaRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Homeowners Association",
+        merchant: "Asociatia Bloc 4",
+        expenseType: "hoa",
+        isVariable: true,
+        amount: 450,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 15,
+        startDate: "2026-11-01",
+        defaultCategoryId: "cat_housing",
+        defaultCardId: cardId,
+      }),
+    });
+    expect(hoaRes.status).toBe(200);
+    const hoaId = hoaRes.data.recurring.id as string;
+    expect(hoaRes.data.recurring.is_variable).toBe(true);
+
+    // 2. Create a fixed subscription in EUR (20 EUR -> 99.60 RON at seeded 4.98)
+    const subRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Cloud Storage",
+        merchant: "CloudCo",
+        expenseType: "subscription",
+        isVariable: false,
+        amount: 20,
+        currency: "EUR",
+        frequency: "monthly",
+        billingDay: 5,
+        startDate: "2026-11-01",
+      }),
+    });
+    expect(subRes.status).toBe(200);
+    const subId = subRes.data.recurring.id as string;
+
+    // 3. Verify simulated rows appear in GET /api/transactions for 2026-11 and 2026-12, and in Overview
+    const txNov1 = await req(app, "/api/transactions?month=2026-11");
+    expect(txNov1.status).toBe(200);
+    const hoaNov1 = txNov1.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === hoaId);
+    const subNov1 = txNov1.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === subId);
+    expect(hoaNov1).toBeTruthy();
+    expect(hoaNov1.is_planned).toBe(1);
+    expect(hoaNov1.total_ron).toBe(450);
+    expect(hoaNov1.recurring_occurrence_status).toBe("simulated");
+    expect(hoaNov1.recurring_is_variable).toBe(1);
+    expect(subNov1.total_ron).toBe(99.6);
+
+    const ovNov1 = await req(app, "/api/reports/overview?month=2026-11");
+    expect(ovNov1.data.summary.expensesRon).toBe(549.6);
+    expect(ovNov1.data.recurringSummary.activeCount).toBe(2);
+    expect(ovNov1.data.recurringSummary.simulatedCount).toBe(2);
+    expect(ovNov1.data.recurringSummary.billedCount).toBe(0);
+
+    // Simulated items must NOT affect live card balance until confirmed as billed
+    const cardsBeforeConfirm = await req(app, "/api/cards");
+    expect(cardsBeforeConfirm.data[0].current_balance_ron).toBe(5000);
+
+    // 4. Update HOA baseline from 450 -> 500 BEFORE confirming any month: both Nov & Dec simulated rows update
+    const patchRes1 = await req(app, `/api/recurring-expenses/${hoaId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amount: 500 }),
+    });
+    expect(patchRes1.status).toBe(200);
+
+    const txNov2 = await req(app, "/api/transactions?month=2026-11");
+    const txDec1 = await req(app, "/api/transactions?month=2026-12");
+    const hoaNov2 = txNov2.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === hoaId);
+    const hoaDec1 = txDec1.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === hoaId);
+    expect(hoaNov2.total_ron).toBe(500);
+    expect(hoaDec1.total_ron).toBe(500);
+
+    // 5. Adjust & confirm Nov 2026 HOA bill at 720 RON (e.g., winter heating)
+    const novOccId = hoaNov2.recurring_occurrence_id as string;
+    const confirmNov = await req(
+      app,
+      `/api/recurring-expenses/${hoaId}/occurrences/${novOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: 720,
+          billedDate: "2026-11-18",
+          notes: "Winter heating adjustment",
+        }),
+      }
+    );
+    expect(confirmNov.status).toBe(200);
+    expect(confirmNov.data.transaction.total_ron).toBe(720);
+    expect(confirmNov.data.transaction.date).toBe("2026-11-18");
+    expect(confirmNov.data.transaction.recurring_occurrence_status).toBe("billed");
+
+    // Card balance now reflects the confirmed 720 RON transaction
+    const cardsAfterConfirm = await req(app, "/api/cards");
+    expect(cardsAfterConfirm.data[0].current_balance_ron).toBe(4280);
+
+    // 6. Now change HOA configured amount from 500 -> 600:
+    //    - Nov 2026 (adjusted & confirmed as billed) MUST STAY 720 RON!
+    //    - Dec 2026 & Jan 2027 (still simulated) MUST UPDATE to 600 RON!
+    const patchRes2 = await req(app, `/api/recurring-expenses/${hoaId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amount: 600 }),
+    });
+    expect(patchRes2.status).toBe(200);
+
+    const txNov3 = await req(app, "/api/transactions?month=2026-11");
+    const txDec2 = await req(app, "/api/transactions?month=2026-12");
+    const txJan1 = await req(app, "/api/transactions?month=2027-01");
+
+    const hoaNov3 = txNov3.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === hoaId);
+    const hoaDec2 = txDec2.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === hoaId);
+    const hoaJan1 = txJan1.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === hoaId);
+
+    expect(hoaNov3.is_planned).toBe(0);
+    expect(hoaNov3.total_ron).toBe(720);
+    expect(hoaDec2.is_planned).toBe(1);
+    expect(hoaDec2.total_ron).toBe(600);
+    expect(hoaJan1.is_planned).toBe(1);
+    expect(hoaJan1.total_ron).toBe(600);
+
+    const ovNovAfter = await req(app, "/api/reports/overview?month=2026-11");
+    expect(ovNovAfter.data.recurringSummary.billedCount).toBe(1);
+    expect(ovNovAfter.data.recurringSummary.simulatedCount).toBe(1);
+    expect(ovNovAfter.data.recurringSummary.monthlyTotalRon).toBe(819.6); // 720 + 99.60
+
+    // 7. Skip Dec 2026 Cloud Storage, verify omitted from Dec transactions, then unskip
+    const subDec = txDec2.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === subId);
+    const skipRes = await req(
+      app,
+      `/api/recurring-expenses/${subId}/occurrences/${subDec.recurring_occurrence_id}/skip`,
+      { method: "POST" }
+    );
+    expect(skipRes.status).toBe(200);
+    const txDecSkipped = await req(app, "/api/transactions?month=2026-12");
+    expect(
+      txDecSkipped.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === subId)
+    ).toBeUndefined();
+
+    const unskipRes = await req(
+      app,
+      `/api/recurring-expenses/${subId}/occurrences/${subDec.recurring_occurrence_id}/unskip`,
+      { method: "POST" }
+    );
+    expect(unskipRes.status).toBe(200);
+    const txDecRestored = await req(app, "/api/transactions?month=2026-12");
+    expect(
+      txDecRestored.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === subId)
+    ).toBeTruthy();
+
+    // 8. Pause subscription -> removes simulated rows from transactions while keeping rule
+    const pauseRes = await req(app, `/api/recurring-expenses/${subId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isActive: false }),
+    });
+    expect(pauseRes.status).toBe(200);
+    const txDecPaused = await req(app, "/api/transactions?month=2026-12");
+    expect(
+      txDecPaused.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === subId)
+    ).toBeUndefined();
+
+    // 9. Delete HOA rule -> removes future simulated rows, preserves billed Nov 2026 transaction
+    const delHoa = await req(app, `/api/recurring-expenses/${hoaId}`, { method: "DELETE" });
+    expect(delHoa.status).toBe(200);
+
+    const txNovAfterDel = await req(app, "/api/transactions?month=2026-11");
+    const txDecAfterDel = await req(app, "/api/transactions?month=2026-12");
+    expect(txNovAfterDel.data.find((t: { id: string }) => t.id === hoaNov3.id)?.total_ron).toBe(720);
+    expect(
+      txDecAfterDel.data.find((t: { description: string }) => t.description === "Homeowners Association")
+    ).toBeUndefined();
+
+    // 10. Unconfirm flow test on a fresh rule: deleting the billed tx reverts occurrence to simulated
+    const elecRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Electricity",
+        expenseType: "utility",
+        isVariable: true,
+        amount: 250,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 10,
+        startDate: "2026-11-01",
+      }),
+    });
+    const elecId = elecRes.data.recurring.id as string;
+    const elecNovOcc = elecRes.data.occurrences.find(
+      (o: { period_month: string }) => o.period_month === "2026-11"
+    );
+    const elecConfirm = await req(
+      app,
+      `/api/recurring-expenses/${elecId}/occurrences/${elecNovOcc.id}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: 310 }),
+      }
+    );
+    const elecTxId = elecConfirm.data.transaction.id as string;
+    await req(app, `/api/transactions/${elecTxId}`, { method: "DELETE" });
+
+    const elecDetailAfterDelTx = await req(app, `/api/recurring-expenses/${elecId}?month=2026-11`);
+    const revertedOcc = elecDetailAfterDelTx.data.occurrences.find(
+      (o: { id: string }) => o.id === elecNovOcc.id
+    );
+    expect(revertedOcc.status).toBe("simulated");
+    expect(revertedOcc.effective_amount).toBe(250);
+  });
 });

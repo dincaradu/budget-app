@@ -144,7 +144,84 @@ export interface Transaction {
   loan_installment_status?: "scheduled" | "delayed" | "paid" | null;
   loan_scheduled_due_date?: string | null;
   loan_installment_number?: number | null;
+  recurring_expense_id?: string | null;
+  recurring_occurrence_id?: string | null;
+  recurring_occurrence_status?: RecurringOccurrenceStatus | null;
+  recurring_is_variable?: number | boolean | null;
+  recurring_expense_type?: RecurringExpenseType | null;
+  recurring_period_month?: string | null;
   notes: string;
+}
+
+export type RecurringExpenseType =
+  | "subscription"
+  | "rent"
+  | "tax"
+  | "service_charge"
+  | "hoa"
+  | "utility"
+  | "insurance"
+  | "other";
+
+export type RecurringFrequency = "monthly" | "quarterly" | "yearly";
+
+export type RecurringOccurrenceStatus = "simulated" | "billed" | "skipped";
+
+export interface RecurringOccurrence {
+  id: string;
+  recurring_expense_id: string;
+  period_month: string;
+  due_date: string;
+  status: RecurringOccurrenceStatus;
+  billed_amount: number | null;
+  billed_date: string | null;
+  transaction_id: string | null;
+  notes: string;
+  effective_amount: number;
+  effective_date: string;
+  currency: string;
+  fx_rate_to_ron: number;
+  amount_ron: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RecurringExpense {
+  id: string;
+  name: string;
+  merchant: string;
+  expense_type: RecurringExpenseType;
+  is_variable: boolean;
+  amount: number;
+  currency: string;
+  frequency: RecurringFrequency;
+  billing_day: number;
+  start_date: string;
+  end_date: string | null;
+  is_active: boolean;
+  default_category_id: string | null;
+  default_category_name?: string | null;
+  default_category_color?: string | null;
+  default_card_id: string | null;
+  default_card_name?: string | null;
+  default_card_color?: string | null;
+  color: string;
+  notes: string;
+  fx_rate_to_ron: number;
+  amount_ron: number;
+  monthly_equivalent_ron: number;
+  billed_count: number;
+  simulated_count: number;
+  skipped_count: number;
+  current_month_occurrence: RecurringOccurrence | null;
+  next_occurrence: RecurringOccurrence | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RecurringExpenseDetail {
+  recurring: RecurringExpense;
+  occurrences: RecurringOccurrence[];
 }
 
 export type LoanType = "mortgage" | "personal" | "auto" | "shopping" | "other";
@@ -374,6 +451,12 @@ export interface OverviewReport {
     totalRemainingRon: number;
     monthlyInstallmentsDueRon: number;
     delayedCount: number;
+  };
+  recurringSummary?: {
+    activeCount: number;
+    monthlyTotalRon: number;
+    simulatedCount: number;
+    billedCount: number;
   };
   categoryBreakdown: Array<{
     id: string;

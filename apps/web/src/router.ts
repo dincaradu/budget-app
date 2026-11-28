@@ -4,6 +4,7 @@ import type { MouseEvent } from "react";
 export type TabId =
   | "overview"
   | "transactions"
+  | "recurring"
   | "cards"
   | "loans"
   | "bank"
@@ -19,6 +20,7 @@ export interface AppRoute {
   month: string;
   receiptId: string | null;
   loanId: string | null;
+  recurringId: string | null;
   txType: TxTypeFilter;
   txStatus: TxStatusFilter;
   txCardId: string;
@@ -29,6 +31,7 @@ export interface AppRoute {
 export const TAB_TITLES: Record<TabId, string> = {
   overview: "Charts & Reports",
   transactions: "Income & Expenses",
+  recurring: "Recurring Expenses",
   cards: "Cards",
   loans: "Loans",
   bank: "Bank Matching",
@@ -56,6 +59,7 @@ export function createDefaultRoute(tab: TabId, month: string): AppRoute {
     month: isValidMonth(month) ? month : getDefaultMonth(),
     receiptId: null,
     loanId: null,
+    recurringId: null,
     txType: "all",
     txStatus: "all",
     txCardId: "all",
@@ -84,9 +88,16 @@ export function parseRoute(
   let tab: TabId = "overview";
   let receiptId: string | null = null;
   let loanId: string | null = null;
+  let recurringId: string | null = null;
 
   if (segments.length === 0 || (segments.length === 1 && segments[0] === "overview")) {
     tab = "overview";
+  } else if (segments[0] === "recurring" && segments.length <= 2) {
+    tab = "recurring";
+    if (segments.length === 2) {
+      const decoded = safeDecodeSegment(segments[1]);
+      recurringId = decoded.trim().length > 0 ? decoded : null;
+    }
   } else if (segments.length === 1 && segments[0] === "cards") {
     tab = "cards";
   } else if (segments[0] === "loans" && segments.length <= 2) {
@@ -118,6 +129,7 @@ export function parseRoute(
   const route = createDefaultRoute(tab, month);
   route.receiptId = tab === "receipts" ? receiptId : null;
   route.loanId = tab === "loans" ? loanId : null;
+  route.recurringId = tab === "recurring" ? recurringId : null;
 
   if (tab === "transactions") {
     const rawType = params.get("type");
@@ -146,7 +158,11 @@ export function parseRoute(
 /** Serializes an AppRoute into a canonical relative URL path and query string. */
 export function buildRouteUrl(route: AppRoute, defaultMonth = getDefaultMonth()): string {
   let pathname = "/";
-  if (route.tab === "cards") {
+  if (route.tab === "recurring") {
+    pathname = route.recurringId
+      ? `/recurring/${encodeURIComponent(route.recurringId)}`
+      : "/recurring";
+  } else if (route.tab === "cards") {
     pathname = "/cards";
   } else if (route.tab === "loans") {
     pathname = route.loanId ? `/loans/${encodeURIComponent(route.loanId)}` : "/loans";
@@ -301,6 +317,19 @@ export function useAppRoute() {
     [navigate]
   );
 
+  const setRecurringId = useCallback(
+    (recurringId: string | null, options?: { replace?: boolean }) => {
+      navigate(
+        {
+          ...createDefaultRoute("recurring", routeRef.current.month),
+          recurringId,
+        },
+        options
+      );
+    },
+    [navigate]
+  );
+
   const setTransactionFilters = useCallback(
     (
       patch: Partial<{
@@ -317,6 +346,7 @@ export function useAppRoute() {
           tab: "transactions",
           receiptId: null,
           loanId: null,
+          recurringId: null,
           txType: patch.txType ?? current.txType,
           txStatus: patch.txStatus ?? current.txStatus,
           txCardId: patch.txCardId ?? current.txCardId,
@@ -336,6 +366,7 @@ export function useAppRoute() {
           tab: "bank",
           receiptId: null,
           loanId: null,
+          recurringId: null,
           bankStatus,
         },
         { replace: true }
@@ -373,6 +404,18 @@ export function useAppRoute() {
     [defaultMonth, route.month]
   );
 
+  const hrefForRecurring = useCallback(
+    (recurringId: string) =>
+      buildRouteUrl(
+        {
+          ...createDefaultRoute("recurring", route.month),
+          recurringId,
+        },
+        defaultMonth
+      ),
+    [defaultMonth, route.month]
+  );
+
   return {
     route,
     navigate,
@@ -380,10 +423,12 @@ export function useAppRoute() {
     setMonth,
     setReceiptId,
     setLoanId,
+    setRecurringId,
     setTransactionFilters,
     setBankStatus,
     hrefForTab,
     hrefForReceipt,
     hrefForLoan,
+    hrefForRecurring,
   };
 }
