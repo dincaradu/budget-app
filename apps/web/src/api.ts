@@ -5,6 +5,7 @@ import type {
   BnrSyncStatus,
   Card,
   CardTransfer,
+  CardType,
   Category,
   ColumnMapping,
   CurrencyExchange,
@@ -131,7 +132,7 @@ export const api = {
   getCards: () => jsonFetch<Card[]>("/api/cards"),
   createCard: (body: {
     name: string;
-    cardType: "debit" | "credit";
+    cardType: CardType;
     bankName?: string;
     last4?: string;
     currency?: string;
@@ -148,7 +149,7 @@ export const api = {
     id: string,
     body: {
       name?: string;
-      cardType?: "debit" | "credit";
+      cardType?: CardType;
       bankName?: string;
       last4?: string;
       currency?: string;

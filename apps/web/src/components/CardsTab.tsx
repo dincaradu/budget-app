@@ -7,18 +7,21 @@ import {
   Landmark,
   Pencil,
   Plus,
+  Ticket,
   Trash2,
   Wallet,
   X,
 } from "lucide-react";
 import { api, formatCurrency, formatRon } from "../api";
-import type {
-  Card,
-  CardTransfer,
-  CurrencyExchange,
-  FxRate,
-  WalletCurrencyHolding,
-  WalletSummary,
+import {
+  formatCardType,
+  type Card,
+  type CardTransfer,
+  type CardType,
+  type CurrencyExchange,
+  type FxRate,
+  type WalletCurrencyHolding,
+  type WalletSummary,
 } from "../types";
 import { CurrencyExchangeModal, WalletBalanceModal } from "./WalletModals";
 
@@ -32,6 +35,27 @@ const CARD_COLORS = [
   "#ef4444",
   "#14b8a6",
 ];
+
+const DEFAULT_CARD_COLORS: Record<CardType, string> = {
+  debit: "#6366f1",
+  credit: "#ec4899",
+  meal_ticket: "#f59e0b",
+  vacation: "#0ea5e9",
+};
+
+const CARD_TYPE_OPTIONS: Array<{ value: CardType; label: string }> = [
+  { value: "debit", label: "Debit Card" },
+  { value: "credit", label: "Credit Card" },
+  { value: "meal_ticket", label: "Meal Ticket" },
+  { value: "vacation", label: "Vacation" },
+];
+
+const CARD_TYPE_BADGE_CLASS: Record<CardType, string> = {
+  debit: "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300",
+  credit: "bg-pink-50 dark:bg-pink-950/60 text-pink-700 dark:text-pink-300",
+  meal_ticket: "bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300",
+  vacation: "bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300",
+};
 
 const CARD_CURRENCIES = ["RON", "EUR", "USD", "GBP", "CHF", "PLN", "HUF", "BGN"];
 
@@ -54,7 +78,7 @@ function CardFormModal({
 }) {
   const isEdit = Boolean(card);
   const [name, setName] = useState(card?.name ?? "");
-  const [cardType, setCardType] = useState<"debit" | "credit">(card?.card_type ?? "debit");
+  const [cardType, setCardType] = useState<CardType>(card?.card_type ?? "debit");
   const [bankName, setBankName] = useState(card?.bank_name ?? "");
   const [last4, setLast4] = useState(card?.last4 ?? "");
   const [currency, setCurrency] = useState(card?.currency ?? "RON");
@@ -66,7 +90,8 @@ function CardFormModal({
       ? String(card.credit_limit_ron)
       : ""
   );
-  const [color, setColor] = useState(card?.color ?? "#6366f1");
+  const [color, setColor] = useState(card?.color ?? DEFAULT_CARD_COLORS[card?.card_type ?? "debit"]);
+  const [customColorPicked, setCustomColorPicked] = useState(Boolean(card));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -151,19 +176,24 @@ function CardFormModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium">
-            {(["debit", "credit"] as const).map((typeOpt) => (
+          <div className="inline-flex flex-wrap gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium">
+            {CARD_TYPE_OPTIONS.map((typeOpt) => (
               <button
-                key={typeOpt}
+                key={typeOpt.value}
                 type="button"
-                onClick={() => setCardType(typeOpt)}
-                className={`rounded-md px-3.5 py-1.5 capitalize transition ${
-                  cardType === typeOpt
+                onClick={() => {
+                  setCardType(typeOpt.value);
+                  if (!customColorPicked) {
+                    setColor(DEFAULT_CARD_COLORS[typeOpt.value]);
+                  }
+                }}
+                className={`rounded-md px-3 py-1.5 transition ${
+                  cardType === typeOpt.value
                     ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
                     : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
                 }`}
               >
-                {typeOpt} Card
+                {typeOpt.label}
               </button>
             ))}
           </div>
@@ -177,7 +207,13 @@ function CardFormModal({
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g. ING Debit RON, Revolut Main, BT Star Forte"
+                placeholder={
+                  cardType === "meal_ticket"
+                    ? "e.g. Edenred Ticket Restaurant, Pluxee Gusto, Up Dejun"
+                    : cardType === "vacation"
+                      ? "e.g. Edenred Vacation, Pluxee Turist, Up Vacanță"
+                      : "e.g. ING Debit RON, Revolut Main, BT Star Forte"
+                }
                 required
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
               />
@@ -191,7 +227,11 @@ function CardFormModal({
                 type="text"
                 value={bankName}
                 onChange={(e) => setBankName(e.target.value)}
-                placeholder="e.g. ING, Banca Transilvania, Revolut"
+                placeholder={
+                  cardType === "meal_ticket" || cardType === "vacation"
+                    ? "e.g. Edenred, Pluxee, Up Romania"
+                    : "e.g. ING, Banca Transilvania, Revolut"
+                }
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
               />
             </div>
@@ -282,7 +322,10 @@ function CardFormModal({
                 <button
                   key={c}
                   type="button"
-                  onClick={() => setColor(c)}
+                  onClick={() => {
+                    setColor(c);
+                    setCustomColorPicked(true);
+                  }}
                   aria-label={`Select color ${c}`}
                   className={`h-7 w-7 rounded-full border-2 transition ${
                     color === c
@@ -295,7 +338,10 @@ function CardFormModal({
               <input
                 type="color"
                 value={color}
-                onChange={(e) => setColor(e.target.value)}
+                onChange={(e) => {
+                  setColor(e.target.value);
+                  setCustomColorPicked(true);
+                }}
                 className="h-7 w-9 cursor-pointer rounded border border-slate-200 dark:border-slate-700 bg-transparent"
               />
             </div>
@@ -632,9 +678,15 @@ export function CardsTab({
 
   const debitCards = cards.filter((c) => c.card_type === "debit");
   const creditCards = cards.filter((c) => c.card_type === "credit");
+  const mealTicketCards = cards.filter((c) => c.card_type === "meal_ticket");
+  const vacationCards = cards.filter((c) => c.card_type === "vacation");
+  const benefitCards = [...mealTicketCards, ...vacationCards];
   const totalCardBalance = cards.reduce((s, c) => s + c.current_balance_ron, 0);
   const debitBalance = debitCards.reduce((s, c) => s + c.current_balance_ron, 0);
   const creditBalance = creditCards.reduce((s, c) => s + c.current_balance_ron, 0);
+  const mealTicketBalance = mealTicketCards.reduce((s, c) => s + c.current_balance_ron, 0);
+  const vacationBalance = vacationCards.reduce((s, c) => s + c.current_balance_ron, 0);
+  const benefitBalance = mealTicketBalance + vacationBalance;
   const walletTotalRon = wallet?.totalBalanceRon ?? 0;
   const totalLiquidityRon = totalCardBalance + walletTotalRon;
   const holdings = wallet?.holdings ?? [];
@@ -642,7 +694,11 @@ export function CardsTab({
   return (
     <div className="space-y-6">
       {/* KPI Summary */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div
+        className={`grid grid-cols-1 sm:grid-cols-2 ${
+          benefitCards.length > 0 ? "lg:grid-cols-5" : "lg:grid-cols-4"
+        } gap-4`}
+      >
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>Total Liquidity (Cards + Cash)</span>
@@ -706,6 +762,27 @@ export function CardsTab({
             {formatRon(creditBalance)}
           </div>
         </div>
+
+        {benefitCards.length > 0 && (
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+              <span>Benefit Cards ({benefitCards.length})</span>
+              <Ticket className="h-4 w-4 text-amber-500" />
+            </div>
+            <div
+              className={`mt-2 text-2xl font-bold ${
+                benefitBalance < 0
+                  ? "text-rose-600 dark:text-rose-400"
+                  : "text-slate-900 dark:text-slate-100"
+              }`}
+            >
+              {formatRon(benefitBalance)}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              Meal: {formatRon(mealTicketBalance)} · Vacation: {formatRon(vacationBalance)}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Cash Wallet Section */}
@@ -880,7 +957,7 @@ export function CardsTab({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Your Debit & Credit Cards
+            Your Cards
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Track balances per card, assign transactions and bank statements, and move money between cards.
@@ -916,7 +993,7 @@ export function CardsTab({
             No cards declared yet
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-            Add your debit and credit cards with their current balances so you can assign transactions, transfer funds between cards, and link uploaded bank statements.
+            Add your debit, credit, meal ticket, and vacation cards with their current balances so you can assign transactions, transfer funds between cards, and link uploaded bank statements.
           </p>
           <button
             type="button"
@@ -944,12 +1021,10 @@ export function CardsTab({
                       </h3>
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                          card.card_type === "credit"
-                            ? "bg-pink-50 dark:bg-pink-950/60 text-pink-700 dark:text-pink-300"
-                            : "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300"
+                          CARD_TYPE_BADGE_CLASS[card.card_type] ?? CARD_TYPE_BADGE_CLASS.debit
                         }`}
                       >
-                        {card.card_type}
+                        {formatCardType(card.card_type)}
                       </span>
                     </div>
                     <div className="mt-1 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">

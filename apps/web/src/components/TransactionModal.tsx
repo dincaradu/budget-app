@@ -6,7 +6,14 @@ import {
   type CreateTransactionPayload,
   type UpdateTransactionPayload,
 } from "../api";
-import type { Card, Category, FxRate, FxRateLookupResult, Transaction } from "../types";
+import {
+  formatCardType,
+  type Card,
+  type Category,
+  type FxRate,
+  type FxRateLookupResult,
+  type Transaction,
+} from "../types";
 
 const BASE_CURRENCIES = ["RON", "EUR", "USD", "GBP", "CHF", "PLN", "HUF", "BGN"];
 
@@ -509,7 +516,7 @@ export function TransactionModal({
                 <option value="">Cash Wallet</option>
                 {cards.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name} ({c.card_type === "credit" ? "Credit" : "Debit"}
+                    {c.name} ({formatCardType(c.card_type)}
                     {c.last4 ? ` ••${c.last4}` : ""})
                   </option>
                 ))}

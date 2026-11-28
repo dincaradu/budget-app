@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { formatCurrency, formatRon } from "../api";
 import { isPlainLeftClick, type TabId } from "../router";
-import type { Card, Loan, OverviewReport, WalletSummary } from "../types";
+import { formatCardType, type Card, type Loan, type OverviewReport, type WalletSummary } from "../types";
 import {
   CategoryDonutChart,
   DailySpendingTrendChart,
@@ -157,7 +157,7 @@ export function OverviewTab({
                     <span className="truncate">{card.name}</span>
                   </div>
                   <div className="text-[10px] uppercase text-slate-400 dark:text-slate-500">
-                    {card.card_type}
+                    {formatCardType(card.card_type)}
                     {card.last4 ? ` · •••• ${card.last4}` : ""}
                   </div>
                 </div>

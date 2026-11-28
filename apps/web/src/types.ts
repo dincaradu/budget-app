@@ -49,10 +49,27 @@ export interface BnrSyncResult {
   syncedAt: string;
 }
 
+export type CardType = "debit" | "credit" | "meal_ticket" | "vacation";
+
+export function formatCardType(type: CardType | string | null | undefined): string {
+  switch (type) {
+    case "debit":
+      return "Debit";
+    case "credit":
+      return "Credit";
+    case "meal_ticket":
+      return "Meal Tickets";
+    case "vacation":
+      return "Vacation";
+    default:
+      return type ?? "";
+  }
+}
+
 export interface Card {
   id: string;
   name: string;
-  card_type: "debit" | "credit";
+  card_type: CardType;
   bank_name: string;
   last4: string;
   currency: string;
@@ -101,7 +118,7 @@ export interface CurrencyExchange {
   from_source_type: "wallet" | "card";
   from_card_id: string | null;
   from_card_name: string;
-  from_card_type?: "debit" | "credit" | null;
+  from_card_type?: CardType | null;
   from_card_color?: string | null;
   from_currency: string;
   from_amount: number;
@@ -109,7 +126,7 @@ export interface CurrencyExchange {
   to_source_type: "wallet" | "card";
   to_card_id: string | null;
   to_card_name: string;
-  to_card_type?: "debit" | "credit" | null;
+  to_card_type?: CardType | null;
   to_card_color?: string | null;
   to_currency: string;
   to_amount: number;
@@ -126,10 +143,10 @@ export interface CardTransfer {
   from_card_id: string | null;
   to_card_id: string | null;
   from_card_name: string;
-  from_card_type?: "debit" | "credit" | null;
+  from_card_type?: CardType | null;
   from_card_color?: string | null;
   to_card_name: string;
-  to_card_type?: "debit" | "credit" | null;
+  to_card_type?: CardType | null;
   to_card_color?: string | null;
   date: string;
   amount_ron: number;
@@ -147,7 +164,7 @@ export interface BankImport {
   imported_at: string;
   card_id: string | null;
   card_name?: string | null;
-  card_type?: "debit" | "credit" | null;
+  card_type?: CardType | null;
   card_color?: string | null;
   card_last4?: string | null;
   stored_filename: string;
@@ -171,7 +188,7 @@ export interface Transaction {
   category_color?: string | null;
   card_id: string | null;
   card_name?: string | null;
-  card_type?: "debit" | "credit" | null;
+  card_type?: CardType | null;
   card_color?: string | null;
   card_last4?: string | null;
   original_amount: number;
@@ -437,7 +454,7 @@ export interface BankEntry {
   bank_name?: string;
   card_id?: string | null;
   card_name?: string | null;
-  card_type?: "debit" | "credit" | null;
+  card_type?: CardType | null;
   card_color?: string | null;
   booking_date: string;
   description: string;
@@ -520,6 +537,8 @@ export interface OverviewReport {
     totalBalanceRon: number;
     debitBalanceRon: number;
     creditBalanceRon: number;
+    mealTicketBalanceRon?: number;
+    vacationBalanceRon?: number;
   };
   walletSummary?: WalletSummary;
   loansSummary?: {

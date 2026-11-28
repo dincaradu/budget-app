@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { api, formatRon } from "../api";
 import { isPlainLeftClick } from "../router";
-import type { Card, Category, Receipt } from "../types";
+import { formatCardType, type Card, type Category, type Receipt } from "../types";
 
 interface EditableItem {
   name: string;
@@ -369,7 +369,7 @@ export function ReceiptsTab({
                       <option value="">No card / Cash</option>
                       {cards.map((c) => (
                         <option key={c.id} value={c.id}>
-                          {c.name} ({c.card_type === "credit" ? "Credit" : "Debit"}
+                          {c.name} ({formatCardType(c.card_type)}
                           {c.last4 ? ` ••${c.last4}` : ""})
                         </option>
                       ))}

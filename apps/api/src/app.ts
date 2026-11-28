@@ -2,7 +2,7 @@ import { cors } from "@elysiajs/cors";
 import { Elysia, t } from "elysia";
 import { mkdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { newId, type DbClient } from "./db";
+import { newId, type CardType, type DbClient } from "./db";
 import { getBnrSyncStatus, syncBnrRates } from "./services/bnr";
 import {
   buildFxRateLookup,
@@ -1608,7 +1608,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
     // ---------------- Cards & Transfers ----------------
     .get("/api/cards", async () => {
-      return db.queryAll(`${CARDS_ENRICHED_SELECT} ORDER BY c.card_type ASC, c.name ASC`);
+      return db.queryAll(
+        `${CARDS_ENRICHED_SELECT}
+         ORDER BY CASE c.card_type
+           WHEN 'debit' THEN 1
+           WHEN 'credit' THEN 2
+           WHEN 'meal_ticket' THEN 3
+           WHEN 'vacation' THEN 4
+           ELSE 5
+         END, c.name ASC`
+      );
     })
     .post(
       "/api/cards",
@@ -1624,10 +1633,18 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const currency = (body.currency ?? "RON").trim().toUpperCase() || "RON";
         const initialBalanceRon = round2(body.initialBalanceRon ?? 0);
         const creditLimitRon =
-          body.creditLimitRon !== undefined && body.creditLimitRon !== null
+          body.cardType === "credit" &&
+          body.creditLimitRon !== undefined &&
+          body.creditLimitRon !== null
             ? round2(body.creditLimitRon)
             : null;
-        const color = (body.color ?? (body.cardType === "credit" ? "#ec4899" : "#6366f1")).trim();
+        const defaultCardColor: Record<CardType, string> = {
+          debit: "#6366f1",
+          credit: "#ec4899",
+          meal_ticket: "#f59e0b",
+          vacation: "#0ea5e9",
+        };
+        const color = (body.color ?? defaultCardColor[body.cardType]).trim();
 
         await db.execute(
           `INSERT INTO cards (
@@ -1654,7 +1671,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
       {
         body: t.Object({
           name: t.String({ minLength: 1 }),
-          cardType: t.Union([t.Literal("debit"), t.Literal("credit")]),
+          cardType: t.Union([
+            t.Literal("debit"),
+            t.Literal("credit"),
+            t.Literal("meal_ticket"),
+            t.Literal("vacation"),
+          ]),
           bankName: t.Optional(t.String()),
           last4: t.Optional(t.String()),
           currency: t.Optional(t.String()),
@@ -1670,7 +1692,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const existing = await db.queryOne<{
           id: string;
           name: string;
-          card_type: "debit" | "credit";
+          card_type: CardType;
           bank_name: string;
           last4: string;
           currency: string;
@@ -1705,11 +1727,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
             ? round2(body.initialBalanceRon)
             : existing.initial_balance_ron;
         const nextCreditLimit =
-          body.creditLimitRon !== undefined
-            ? body.creditLimitRon === null
-              ? null
-              : round2(body.creditLimitRon)
-            : existing.credit_limit_ron;
+          nextType !== "credit"
+            ? null
+            : body.creditLimitRon !== undefined
+              ? body.creditLimitRon === null
+                ? null
+                : round2(body.creditLimitRon)
+              : existing.credit_limit_ron;
         const nextColor = body.color?.trim() ?? existing.color;
 
         await db.execute(
@@ -1736,7 +1760,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
       {
         body: t.Object({
           name: t.Optional(t.String({ minLength: 1 })),
-          cardType: t.Optional(t.Union([t.Literal("debit"), t.Literal("credit")])),
+          cardType: t.Optional(
+            t.Union([
+              t.Literal("debit"),
+              t.Literal("credit"),
+              t.Literal("meal_ticket"),
+              t.Literal("vacation"),
+            ])
+          ),
           bankName: t.Optional(t.String()),
           last4: t.Optional(t.String()),
           currency: t.Optional(t.String()),
@@ -4825,7 +4856,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           : 0;
 
       const cardBalances = await db.queryAll<{
-        card_type: "debit" | "credit";
+        card_type: CardType;
         current_balance_ron: number;
       }>(
         `SELECT c.card_type,
@@ -4884,6 +4915,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
         creditBalanceRon: round2(
           cardBalances
             .filter((c) => c.card_type === "credit")
+            .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
+        ),
+        mealTicketBalanceRon: round2(
+          cardBalances
+            .filter((c) => c.card_type === "meal_ticket")
+            .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
+        ),
+        vacationBalanceRon: round2(
+          cardBalances
+            .filter((c) => c.card_type === "vacation")
             .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
         ),
       };

@@ -29,10 +29,12 @@ export interface FxRateRow {
   updated_at: string;
 }
 
+export type CardType = "debit" | "credit" | "meal_ticket" | "vacation";
+
 export interface CardRow {
   id: string;
   name: string;
-  card_type: "debit" | "credit";
+  card_type: CardType;
   bank_name: string;
   last4: string;
   currency: string;
@@ -166,7 +168,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     `CREATE TABLE IF NOT EXISTS cards (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
-      card_type TEXT NOT NULL CHECK (card_type IN ('debit', 'credit')),
+      card_type TEXT NOT NULL CHECK (card_type IN ('debit', 'credit', 'meal_ticket', 'vacation')),
       bank_name TEXT NOT NULL DEFAULT '',
       last4 TEXT NOT NULL DEFAULT '',
       currency TEXT NOT NULL DEFAULT 'RON',
@@ -425,6 +427,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'text/csv'",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS file_size INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE receipt_items ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE cards DROP CONSTRAINT IF EXISTS cards_card_type_check",
+      "ALTER TABLE cards ADD CONSTRAINT cards_card_type_check CHECK (card_type IN ('debit', 'credit', 'meal_ticket', 'vacation'))",
     ];
     for (const stmt of alterStatements) {
       await db.execute(stmt);
@@ -482,6 +486,42 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     await ensureSqliteColumn(db, "bank_imports", "mime_type", "TEXT NOT NULL DEFAULT 'text/csv'");
     await ensureSqliteColumn(db, "bank_imports", "file_size", "INTEGER NOT NULL DEFAULT 0");
     await ensureSqliteColumn(db, "receipt_items", "sort_order", "INTEGER NOT NULL DEFAULT 0");
+
+    const cardsSchema = await db.queryOne<{ sql: string }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cards'"
+    );
+    if (
+      cardsSchema?.sql &&
+      (!cardsSchema.sql.includes("'meal_ticket'") || !cardsSchema.sql.includes("'vacation'"))
+    ) {
+      await db.execute("PRAGMA foreign_keys = OFF");
+      await db.execute(`CREATE TABLE cards_new (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        card_type TEXT NOT NULL CHECK (card_type IN ('debit', 'credit', 'meal_ticket', 'vacation')),
+        bank_name TEXT NOT NULL DEFAULT '',
+        last4 TEXT NOT NULL DEFAULT '',
+        currency TEXT NOT NULL DEFAULT 'RON',
+        initial_balance_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
+        credit_limit_ron DOUBLE PRECISION,
+        color TEXT NOT NULL DEFAULT '#6366f1',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`);
+      await db.execute(
+        `INSERT INTO cards_new (
+          id, name, card_type, bank_name, last4, currency,
+          initial_balance_ron, credit_limit_ron, color, created_at, updated_at
+        )
+        SELECT
+          id, name, card_type, bank_name, last4, currency,
+          initial_balance_ron, credit_limit_ron, color, created_at, updated_at
+        FROM cards`
+      );
+      await db.execute("DROP TABLE cards");
+      await db.execute("ALTER TABLE cards_new RENAME TO cards");
+      await db.execute("PRAGMA foreign_keys = ON");
+    }
   }
 
   const indexStatements = [

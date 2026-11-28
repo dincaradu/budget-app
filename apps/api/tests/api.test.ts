@@ -1569,4 +1569,172 @@ describe("Budget API end-to-end flows", () => {
     expect(createIncomeOnMigrated.data.recurring.type).toBe("income");
     expect(createIncomeOnMigrated.data.recurring.income_type).toBe("salary");
   });
+
+  test("supports meal_ticket and vacation cards with balances, transactions, and overview summary", async () => {
+    const { app } = await makeTestApp();
+
+    const mealRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Edenred Ticket Restaurant",
+        cardType: "meal_ticket",
+        bankName: "Edenred",
+        last4: "4321",
+        initialBalanceRon: 600,
+        creditLimitRon: 1000, // ignored for non-credit cards
+      }),
+    });
+    expect(mealRes.status).toBe(200);
+    expect(mealRes.data.card_type).toBe("meal_ticket");
+    expect(mealRes.data.color).toBe("#f59e0b");
+    expect(mealRes.data.credit_limit_ron).toBeNull();
+    expect(mealRes.data.current_balance_ron).toBe(600);
+
+    const vacationRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Pluxee Turist",
+        cardType: "vacation",
+        bankName: "Pluxee",
+        last4: "9876",
+        initialBalanceRon: 1450,
+      }),
+    });
+    expect(vacationRes.status).toBe(200);
+    expect(vacationRes.data.card_type).toBe("vacation");
+    expect(vacationRes.data.color).toBe("#0ea5e9");
+    expect(vacationRes.data.credit_limit_ron).toBeNull();
+    expect(vacationRes.data.current_balance_ron).toBe(1450);
+
+    // Spend on meal ticket card & top up vacation card
+    const groceryRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-10",
+        description: "Supermarket groceries",
+        merchant: "Mega Image",
+        categoryId: "cat_groceries",
+        cardId: mealRes.data.id,
+        originalAmount: 180,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(groceryRes.status).toBe(200);
+
+    const voucherBonusRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-11-12",
+        description: "Annual holiday voucher",
+        categoryId: "cat_other_income",
+        cardId: vacationRes.data.id,
+        originalAmount: 550,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(voucherBonusRes.status).toBe(200);
+
+    // Check overview summary includes mealTicketBalanceRon & vacationBalanceRon
+    const overview = await req(app, "/api/reports/overview?month=2026-11");
+    expect(overview.status).toBe(200);
+    expect(overview.data.cardsSummary.cardCount).toBe(2);
+    expect(overview.data.cardsSummary.mealTicketBalanceRon).toBe(420);
+    expect(overview.data.cardsSummary.vacationBalanceRon).toBe(2000);
+    expect(overview.data.cardsSummary.totalBalanceRon).toBe(2420);
+
+    // Update card type via PATCH (e.g. credit card -> vacation clears credit_limit_ron)
+    const creditRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Temp Card",
+        cardType: "credit",
+        initialBalanceRon: 100,
+        creditLimitRon: 5000,
+      }),
+    });
+    expect(creditRes.status).toBe(200);
+    expect(creditRes.data.credit_limit_ron).toBe(5000);
+
+    const patched = await req(app, `/api/cards/${creditRes.data.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cardType: "vacation",
+      }),
+    });
+    expect(patched.status).toBe(200);
+    expect(patched.data.card_type).toBe("vacation");
+    expect(patched.data.credit_limit_ron).toBeNull();
+  });
+
+  test("migrates legacy cards table CHECK constraint to support meal_ticket and vacation cards", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "budget-migrate-cards-"));
+    const dbPath = join(dir, "legacy-cards.db");
+    const legacySql = new SQL(`sqlite://${dbPath}`);
+    await legacySql.unsafe(`
+      CREATE TABLE cards (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        card_type TEXT NOT NULL CHECK (card_type IN ('debit', 'credit')),
+        bank_name TEXT NOT NULL DEFAULT '',
+        last4 TEXT NOT NULL DEFAULT '',
+        currency TEXT NOT NULL DEFAULT 'RON',
+        initial_balance_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
+        credit_limit_ron DOUBLE PRECISION,
+        color TEXT NOT NULL DEFAULT '#6366f1',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    await legacySql.unsafe(
+      `INSERT INTO cards (id, name, card_type, bank_name, last4, currency, initial_balance_ron, color, created_at, updated_at)
+       VALUES ('card_legacy_1', 'ING Debit', 'debit', 'ING', '1111', 'RON', 2500, '#6366f1', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`
+    );
+    await legacySql.close();
+
+    const migratedDb = await createDatabase(`sqlite://${dbPath}`);
+    openDbs.push(migratedDb);
+    const migratedApp = createApp(migratedDb, {
+      uploadsDir: mkdtempSync(join(tmpdir(), "budget-mig-cards-up-")),
+    });
+
+    const listBefore = await req(migratedApp, "/api/cards");
+    expect(listBefore.status).toBe(200);
+    expect(listBefore.data.length).toBe(1);
+    expect(listBefore.data[0].id).toBe("card_legacy_1");
+    expect(listBefore.data[0].current_balance_ron).toBe(2500);
+
+    const mealRes = await req(migratedApp, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Up Dejun",
+        cardType: "meal_ticket",
+        bankName: "Up Romania",
+        initialBalanceRon: 800,
+      }),
+    });
+    expect(mealRes.status).toBe(200);
+    expect(mealRes.data.card_type).toBe("meal_ticket");
+
+    const vacationRes = await req(migratedApp, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Up Vacanta",
+        cardType: "vacation",
+        bankName: "Up Romania",
+        initialBalanceRon: 1600,
+      }),
+    });
+    expect(vacationRes.status).toBe(200);
+    expect(vacationRes.data.card_type).toBe("vacation");
+  });
 });

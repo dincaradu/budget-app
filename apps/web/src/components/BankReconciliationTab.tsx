@@ -14,7 +14,15 @@ import {
 } from "lucide-react";
 import { api, formatRon } from "../api";
 import type { BankStatusFilter } from "../router";
-import type { BankEntry, BankImport, Card, Category, ColumnMapping, Transaction } from "../types";
+import {
+  formatCardType,
+  type BankEntry,
+  type BankImport,
+  type Card,
+  type Category,
+  type ColumnMapping,
+  type Transaction,
+} from "../types";
 
 function formatFileSize(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
@@ -321,7 +329,7 @@ export function BankReconciliationTab({
               <option value="">No specific card</option>
               {cards.map((c) => (
                 <option key={c.id} value={c.id}>
-                  {c.name} ({c.card_type}
+                  {c.name} ({formatCardType(c.card_type)}
                   {c.last4 ? ` •••• ${c.last4}` : ""})
                 </option>
               ))}
@@ -512,7 +520,7 @@ export function BankReconciliationTab({
                       <option value="">No card</option>
                       {cards.map((c) => (
                         <option key={c.id} value={c.id}>
-                          {c.name} ({c.card_type})
+                          {c.name} ({formatCardType(c.card_type)})
                         </option>
                       ))}
                     </select>
@@ -855,7 +863,7 @@ export function BankReconciliationTab({
                 <option value="">No card / Cash</option>
                 {cards.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name} ({c.card_type})
+                    {c.name} ({formatCardType(c.card_type)})
                   </option>
                 ))}
               </select>
