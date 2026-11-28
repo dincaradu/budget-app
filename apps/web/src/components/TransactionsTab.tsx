@@ -230,7 +230,7 @@ export function TransactionsTab({
                         ) : isBilledRecurring ? (
                           <span className="inline-flex items-center gap-1 uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300">
                             <Lock className="h-2.5 w-2.5" />
-                            Billed
+                            {tx.type === "income" ? "Received" : "Billed"}
                           </span>
                         ) : (
                           <span className="uppercase text-[10px] rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
@@ -445,7 +445,11 @@ export function TransactionsTab({
                           <button
                             type="button"
                             onClick={() => setConfirmRecurringTx(tx)}
-                            title="Adjust amount & confirm as billed"
+                            title={
+                              tx.type === "income"
+                                ? "Adjust amount & confirm as received"
+                                : "Adjust amount & confirm as billed"
+                            }
                             className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
                           >
                             <CheckCircle2 className="h-3 w-3" />
@@ -593,6 +597,7 @@ export function TransactionsTab({
           <ConfirmRecurringDialog
             recurringId={confirmRecurringTx.recurring_expense_id}
             occurrenceId={confirmRecurringTx.recurring_occurrence_id}
+            flowType={confirmRecurringTx.type}
             name={confirmRecurringTx.description}
             merchant={confirmRecurringTx.merchant}
             periodMonth={

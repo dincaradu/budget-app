@@ -48,7 +48,9 @@ import {
   normalizeMonthlyEquivalent,
   parseYearMonth,
   type RecurringExpenseType,
+  type RecurringFlowType,
   type RecurringFrequency,
+  type RecurringIncomeType,
   type RecurringOccurrenceStatus,
 } from "./services/recurring";
 
@@ -68,6 +70,7 @@ const TRANSACTION_LEDGER_CTE = `
            ro_billed.status as recurring_occurrence_status,
            re_billed.is_variable as recurring_is_variable,
            re_billed.expense_type as recurring_expense_type,
+           re_billed.income_type as recurring_income_type,
            ro_billed.period_month as recurring_period_month,
            CAST(
              ROUND(
@@ -124,6 +127,7 @@ const TIMELINE_LEDGER_CTE = `
            ro_billed.status as recurring_occurrence_status,
            re_billed.is_variable as recurring_is_variable,
            re_billed.expense_type as recurring_expense_type,
+           re_billed.income_type as recurring_income_type,
            ro_billed.period_month as recurring_period_month
     FROM transactions t
     LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
@@ -164,6 +168,7 @@ const TIMELINE_LEDGER_CTE = `
            CAST(NULL AS TEXT) as recurring_occurrence_status,
            CAST(NULL AS INTEGER) as recurring_is_variable,
            CAST(NULL AS TEXT) as recurring_expense_type,
+           CAST(NULL AS TEXT) as recurring_income_type,
            CAST(NULL AS TEXT) as recurring_period_month
     FROM loan_installments li
     JOIN loans l ON l.id = li.loan_id
@@ -171,11 +176,11 @@ const TIMELINE_LEDGER_CTE = `
     WHERE li.status IN ('scheduled', 'delayed')
     UNION ALL
     SELECT ('rec_' || ro.id) as id,
-           'expense' as type,
+           re.type as type,
            ro.due_date as date,
            re.name as description,
            re.merchant as merchant,
-           COALESCE(re.default_category_id, 'cat_other') as category_id,
+           COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END) as category_id,
            re.default_card_id as card_id,
            CAST(ROUND(CAST(re.amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
            re.currency as original_currency,
@@ -204,6 +209,7 @@ const TIMELINE_LEDGER_CTE = `
            ro.status as recurring_occurrence_status,
            re.is_variable as recurring_is_variable,
            re.expense_type as recurring_expense_type,
+           re.income_type as recurring_income_type,
            ro.period_month as recurring_period_month
     FROM recurring_occurrences ro
     JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
@@ -264,11 +270,11 @@ const OVERVIEW_FLOWS_CTE = `
     WHERE li.status IN ('scheduled', 'delayed')
     UNION ALL
     SELECT ('rec_' || ro.id) as id,
-           'expense' as type,
+           re.type as type,
            ro.due_date as date,
            re.name as description,
            CASE WHEN TRIM(re.merchant) != '' THEN re.merchant ELSE re.name END as merchant,
-           COALESCE(re.default_category_id, 'cat_other') as category_id,
+           COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END) as category_id,
            CAST(ROUND(CAST(re.amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
            re.currency as original_currency,
            CAST(ROUND(CAST(re.amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
@@ -756,9 +762,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
   interface RecurringExpenseRow {
     id: string;
+    type: RecurringFlowType;
     name: string;
     merchant: string;
     expense_type: RecurringExpenseType;
+    income_type: RecurringIncomeType;
     is_variable: number;
     amount: number;
     currency: string;
@@ -790,11 +798,27 @@ export function createApp(db: DbClient, options?: AppOptions) {
   }
 
   async function resolveRecurringCategoryId(
+    flowType: RecurringFlowType,
     expenseType: RecurringExpenseType,
+    incomeType: RecurringIncomeType,
     requestedId?: string | null
   ): Promise<string | null> {
     if (requestedId && requestedId.trim()) {
       return requestedId.trim();
+    }
+    if (flowType === "income") {
+      const preferred =
+        incomeType === "salary" || incomeType === "bonus"
+          ? "cat_salary"
+          : incomeType === "freelance"
+            ? "cat_freelance"
+            : "cat_other_income";
+      if (await categoryExists(preferred)) return preferred;
+      if (await categoryExists("cat_other_income")) return "cat_other_income";
+      const fallback = await db.queryOne<{ id: string }>(
+        "SELECT id FROM categories WHERE type = 'income' ORDER BY name ASC LIMIT 1"
+      );
+      return fallback?.id ?? null;
     }
     const preferred =
       expenseType === "subscription"
@@ -900,6 +924,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
               ro_billed.status as recurring_occurrence_status,
               re_billed.is_variable as recurring_is_variable,
               re_billed.expense_type as recurring_expense_type,
+              re_billed.income_type as recurring_income_type,
               ro_billed.period_month as recurring_period_month,
               c.name as category_name,
               c.color as category_color,
@@ -961,6 +986,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 CAST(NULL AS TEXT) as recurring_occurrence_status,
                 CAST(NULL AS INTEGER) as recurring_is_variable,
                 CAST(NULL AS TEXT) as recurring_expense_type,
+                CAST(NULL AS TEXT) as recurring_income_type,
                 CAST(NULL AS TEXT) as recurring_period_month,
                 c.name as category_name,
                 c.color as category_color,
@@ -977,11 +1003,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
       ),
       db.queryAll<TimelineRowInput>(
         `SELECT ('rec_' || ro.id) as id,
-                'expense' as type,
+                re.type as type,
                 ro.due_date as date,
                 re.name as description,
                 re.merchant as merchant,
-                COALESCE(re.default_category_id, 'cat_other') as category_id,
+                COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END) as category_id,
                 re.default_card_id as card_id,
                 CAST(ROUND(CAST(re.amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
                 re.currency as original_currency,
@@ -1011,6 +1037,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 ro.status as recurring_occurrence_status,
                 re.is_variable as recurring_is_variable,
                 re.expense_type as recurring_expense_type,
+                re.income_type as recurring_income_type,
                 ro.period_month as recurring_period_month,
                 c.name as category_name,
                 c.color as category_color,
@@ -1021,7 +1048,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 0 as receipt_item_count
          FROM recurring_occurrences ro
          JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
-         LEFT JOIN categories c ON c.id = COALESCE(re.default_category_id, 'cat_other')
+         LEFT JOIN categories c ON c.id = COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END)
          LEFT JOIN cards card ON card.id = re.default_card_id
          WHERE ro.status = 'simulated' AND re.is_active = 1`
       ),
@@ -1124,6 +1151,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
     return {
       ...rule,
+      type: rule.type === "income" ? "income" : "expense",
+      income_type: rule.income_type || "salary",
       is_variable: Boolean(rule.is_variable),
       is_active: Boolean(rule.is_active),
       amount,
@@ -1165,11 +1194,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
     return { fxLookup, simulatedMap, billedTxMap };
   }
 
-  async function listRecurringEnriched(targetMonth: string) {
+  async function listRecurringEnriched(
+    targetMonth: string,
+    flowTypeFilter?: RecurringFlowType
+  ) {
     const currentMonth = new Date().toISOString().slice(0, 7);
     const defaultHorizon = addMonthsYm(currentMonth, 6);
     const horizon = targetMonth > defaultHorizon ? targetMonth : defaultHorizon;
     await ensureRecurringOccurrencesUpTo(horizon);
+
+    const whereClause = flowTypeFilter ? "WHERE re.type = $1" : "";
+    const queryParams = flowTypeFilter ? [flowTypeFilter] : [];
 
     const [rules, ctx] = await Promise.all([
       db.queryAll<
@@ -1188,7 +1223,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
          FROM recurring_expenses re
          LEFT JOIN cards c ON c.id = re.default_card_id
          LEFT JOIN categories cat ON cat.id = re.default_category_id
-         ORDER BY re.is_active DESC, re.billing_day ASC, re.name ASC`
+         ${whereClause}
+         ORDER BY re.is_active DESC, re.billing_day ASC, re.name ASC`,
+        queryParams
       ),
       buildRecurringSimulationContext(),
     ]);
@@ -2831,18 +2868,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
       return getLoanDetail(params.id);
     })
 
-    // ---------------- Recurring Expenses ----------------
+    // ---------------- Recurring Expenses & Income ----------------
     .get("/api/recurring-expenses", async ({ query }) => {
       const currentMonth = new Date().toISOString().slice(0, 7);
       const targetMonth =
         query.month && parseYearMonth(query.month) ? query.month : currentMonth;
-      return listRecurringEnriched(targetMonth);
+      const flowTypeFilter: RecurringFlowType | undefined =
+        query.type === "income" || query.type === "expense" ? query.type : undefined;
+      return listRecurringEnriched(targetMonth, flowTypeFilter);
     })
     .get("/api/recurring-expenses/:id", async ({ params, query, set }) => {
       const detail = await getRecurringDetail(params.id, query.month);
       if (!detail) {
         set.status = 404;
-        return { error: "Recurring expense not found" };
+        return { error: "Recurring rule not found" };
       }
       return detail;
     })
@@ -2852,7 +2891,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const name = body.name.trim();
         if (!name) {
           set.status = 400;
-          return { error: "Recurring expense name is required" };
+          return { error: "Recurring rule name is required" };
         }
         const defaultCardId = normalizeCardId(body.defaultCardId);
         if (defaultCardId && !(await cardExists(defaultCardId))) {
@@ -2863,11 +2902,19 @@ export function createApp(db: DbClient, options?: AppOptions) {
           set.status = 400;
           return { error: "Default category not found" };
         }
-        const expenseType: RecurringExpenseType = body.expenseType ?? "subscription";
-        const defaultCategoryId = await resolveRecurringCategoryId(
-          expenseType,
-          body.defaultCategoryId
-        );
+        const flowType: RecurringFlowType = body.type === "income" ? "income" : "expense";
+        const expenseType: RecurringExpenseType =
+          body.expenseType ?? (flowType === "income" ? "other" : "subscription");
+        const incomeType: RecurringIncomeType = body.incomeType ?? "salary";
+        const defaultCategoryId =
+          body.defaultCategoryId === null
+            ? null
+            : await resolveRecurringCategoryId(
+                flowType,
+                expenseType,
+                incomeType,
+                body.defaultCategoryId
+              );
         const frequency: RecurringFrequency = body.frequency ?? "monthly";
         const billingDay = Math.min(31, Math.max(1, Math.floor(body.billingDay ?? 1)));
         const currency = (body.currency ?? "RON").trim().toUpperCase() || "RON";
@@ -2879,21 +2926,23 @@ export function createApp(db: DbClient, options?: AppOptions) {
           set.status = 400;
           return { error: "End date must be on or after start date" };
         }
-        const color = (body.color ?? "#6366f1").trim();
+        const color = (body.color ?? (flowType === "income" ? "#10b981" : "#6366f1")).trim();
         const now = new Date().toISOString();
         const id = newId("rec");
 
         await db.execute(
           `INSERT INTO recurring_expenses (
-            id, name, merchant, expense_type, is_variable, amount, currency,
+            id, type, name, merchant, expense_type, income_type, is_variable, amount, currency,
             frequency, billing_day, start_date, end_date, is_active,
             default_category_id, default_card_id, color, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
           [
             id,
+            flowType,
             name,
             (body.merchant ?? "").trim(),
             expenseType,
+            incomeType,
             isVariable,
             amount,
             currency,
@@ -2915,6 +2964,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
       },
       {
         body: t.Object({
+          type: t.Optional(t.Union([t.Literal("income"), t.Literal("expense")])),
           name: t.String({ minLength: 1 }),
           merchant: t.Optional(t.String()),
           expenseType: t.Optional(
@@ -2926,6 +2976,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
               t.Literal("hoa"),
               t.Literal("utility"),
               t.Literal("insurance"),
+              t.Literal("other"),
+            ])
+          ),
+          incomeType: t.Optional(
+            t.Union([
+              t.Literal("salary"),
+              t.Literal("freelance"),
+              t.Literal("bonus"),
+              t.Literal("rental"),
+              t.Literal("dividend"),
+              t.Literal("pension"),
               t.Literal("other"),
             ])
           ),
@@ -2955,7 +3016,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
         if (!existing) {
           set.status = 404;
-          return { error: "Recurring expense not found" };
+          return { error: "Recurring rule not found" };
         }
         if (body.name !== undefined && body.name.trim().length === 0) {
           set.status = 400;
@@ -2974,10 +3035,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
           return { error: "Default category not found" };
         }
 
+        const existingType: RecurringFlowType =
+          existing.type === "income" ? "income" : "expense";
+        const nextType: RecurringFlowType = body.type ?? existingType;
         const nextName = body.name !== undefined ? body.name.trim() : existing.name;
         const nextMerchant =
           body.merchant !== undefined ? body.merchant.trim() : existing.merchant;
         const nextExpenseType = body.expenseType ?? existing.expense_type;
+        const nextIncomeType: RecurringIncomeType =
+          body.incomeType ?? existing.income_type ?? "salary";
         const nextIsVariable =
           body.isVariable !== undefined ? (body.isVariable ? 1 : 0) : existing.is_variable;
         const nextAmount =
@@ -3005,10 +3071,27 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
         const nextIsActive =
           body.isActive !== undefined ? (body.isActive ? 1 : 0) : existing.is_active;
-        const nextCategoryId =
+        let nextCategoryId =
           body.defaultCategoryId !== undefined
             ? body.defaultCategoryId
             : existing.default_category_id;
+        if (
+          body.defaultCategoryId === undefined &&
+          nextType !== existingType &&
+          existing.default_category_id
+        ) {
+          const existingCat = await db.queryOne<{ type: "income" | "expense" }>(
+            "SELECT type FROM categories WHERE id = $1",
+            [existing.default_category_id]
+          );
+          if (existingCat && existingCat.type !== nextType) {
+            nextCategoryId = await resolveRecurringCategoryId(
+              nextType,
+              nextExpenseType,
+              nextIncomeType
+            );
+          }
+        }
         const nextColor = body.color !== undefined ? body.color.trim() : existing.color;
         const nextNotes = body.notes !== undefined ? body.notes.trim() : existing.notes;
 
@@ -3022,15 +3105,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const now = new Date().toISOString();
         await db.execute(
           `UPDATE recurring_expenses SET
-            name = $1, merchant = $2, expense_type = $3, is_variable = $4,
-            amount = $5, currency = $6, frequency = $7, billing_day = $8,
-            start_date = $9, end_date = $10, is_active = $11,
-            default_category_id = $12, default_card_id = $13, color = $14, notes = $15, updated_at = $16
-           WHERE id = $17`,
+            type = $1, name = $2, merchant = $3, expense_type = $4, income_type = $5, is_variable = $6,
+            amount = $7, currency = $8, frequency = $9, billing_day = $10,
+            start_date = $11, end_date = $12, is_active = $13,
+            default_category_id = $14, default_card_id = $15, color = $16, notes = $17, updated_at = $18
+           WHERE id = $19`,
           [
+            nextType,
             nextName,
             nextMerchant,
             nextExpenseType,
+            nextIncomeType,
             nextIsVariable,
             nextAmount,
             nextCurrency,
@@ -3060,6 +3145,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
       },
       {
         body: t.Object({
+          type: t.Optional(t.Union([t.Literal("income"), t.Literal("expense")])),
           name: t.Optional(t.String({ minLength: 1 })),
           merchant: t.Optional(t.String()),
           expenseType: t.Optional(
@@ -3071,6 +3157,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
               t.Literal("hoa"),
               t.Literal("utility"),
               t.Literal("insurance"),
+              t.Literal("other"),
+            ])
+          ),
+          incomeType: t.Optional(
+            t.Union([
+              t.Literal("salary"),
+              t.Literal("freelance"),
+              t.Literal("bonus"),
+              t.Literal("rental"),
+              t.Literal("dividend"),
+              t.Literal("pension"),
               t.Literal("other"),
             ])
           ),
@@ -3104,7 +3201,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
         if (!rule) {
           set.status = 404;
-          return { error: "Recurring expense not found" };
+          return { error: "Recurring rule not found" };
         }
         const occ = await db.queryOne<RecurringOccurrenceRow>(
           "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
@@ -3116,9 +3213,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
         if (occ.status === "billed") {
           set.status = 400;
-          return { error: "Occurrence is already confirmed as billed" };
+          return { error: "Occurrence is already confirmed" };
         }
 
+        const flowType: RecurringFlowType = rule.type === "income" ? "income" : "expense";
         const cardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : rule.default_card_id;
         if (cardId && !(await cardExists(cardId))) {
@@ -3132,7 +3230,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const categoryId =
           body.categoryId !== undefined
             ? body.categoryId
-            : await resolveRecurringCategoryId(rule.expense_type, rule.default_category_id);
+            : await resolveRecurringCategoryId(
+                flowType,
+                rule.expense_type,
+                rule.income_type ?? "salary",
+                rule.default_category_id
+              );
 
         const now = new Date().toISOString();
         const billedDate = body.billedDate?.trim() || occ.due_date;
@@ -3149,7 +3252,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             billedDate
           );
         const commissionRon = round2(body.commissionRon ?? 0);
-        const totalRon = computeTotalRon("expense", amountRon, commissionRon);
+        const totalRon = computeTotalRon(flowType, amountRon, commissionRon);
         const txId = newId("tx");
         const notes = (body.notes ?? occ.notes ?? rule.notes ?? "").trim();
 
@@ -3161,9 +3264,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, recurring_expense_id, recurring_occurrence_id,
             notes, created_at, updated_at
-          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'manual', 'unmatched', NULL, NULL, $15, $16, $17, $18, $19)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'manual', 'unmatched', NULL, NULL, $16, $17, $18, $19, $20)`,
           [
             txId,
+            flowType,
             billedDate,
             rule.name,
             rule.merchant,
@@ -4668,11 +4772,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
       const recurringCountsRow = (await db.queryOne<{
         active_count: number;
+        active_income_count: number;
+        active_expense_count: number;
         simulated_count: number;
         billed_count: number;
       }>(
         `SELECT
           (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE is_active = 1) as active_count,
+          (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE is_active = 1 AND type = 'income') as active_income_count,
+          (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE is_active = 1 AND type = 'expense') as active_expense_count,
           COALESCE((
             SELECT CAST(COUNT(*) AS INTEGER)
             FROM recurring_occurrences ro
@@ -4686,16 +4794,26 @@ export function createApp(db: DbClient, options?: AppOptions) {
           ), 0) as billed_count`,
         [month]
       ))!;
-      let recurringMonthlyTotalRon = 0;
+      let recurringMonthlyIncomeRon = 0;
+      let recurringMonthlyExpensesRon = 0;
       for (const t of timeline) {
         if (t.recurring_expense_id && t.recurring_period_month === month) {
-          recurringMonthlyTotalRon += t.total_ron;
+          if (t.type === "income") {
+            recurringMonthlyIncomeRon += t.total_ron;
+          } else {
+            recurringMonthlyExpensesRon += t.total_ron;
+          }
         }
       }
 
       const recurringSummary = {
         activeCount: Number(recurringCountsRow.active_count) || 0,
-        monthlyTotalRon: round2(recurringMonthlyTotalRon),
+        activeIncomeCount: Number(recurringCountsRow.active_income_count) || 0,
+        activeExpenseCount: Number(recurringCountsRow.active_expense_count) || 0,
+        monthlyIncomeRon: round2(recurringMonthlyIncomeRon),
+        monthlyExpensesRon: round2(recurringMonthlyExpensesRon),
+        monthlyNetRon: round2(recurringMonthlyIncomeRon - recurringMonthlyExpensesRon),
+        monthlyTotalRon: round2(recurringMonthlyExpensesRon),
         simulatedCount: Number(recurringCountsRow.simulated_count) || 0,
         billedCount: Number(recurringCountsRow.billed_count) || 0,
       };

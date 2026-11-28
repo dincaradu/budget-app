@@ -1,5 +1,7 @@
 import { round2 } from "./currency";
 
+export type RecurringFlowType = "income" | "expense";
+
 export type RecurringExpenseType =
   | "subscription"
   | "rent"
@@ -8,6 +10,15 @@ export type RecurringExpenseType =
   | "hoa"
   | "utility"
   | "insurance"
+  | "other";
+
+export type RecurringIncomeType =
+  | "salary"
+  | "freelance"
+  | "bonus"
+  | "rental"
+  | "dividend"
+  | "pension"
   | "other";
 
 export type RecurringFrequency = "monthly" | "quarterly" | "yearly";

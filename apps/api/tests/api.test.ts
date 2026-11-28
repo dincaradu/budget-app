@@ -1350,4 +1350,223 @@ describe("Budget API end-to-end flows", () => {
     expect(revertedOcc.status).toBe("simulated");
     expect(revertedOcc.effective_amount).toBe(250);
   });
+
+  test("simulates recurring income (fixed salary & variable freelance), deducts commissions on confirm, locks confirmed months, and migrates legacy recurring_expenses", async () => {
+    const { app } = await makeTestApp();
+
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Salary Debit",
+        cardType: "debit",
+        initialBalanceRon: 1000,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    // 1. Create a fixed monthly Salary recurring income (8000 RON on day 10)
+    const salaryRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        name: "Monthly Salary",
+        merchant: "Acme Corp",
+        incomeType: "salary",
+        isVariable: false,
+        amount: 8000,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 10,
+        startDate: "2026-11-01",
+        defaultCardId: cardId,
+      }),
+    });
+    expect(salaryRes.status).toBe(200);
+    const salaryId = salaryRes.data.recurring.id as string;
+    expect(salaryRes.data.recurring.type).toBe("income");
+    expect(salaryRes.data.recurring.income_type).toBe("salary");
+    expect(salaryRes.data.recurring.default_category_id).toBe("cat_salary");
+
+    // 2. Create a variable EUR Freelance retainer (500 EUR -> 2490 RON at 4.98) on day 20
+    const freelanceRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        name: "Consulting Retainer",
+        merchant: "EU Client",
+        incomeType: "freelance",
+        isVariable: true,
+        amount: 500,
+        currency: "EUR",
+        frequency: "monthly",
+        billingDay: 20,
+        startDate: "2026-11-01",
+        defaultCardId: cardId,
+      }),
+    });
+    expect(freelanceRes.status).toBe(200);
+    const freelanceId = freelanceRes.data.recurring.id as string;
+    expect(freelanceRes.data.recurring.default_category_id).toBe("cat_freelance");
+
+    // Verify GET /api/recurring-expenses?type=income & ?type=expense filtering
+    const incomeOnly = await req(app, "/api/recurring-expenses?month=2026-11&type=income");
+    expect(incomeOnly.status).toBe(200);
+    expect(incomeOnly.data.length).toBe(2);
+    const expenseOnly = await req(app, "/api/recurring-expenses?month=2026-11&type=expense");
+    expect(expenseOnly.status).toBe(200);
+    expect(expenseOnly.data.length).toBe(0);
+
+    // 3. Simulated income appears in GET /api/transactions?type=income and increases balance_after_ron
+    const txNov = await req(app, "/api/transactions?month=2026-11&type=income");
+    expect(txNov.status).toBe(200);
+    const simSalary = txNov.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === salaryId);
+    const simFreelance = txNov.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === freelanceId);
+    expect(simSalary.type).toBe("income");
+    expect(simSalary.is_planned).toBe(1);
+    expect(simSalary.total_ron).toBe(8000);
+    expect(simSalary.balance_after_ron).toBe(8000);
+    expect(simFreelance.total_ron).toBe(2490);
+    expect(simFreelance.balance_after_ron).toBe(10490);
+
+    // Overview reflects simulated recurring income
+    const ov1 = await req(app, "/api/reports/overview?month=2026-11");
+    expect(ov1.status).toBe(200);
+    expect(ov1.data.summary.incomeRon).toBe(10490);
+    expect(ov1.data.summary.netRon).toBe(10490);
+    expect(ov1.data.recurringSummary.activeIncomeCount).toBe(2);
+    expect(ov1.data.recurringSummary.activeExpenseCount).toBe(0);
+    expect(ov1.data.recurringSummary.monthlyIncomeRon).toBe(10490);
+    expect(ov1.data.recurringSummary.monthlyExpensesRon).toBe(0);
+
+    // Simulated income does NOT affect live card balance until confirmed
+    const cardsBefore = await req(app, "/api/cards");
+    expect(cardsBefore.data[0].current_balance_ron).toBe(1000);
+
+    // 4. Update freelance baseline 500 -> 600 EUR before confirmation -> simulated Nov & Dec update
+    const patch1 = await req(app, `/api/recurring-expenses/${freelanceId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amount: 600 }),
+    });
+    expect(patch1.status).toBe(200);
+    const txNov2 = await req(app, "/api/transactions?month=2026-11");
+    const txDec1 = await req(app, "/api/transactions?month=2026-12");
+    expect(txNov2.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === freelanceId).total_ron).toBe(2988);
+    expect(txDec1.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === freelanceId).total_ron).toBe(2988);
+
+    // 5. Confirm Nov salary at 8500 RON with 10 RON bank commission -> net 8490 RON
+    const salOccId = simSalary.recurring_occurrence_id as string;
+    const confirmSal = await req(
+      app,
+      `/api/recurring-expenses/${salaryId}/occurrences/${salOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: 8500,
+          billedDate: "2026-11-10",
+          commissionRon: 10,
+          notes: "Includes performance bonus",
+        }),
+      }
+    );
+    expect(confirmSal.status).toBe(200);
+    expect(confirmSal.data.transaction.type).toBe("income");
+    expect(confirmSal.data.transaction.total_ron).toBe(8490);
+
+    // Card balance now reflects confirmed 8490 RON income
+    const cardsAfter = await req(app, "/api/cards");
+    expect(cardsAfter.data[0].current_balance_ron).toBe(9490);
+
+    // 6. Change salary baseline 8000 -> 9000 -> Nov stays locked at 8490, Dec updates to 9000
+    const patchSal = await req(app, `/api/recurring-expenses/${salaryId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amount: 9000 }),
+    });
+    expect(patchSal.status).toBe(200);
+    const txNov3 = await req(app, "/api/transactions?month=2026-11");
+    const txDec2 = await req(app, "/api/transactions?month=2026-12");
+    const novSal3 = txNov3.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === salaryId);
+    const decSal2 = txDec2.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === salaryId);
+    expect(novSal3.is_planned).toBe(0);
+    expect(novSal3.total_ron).toBe(8490);
+    expect(decSal2.is_planned).toBe(1);
+    expect(decSal2.total_ron).toBe(9000);
+
+    // 7. Unconfirm Nov salary -> reverts card balance and restores simulated 9000 RON occurrence
+    const unconfirmSal = await req(
+      app,
+      `/api/recurring-expenses/${salaryId}/occurrences/${salOccId}/unconfirm`,
+      { method: "POST" }
+    );
+    expect(unconfirmSal.status).toBe(200);
+    const cardsAfterUnconfirm = await req(app, "/api/cards");
+    expect(cardsAfterUnconfirm.data[0].current_balance_ron).toBe(1000);
+    const txNov4 = await req(app, "/api/transactions?month=2026-11");
+    const novSal4 = txNov4.data.find((t: { recurring_expense_id?: string }) => t.recurring_expense_id === salaryId);
+    expect(novSal4.is_planned).toBe(1);
+    expect(novSal4.total_ron).toBe(9000);
+
+    // 8. Legacy recurring_expenses migration (missing type & income_type columns, original CHECK on expense_type)
+    const dir = mkdtempSync(join(tmpdir(), "budget-migrate-rec-"));
+    const dbPath = join(dir, "legacy-rec.db");
+    const legacySql = new SQL(`sqlite://${dbPath}`);
+    await legacySql.unsafe(`
+      CREATE TABLE recurring_expenses (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        merchant TEXT NOT NULL DEFAULT '',
+        expense_type TEXT NOT NULL DEFAULT 'subscription' CHECK (expense_type IN ('subscription', 'rent', 'tax', 'service_charge', 'hoa', 'utility', 'insurance', 'other')),
+        is_variable INTEGER NOT NULL DEFAULT 0,
+        amount DOUBLE PRECISION NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'RON',
+        frequency TEXT NOT NULL DEFAULT 'monthly' CHECK (frequency IN ('monthly', 'quarterly', 'yearly')),
+        billing_day INTEGER NOT NULL DEFAULT 1,
+        start_date TEXT NOT NULL,
+        end_date TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        default_category_id TEXT,
+        default_card_id TEXT,
+        color TEXT NOT NULL DEFAULT '#6366f1',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    await legacySql.unsafe(
+      `INSERT INTO recurring_expenses (id, name, expense_type, amount, start_date, created_at, updated_at)
+       VALUES ('rec_legacy_1', 'Legacy Netflix', 'subscription', 55, '2026-11-01', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`
+    );
+    await legacySql.close();
+
+    const migratedDb = await createDatabase(`sqlite://${dbPath}`);
+    openDbs.push(migratedDb);
+    const migratedApp = createApp(migratedDb, {
+      uploadsDir: mkdtempSync(join(tmpdir(), "budget-mig-rec-up-")),
+    });
+
+    const listLegacy = await req(migratedApp, "/api/recurring-expenses?month=2026-11");
+    expect(listLegacy.status).toBe(200);
+    expect(listLegacy.data[0].type).toBe("expense");
+
+    const createIncomeOnMigrated = await req(migratedApp, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        name: "Migrated Salary",
+        incomeType: "salary",
+        amount: 7500,
+        startDate: "2026-11-01",
+      }),
+    });
+    expect(createIncomeOnMigrated.status).toBe(200);
+    expect(createIncomeOnMigrated.data.recurring.type).toBe("income");
+    expect(createIncomeOnMigrated.data.recurring.income_type).toBe("salary");
+  });
 });

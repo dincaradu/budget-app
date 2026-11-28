@@ -8,7 +8,9 @@ import type {
   RecurringExpense,
   RecurringExpenseDetail,
   RecurringExpenseType,
+  RecurringFlowType,
   RecurringFrequency,
+  RecurringIncomeType,
 } from "../types";
 
 const RECURRING_COLORS = [
@@ -39,16 +41,57 @@ export const RECURRING_TYPE_LABELS: Record<RecurringExpenseType, string> = Objec
   RECURRING_TYPE_OPTIONS.map((o) => [o.value, o.label])
 ) as Record<RecurringExpenseType, string>;
 
+export const RECURRING_INCOME_TYPE_OPTIONS: Array<{ value: RecurringIncomeType; label: string }> = [
+  { value: "salary", label: "Salary" },
+  { value: "freelance", label: "Freelance / Retainer" },
+  { value: "bonus", label: "Bonus / Commission" },
+  { value: "rental", label: "Rental Income" },
+  { value: "dividend", label: "Dividends & Interest" },
+  { value: "pension", label: "Pension / Allowance" },
+  { value: "other", label: "Other Income" },
+];
+
+export const RECURRING_INCOME_TYPE_LABELS: Record<RecurringIncomeType, string> = Object.fromEntries(
+  RECURRING_INCOME_TYPE_OPTIONS.map((o) => [o.value, o.label])
+) as Record<RecurringIncomeType, string>;
+
+export function getRecurringSubtypeLabel(
+  flowType: RecurringFlowType,
+  expenseType: RecurringExpenseType,
+  incomeType: RecurringIncomeType
+): string {
+  return flowType === "income"
+    ? (RECURRING_INCOME_TYPE_LABELS[incomeType] ?? "Income")
+    : (RECURRING_TYPE_LABELS[expenseType] ?? "Expense");
+}
+
 export const FREQUENCY_LABELS: Record<RecurringFrequency, string> = {
   monthly: "Monthly",
   quarterly: "Quarterly",
   yearly: "Yearly",
 };
 
-function defaultCategoryForType(
+function defaultCategoryForRule(
+  flowType: RecurringFlowType,
   expenseType: RecurringExpenseType,
-  expenseCategories: Category[]
+  incomeType: RecurringIncomeType,
+  categories: Category[]
 ): string {
+  const matching = categories.filter((c) => c.type === flowType);
+  if (flowType === "income") {
+    const preferredId =
+      incomeType === "salary" || incomeType === "bonus"
+        ? "cat_salary"
+        : incomeType === "freelance"
+          ? "cat_freelance"
+          : "cat_other_income";
+    return (
+      matching.find((c) => c.id === preferredId)?.id ??
+      matching.find((c) => c.id === "cat_other_income")?.id ??
+      matching[0]?.id ??
+      ""
+    );
+  }
   const preferredId =
     expenseType === "subscription"
       ? "cat_subscriptions"
@@ -58,9 +101,9 @@ function defaultCategoryForType(
           ? "cat_fees"
           : "cat_other";
   return (
-    expenseCategories.find((c) => c.id === preferredId)?.id ??
-    expenseCategories.find((c) => c.id === "cat_other")?.id ??
-    expenseCategories[0]?.id ??
+    matching.find((c) => c.id === preferredId)?.id ??
+    matching.find((c) => c.id === "cat_other")?.id ??
+    matching[0]?.id ??
     ""
   );
 }
@@ -69,9 +112,10 @@ function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
-/** Modal for creating or editing a recurring expense configuration. */
+/** Modal for creating or editing a recurring income or expense configuration. */
 export function RecurringFormModal({
   recurring,
+  initialType = "expense",
   defaultMonth,
   cards,
   categories,
@@ -79,6 +123,7 @@ export function RecurringFormModal({
   onSaved,
 }: {
   recurring?: RecurringExpense | null;
+  initialType?: RecurringFlowType;
   defaultMonth: string;
   cards: Card[];
   categories: Category[];
@@ -86,15 +131,16 @@ export function RecurringFormModal({
   onSaved: (detail: RecurringExpenseDetail) => void;
 }) {
   const isEdit = Boolean(recurring);
-  const expenseCategories = useMemo(
-    () => categories.filter((c) => c.type === "expense"),
-    [categories]
-  );
+  const initialFlowType: RecurringFlowType = recurring?.type ?? initialType;
 
+  const [flowType, setFlowType] = useState<RecurringFlowType>(initialFlowType);
   const [name, setName] = useState(recurring?.name ?? "");
   const [merchant, setMerchant] = useState(recurring?.merchant ?? "");
   const [expenseType, setExpenseType] = useState<RecurringExpenseType>(
     recurring?.expense_type ?? "subscription"
+  );
+  const [incomeType, setIncomeType] = useState<RecurringIncomeType>(
+    recurring?.income_type ?? "salary"
   );
   const [isVariable, setIsVariable] = useState<boolean>(recurring?.is_variable ?? false);
   const [amount, setAmount] = useState(recurring ? String(recurring.amount) : "");
@@ -108,14 +154,27 @@ export function RecurringFormModal({
   const [isActive, setIsActive] = useState<boolean>(recurring?.is_active ?? true);
   const [defaultCategoryId, setDefaultCategoryId] = useState<string>(
     recurring?.default_category_id ??
-      defaultCategoryForType(recurring?.expense_type ?? "subscription", expenseCategories)
+      defaultCategoryForRule(
+        initialFlowType,
+        recurring?.expense_type ?? "subscription",
+        recurring?.income_type ?? "salary",
+        categories
+      )
   );
   const [categoryTouched, setCategoryTouched] = useState<boolean>(isEdit);
   const [defaultCardId, setDefaultCardId] = useState(recurring?.default_card_id ?? "");
-  const [color, setColor] = useState(recurring?.color ?? "#6366f1");
+  const [color, setColor] = useState(
+    recurring?.color ?? (initialFlowType === "income" ? "#10b981" : "#6366f1")
+  );
+  const [colorTouched, setColorTouched] = useState<boolean>(isEdit);
   const [notes, setNotes] = useState(recurring?.notes ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const flowCategories = useMemo(
+    () => categories.filter((c) => c.type === flowType),
+    [categories, flowType]
+  );
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -125,12 +184,38 @@ export function RecurringFormModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose, saving]);
 
-  function handleTypeChange(nextType: RecurringExpenseType) {
+  function handleFlowTypeChange(nextFlowType: RecurringFlowType) {
+    if (nextFlowType === flowType) return;
+    setFlowType(nextFlowType);
+    const nextMatching = categories.filter((c) => c.type === nextFlowType);
+    const currentCatBelongs = nextMatching.some((c) => c.id === defaultCategoryId);
+    if (!categoryTouched || !currentCatBelongs) {
+      setDefaultCategoryId(
+        defaultCategoryForRule(nextFlowType, expenseType, incomeType, categories)
+      );
+      setCategoryTouched(false);
+    }
+    if (!colorTouched) {
+      setColor(nextFlowType === "income" ? "#10b981" : "#6366f1");
+    }
+  }
+
+  function handleExpenseTypeChange(nextType: RecurringExpenseType) {
     setExpenseType(nextType);
     if (!categoryTouched) {
-      setDefaultCategoryId(defaultCategoryForType(nextType, expenseCategories));
+      setDefaultCategoryId(defaultCategoryForRule("expense", nextType, incomeType, categories));
     }
     if (!isEdit && (nextType === "hoa" || nextType === "utility")) {
+      setIsVariable(true);
+    }
+  }
+
+  function handleIncomeTypeChange(nextType: RecurringIncomeType) {
+    setIncomeType(nextType);
+    if (!categoryTouched) {
+      setDefaultCategoryId(defaultCategoryForRule("income", expenseType, nextType, categories));
+    }
+    if (!isEdit && nextType === "bonus") {
       setIsVariable(true);
     }
   }
@@ -149,7 +234,7 @@ export function RecurringFormModal({
     }
     const parsedDay = Math.floor(Number(billingDay));
     if (!Number.isFinite(parsedDay) || parsedDay < 1 || parsedDay > 31) {
-      setError("Billing day must be between 1 and 31.");
+      setError(`${flowType === "income" ? "Payday" : "Billing day"} must be between 1 and 31.`);
       return;
     }
     if (!startDate) {
@@ -164,9 +249,11 @@ export function RecurringFormModal({
     setSaving(true);
     try {
       const payload = {
+        type: flowType,
         name: name.trim(),
         merchant: merchant.trim(),
         expenseType,
+        incomeType,
         isVariable,
         amount: round2(parsedAmount),
         currency,
@@ -185,11 +272,13 @@ export function RecurringFormModal({
         : await api.createRecurringExpense(payload);
       onSaved(detail);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save recurring expense");
+      setError(err instanceof Error ? err.message : "Failed to save recurring rule");
     } finally {
       setSaving(false);
     }
   }
+
+  const isIncome = flowType === "income";
 
   return (
     <div
@@ -199,12 +288,50 @@ export function RecurringFormModal({
       }}
     >
       <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4 my-8">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Repeat className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {isEdit ? "Edit Recurring Expense" : "New Recurring Expense"}
-            </h3>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              <Repeat
+                className={`h-4 w-4 ${
+                  isIncome
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-indigo-600 dark:text-indigo-400"
+                }`}
+              />
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {isEdit
+                  ? isIncome
+                    ? "Edit Recurring Income"
+                    : "Edit Recurring Expense"
+                  : isIncome
+                    ? "New Recurring Income"
+                    : "New Recurring Expense"}
+              </h3>
+            </div>
+            <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium">
+              <button
+                type="button"
+                onClick={() => handleFlowTypeChange("expense")}
+                className={`rounded-md px-3 py-1 transition ${
+                  flowType === "expense"
+                    ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                Expense
+              </button>
+              <button
+                type="button"
+                onClick={() => handleFlowTypeChange("income")}
+                className={`rounded-md px-3 py-1 transition ${
+                  flowType === "income"
+                    ? "bg-white dark:bg-slate-700 text-emerald-700 dark:text-emerald-400 shadow-xs"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                Income
+              </button>
+            </div>
           </div>
           <button
             type="button"
@@ -221,7 +348,7 @@ export function RecurringFormModal({
             <span>
               Changing the configured amount automatically updates all{" "}
               <strong>unconfirmed simulated</strong> months. Months already adjusted &amp; confirmed
-              as billed remain locked at their billed amount.
+              as {isIncome ? "received" : "billed"} remain locked at their confirmed amount.
             </span>
           </div>
         )}
@@ -230,13 +357,17 @@ export function RecurringFormModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Expense Name
+                {isIncome ? "Income Name" : "Expense Name"}
               </label>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="e.g., Homeowners Association, Electricity, Netflix"
+                placeholder={
+                  isIncome
+                    ? "e.g., Monthly Salary, Retainer, Apartment Rent Income"
+                    : "e.g., Homeowners Association, Electricity, Netflix"
+                }
                 required
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
               />
@@ -244,32 +375,50 @@ export function RecurringFormModal({
 
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Provider / Payee (optional)
+                {isIncome ? "Employer / Payer (optional)" : "Provider / Payee (optional)"}
               </label>
               <input
                 type="text"
                 value={merchant}
                 onChange={(e) => setMerchant(e.target.value)}
-                placeholder="e.g., Asociatia Bloc 4, Enel, Digi"
+                placeholder={
+                  isIncome
+                    ? "e.g., Acme Corp, Client SRL, Tenant"
+                    : "e.g., Asociatia Bloc 4, Enel, Digi"
+                }
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
               />
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Expense Type
+                {isIncome ? "Income Type" : "Expense Type"}
               </label>
-              <select
-                value={expenseType}
-                onChange={(e) => handleTypeChange(e.target.value as RecurringExpenseType)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
-              >
-                {RECURRING_TYPE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+              {isIncome ? (
+                <select
+                  value={incomeType}
+                  onChange={(e) => handleIncomeTypeChange(e.target.value as RecurringIncomeType)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                >
+                  {RECURRING_INCOME_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <select
+                  value={expenseType}
+                  onChange={(e) => handleExpenseTypeChange(e.target.value as RecurringExpenseType)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                >
+                  {RECURRING_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
 
             <div>
@@ -302,8 +451,12 @@ export function RecurringFormModal({
               </div>
               <p className="mt-1 text-[11px] text-slate-400 dark:text-slate-500">
                 {isVariable
-                  ? "Simulates using this baseline estimate; adjust & confirm each bill when it arrives."
-                  : "Predictable fixed amount simulated every billing cycle."}
+                  ? isIncome
+                    ? "Simulates using this baseline estimate; adjust & confirm when received."
+                    : "Simulates using this baseline estimate; adjust & confirm each bill when it arrives."
+                  : isIncome
+                    ? "Predictable fixed income simulated every cycle."
+                    : "Predictable fixed amount simulated every billing cycle."}
               </p>
             </div>
 
@@ -353,7 +506,7 @@ export function RecurringFormModal({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                  Billing Day (1–31)
+                  {isIncome ? "Payday (1–31)" : "Billing Day (1–31)"}
                 </label>
                 <input
                   type="number"
@@ -405,7 +558,7 @@ export function RecurringFormModal({
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
               >
                 <option value="">Uncategorized</option>
-                {expenseCategories.map((c) => (
+                {flowCategories.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
                   </option>
@@ -415,7 +568,7 @@ export function RecurringFormModal({
 
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Default Card
+                {isIncome ? "Deposit To" : "Default Card"}
               </label>
               <select
                 value={defaultCardId}
@@ -442,7 +595,10 @@ export function RecurringFormModal({
                   <button
                     key={swatch}
                     type="button"
-                    onClick={() => setColor(swatch)}
+                    onClick={() => {
+                      setColorTouched(true);
+                      setColor(swatch);
+                    }}
                     aria-label={`Color ${swatch}`}
                     className={`h-6 w-6 rounded-full border-2 transition ${
                       color === swatch
@@ -476,7 +632,11 @@ export function RecurringFormModal({
               type="text"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="e.g., Winter heating makes Nov–Mar higher; contract #..."
+              placeholder={
+                isIncome
+                  ? "e.g., Paid on 15th; contract #..."
+                  : "e.g., Winter heating makes Nov–Mar higher; contract #..."
+              }
               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
             />
           </div>
@@ -498,9 +658,19 @@ export function RecurringFormModal({
             <button
               type="submit"
               disabled={saving}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+              className={`rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 ${
+                isIncome
+                  ? "bg-emerald-600 hover:bg-emerald-500"
+                  : "bg-indigo-600 hover:bg-indigo-500"
+              }`}
             >
-              {saving ? "Saving..." : isEdit ? "Save Changes" : "Create Recurring Expense"}
+              {saving
+                ? "Saving..."
+                : isEdit
+                  ? "Save Changes"
+                  : isIncome
+                    ? "Create Recurring Income"
+                    : "Create Recurring Expense"}
             </button>
           </div>
         </form>
@@ -509,10 +679,11 @@ export function RecurringFormModal({
   );
 }
 
-/** Modal to adjust the actual bill amount (if needed) and confirm a simulated occurrence as billed. */
+/** Modal to adjust the actual amount (if needed) and confirm a simulated occurrence as billed/received. */
 export function ConfirmRecurringDialog({
   recurringId,
   occurrenceId,
+  flowType = "expense",
   name,
   merchant,
   periodMonth,
@@ -530,6 +701,7 @@ export function ConfirmRecurringDialog({
 }: {
   recurringId: string;
   occurrenceId: string;
+  flowType?: RecurringFlowType;
   name: string;
   merchant: string;
   periodMonth: string;
@@ -545,20 +717,27 @@ export function ConfirmRecurringDialog({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const expenseCategories = useMemo(
-    () => categories.filter((c) => c.type === "expense"),
-    [categories]
+  const isIncome = flowType === "income";
+  const flowCategories = useMemo(
+    () => categories.filter((c) => c.type === flowType),
+    [categories, flowType]
   );
   const defaultRate = useMemo(() => {
     if (currency === "RON") return 1;
     return fxRates.find((r) => r.currency === currency)?.rate_to_ron ?? 1;
   }, [currency, fxRates]);
 
+  const fallbackCatId = isIncome
+    ? (flowCategories.find((c) => c.id === "cat_other_income")?.id ?? flowCategories[0]?.id ?? "")
+    : (flowCategories.find((c) => c.id === "cat_other")?.id ?? flowCategories[0]?.id ?? "");
+
   const [amount, setAmount] = useState(String(configuredAmount));
   const [billedDate, setBilledDate] = useState(dueDate);
   const [cardId, setCardId] = useState(defaultCardId ?? "");
   const [categoryId, setCategoryId] = useState(
-    defaultCategoryId ?? expenseCategories.find((c) => c.id === "cat_other")?.id ?? ""
+    defaultCategoryId && flowCategories.some((c) => c.id === defaultCategoryId)
+      ? defaultCategoryId
+      : fallbackCatId
   );
   const [exchangeRate, setExchangeRate] = useState(String(defaultRate));
   const [rateTouched, setRateTouched] = useState(false);
@@ -607,18 +786,20 @@ export function ConfirmRecurringDialog({
   const parsedAmount = Number(amount) || 0;
   const parsedRate = currency === "RON" ? 1 : Number(exchangeRate) || 1;
   const parsedComm = Number(commissionRon) || 0;
-  const totalRon = round2(parsedAmount * parsedRate + parsedComm);
+  const totalRon = isIncome
+    ? round2(Math.max(0, parsedAmount * parsedRate - parsedComm))
+    : round2(parsedAmount * parsedRate + parsedComm);
   const delta = round2(parsedAmount - configuredAmount);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
     if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      setError("Billed amount must be greater than 0.");
+      setError(`${isIncome ? "Received" : "Billed"} amount must be greater than 0.`);
       return;
     }
     if (!billedDate) {
-      setError("Billed date is required.");
+      setError(`${isIncome ? "Received" : "Billed"} date is required.`);
       return;
     }
     setSaving(true);
@@ -634,7 +815,13 @@ export function ConfirmRecurringDialog({
       });
       onSaved();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to confirm bill");
+      setError(
+        err instanceof Error
+          ? err.message
+          : isIncome
+            ? "Failed to confirm income"
+            : "Failed to confirm bill"
+      );
     } finally {
       setSaving(false);
     }
@@ -652,7 +839,7 @@ export function ConfirmRecurringDialog({
           <div className="flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 text-emerald-500" />
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Confirm &amp; Bill ({periodMonth})
+              {isIncome ? `Confirm & Receive (${periodMonth})` : `Confirm & Bill (${periodMonth})`}
             </h3>
           </div>
           <button
@@ -675,7 +862,8 @@ export function ConfirmRecurringDialog({
           </div>
           {merchant && <div className="text-slate-500 dark:text-slate-400">{merchant}</div>}
           <div className="text-slate-500 dark:text-slate-400">
-            Simulated baseline: {configuredAmount.toFixed(2)} {currency} · Settled:{" "}
+            Simulated baseline: {configuredAmount.toFixed(2)} {currency} ·{" "}
+            {isIncome ? "Net received:" : "Settled:"}{" "}
             <span className="font-semibold text-slate-900 dark:text-slate-100">
               {formatRon(totalRon)}
             </span>
@@ -685,8 +873,9 @@ export function ConfirmRecurringDialog({
         <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
           <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
           <span>
-            Confirming creates a real transaction and locks {periodMonth} at this billed amount so
-            future changes to the rule won&apos;t overwrite it.
+            Confirming creates a real {isIncome ? "income" : "expense"} transaction and locks{" "}
+            {periodMonth} at this {isIncome ? "received" : "billed"} amount so future changes to the
+            rule won&apos;t overwrite it.
           </span>
         </div>
 
@@ -694,7 +883,7 @@ export function ConfirmRecurringDialog({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Actual Billed Amount ({currency})
+                {isIncome ? `Actual Received Amount (${currency})` : `Actual Billed Amount (${currency})`}
               </label>
               <input
                 type="number"
@@ -708,9 +897,13 @@ export function ConfirmRecurringDialog({
               {delta !== 0 && (
                 <div
                   className={`mt-0.5 text-[10px] font-medium ${
-                    delta > 0
-                      ? "text-amber-600 dark:text-amber-400"
-                      : "text-emerald-600 dark:text-emerald-400"
+                    isIncome
+                      ? delta > 0
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-amber-600 dark:text-amber-400"
+                      : delta > 0
+                        ? "text-amber-600 dark:text-amber-400"
+                        : "text-emerald-600 dark:text-emerald-400"
                   }`}
                 >
                   {delta > 0 ? "+" : ""}
@@ -721,7 +914,7 @@ export function ConfirmRecurringDialog({
 
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Billed Date
+                {isIncome ? "Received Date" : "Billed Date"}
               </label>
               <input
                 type="date"
@@ -734,7 +927,7 @@ export function ConfirmRecurringDialog({
 
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Card
+                {isIncome ? "Deposit To" : "Card"}
               </label>
               <select
                 value={cardId}
@@ -759,7 +952,7 @@ export function ConfirmRecurringDialog({
                 onChange={(e) => setCategoryId(e.target.value)}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
               >
-                {expenseCategories.map((c) => (
+                {flowCategories.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
                   </option>
@@ -816,7 +1009,11 @@ export function ConfirmRecurringDialog({
               type="text"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="e.g., Invoice #1234, winter heating adjustment"
+              placeholder={
+                isIncome
+                  ? "e.g., Monthly bonus included, bank transfer ref"
+                  : "e.g., Invoice #1234, winter heating adjustment"
+              }
               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
             />
           </div>
@@ -840,7 +1037,7 @@ export function ConfirmRecurringDialog({
               disabled={saving}
               className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
             >
-              {saving ? "Confirming..." : "Confirm & Bill"}
+              {saving ? "Confirming..." : isIncome ? "Confirm & Receive" : "Confirm & Bill"}
             </button>
           </div>
         </form>

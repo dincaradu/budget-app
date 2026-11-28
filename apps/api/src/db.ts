@@ -337,9 +337,11 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS recurring_expenses (
       id TEXT PRIMARY KEY,
+      type TEXT NOT NULL DEFAULT 'expense' CHECK (type IN ('income', 'expense')),
       name TEXT NOT NULL,
       merchant TEXT NOT NULL DEFAULT '',
       expense_type TEXT NOT NULL DEFAULT 'subscription' CHECK (expense_type IN ('subscription', 'rent', 'tax', 'service_charge', 'hoa', 'utility', 'insurance', 'other')),
+      income_type TEXT NOT NULL DEFAULT 'salary' CHECK (income_type IN ('salary', 'freelance', 'bonus', 'rental', 'dividend', 'pension', 'other')),
       is_variable INTEGER NOT NULL DEFAULT 0,
       amount DOUBLE PRECISION NOT NULL,
       currency TEXT NOT NULL DEFAULT 'RON',
@@ -416,6 +418,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS loan_prepayment_id TEXT",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recurring_expense_id TEXT REFERENCES recurring_expenses(id) ON DELETE SET NULL",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recurring_occurrence_id TEXT",
+      "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'expense' CHECK (type IN ('income', 'expense'))",
+      "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS income_type TEXT NOT NULL DEFAULT 'salary' CHECK (income_type IN ('salary', 'freelance', 'bonus', 'rental', 'dividend', 'pension', 'other'))",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS card_id TEXT REFERENCES cards(id) ON DELETE SET NULL",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS stored_filename TEXT NOT NULL DEFAULT ''",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'text/csv'",
@@ -458,6 +462,18 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     await ensureSqliteColumn(db, "transactions", "recurring_occurrence_id", "TEXT");
     await ensureSqliteColumn(
       db,
+      "recurring_expenses",
+      "type",
+      "TEXT NOT NULL DEFAULT 'expense' CHECK (type IN ('income', 'expense'))"
+    );
+    await ensureSqliteColumn(
+      db,
+      "recurring_expenses",
+      "income_type",
+      "TEXT NOT NULL DEFAULT 'salary' CHECK (income_type IN ('salary', 'freelance', 'bonus', 'rental', 'dividend', 'pension', 'other'))"
+    );
+    await ensureSqliteColumn(
+      db,
       "bank_imports",
       "card_id",
       "TEXT REFERENCES cards(id) ON DELETE SET NULL"
@@ -489,6 +505,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     "CREATE INDEX IF NOT EXISTS idx_loan_rate_changes_loan ON loan_rate_changes(loan_id)",
     "CREATE INDEX IF NOT EXISTS idx_loan_prepayments_loan ON loan_prepayments(loan_id)",
     "CREATE INDEX IF NOT EXISTS idx_transactions_recurring ON transactions(recurring_expense_id)",
+    "CREATE INDEX IF NOT EXISTS idx_recurring_expenses_type ON recurring_expenses(type)",
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_expense ON recurring_occurrences(recurring_expense_id)",
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_due ON recurring_occurrences(due_date)",
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_status ON recurring_occurrences(status)",

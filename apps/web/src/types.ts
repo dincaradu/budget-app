@@ -200,6 +200,7 @@ export interface Transaction {
   recurring_occurrence_status?: RecurringOccurrenceStatus | null;
   recurring_is_variable?: number | boolean | null;
   recurring_expense_type?: RecurringExpenseType | null;
+  recurring_income_type?: RecurringIncomeType | null;
   recurring_period_month?: string | null;
   wallet_coverage_status?: WalletCoverageStatus | null;
   wallet_covered_amount?: number | null;
@@ -209,6 +210,8 @@ export interface Transaction {
   notes: string;
 }
 
+export type RecurringFlowType = "income" | "expense";
+
 export type RecurringExpenseType =
   | "subscription"
   | "rent"
@@ -217,6 +220,15 @@ export type RecurringExpenseType =
   | "hoa"
   | "utility"
   | "insurance"
+  | "other";
+
+export type RecurringIncomeType =
+  | "salary"
+  | "freelance"
+  | "bonus"
+  | "rental"
+  | "dividend"
+  | "pension"
   | "other";
 
 export type RecurringFrequency = "monthly" | "quarterly" | "yearly";
@@ -249,9 +261,11 @@ export interface RecurringOccurrence {
 
 export interface RecurringExpense {
   id: string;
+  type: RecurringFlowType;
   name: string;
   merchant: string;
   expense_type: RecurringExpenseType;
+  income_type: RecurringIncomeType;
   is_variable: boolean;
   amount: number;
   currency: string;
@@ -516,6 +530,11 @@ export interface OverviewReport {
   };
   recurringSummary?: {
     activeCount: number;
+    activeIncomeCount?: number;
+    activeExpenseCount?: number;
+    monthlyIncomeRon?: number;
+    monthlyExpensesRon?: number;
+    monthlyNetRon?: number;
     monthlyTotalRon: number;
     simulatedCount: number;
     billedCount: number;

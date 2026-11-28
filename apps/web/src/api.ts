@@ -23,7 +23,9 @@ import type {
   RecurringExpense,
   RecurringExpenseDetail,
   RecurringExpenseType,
+  RecurringFlowType,
   RecurringFrequency,
+  RecurringIncomeType,
   SettingsStatus,
   Transaction,
   WalletSummary,
@@ -547,9 +549,11 @@ export const api = {
       }`
     ),
   createRecurringExpense: (body: {
+    type?: RecurringFlowType;
     name: string;
     merchant?: string;
     expenseType?: RecurringExpenseType;
+    incomeType?: RecurringIncomeType;
     isVariable?: boolean;
     amount: number;
     currency?: string;
@@ -571,9 +575,11 @@ export const api = {
   updateRecurringExpense: (
     id: string,
     body: {
+      type?: RecurringFlowType;
       name?: string;
       merchant?: string;
       expenseType?: RecurringExpenseType;
+      incomeType?: RecurringIncomeType;
       isVariable?: boolean;
       amount?: number;
       currency?: string;

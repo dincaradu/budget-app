@@ -1,5 +1,5 @@
 import type { DbClient } from "../db";
-import { buildFxRateLookup, round2, type FxRateLookup } from "./currency";
+import { buildFxRateLookup, computeTotalRon, round2, type FxRateLookup } from "./currency";
 
 export type WalletCoverageStatus = "covered" | "partial" | "none";
 
@@ -59,6 +59,7 @@ export interface TimelineRowInput {
   recurring_occurrence_status: string | null;
   recurring_is_variable: number | null;
   recurring_expense_type: string | null;
+  recurring_income_type: string | null;
   recurring_period_month: string | null;
   category_name?: string | null;
   category_color?: string | null;
@@ -284,7 +285,7 @@ export function applyDynamicSimulationToTimeline(
 
     const amountRon = round2(originalAmount * rateInfo.rateToRon);
     const commissionRon = round2(feeOriginal * rateInfo.rateToRon);
-    const totalRon = round2(amountRon + commissionRon);
+    const totalRon = computeTotalRon(base.type, amountRon, commissionRon);
 
     let walletCoverageStatus: WalletCoverageStatus | null = null;
     let walletCoveredAmount: number | null = null;
@@ -292,19 +293,24 @@ export function applyDynamicSimulationToTimeline(
     let walletAvailableBefore: number | null = null;
     let uncoveredRon: number | null = null;
 
-    if (currency !== "RON" && base.card_id === null && base.type === "expense") {
-      const available = Math.max(0, round2(remainingWallet.get(currency) ?? 0));
-      const needed = round2(originalAmount + feeOriginal);
-      const covered = round2(Math.min(available, needed));
-      const uncovered = round2(Math.max(0, needed - covered));
-      remainingWallet.set(currency, round2(available - covered));
+    if (currency !== "RON" && base.card_id === null) {
+      if (base.type === "income") {
+        const available = Math.max(0, round2(remainingWallet.get(currency) ?? 0));
+        remainingWallet.set(currency, round2(available + Math.max(0, originalAmount)));
+      } else if (base.type === "expense") {
+        const available = Math.max(0, round2(remainingWallet.get(currency) ?? 0));
+        const needed = round2(originalAmount + feeOriginal);
+        const covered = round2(Math.min(available, needed));
+        const uncovered = round2(Math.max(0, needed - covered));
+        remainingWallet.set(currency, round2(available - covered));
 
-      walletCoverageStatus =
-        uncovered <= 0.001 ? "covered" : covered > 0.001 ? "partial" : "none";
-      walletAvailableBefore = available;
-      walletCoveredAmount = covered;
-      walletUncoveredAmount = uncovered;
-      uncoveredRon = round2(uncovered * rateInfo.rateToRon);
+        walletCoverageStatus =
+          uncovered <= 0.001 ? "covered" : covered > 0.001 ? "partial" : "none";
+        walletAvailableBefore = available;
+        walletCoveredAmount = covered;
+        walletUncoveredAmount = uncovered;
+        uncoveredRon = round2(uncovered * rateInfo.rateToRon);
+      }
     }
 
     const signed = base.type === "income" ? totalRon : -totalRon;

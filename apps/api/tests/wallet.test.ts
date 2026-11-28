@@ -382,4 +382,79 @@ describe("Cash Wallet, Currency Exchange & Dynamic Simulation", () => {
     expect(decRent4.original_amount).toBe(700);
     expect(decRent4.wallet_coverage_status).toBe("none");
   });
+
+  test("simulated foreign-currency Cash Wallet recurring income covers subsequent simulated cash expenses and updates wallet on confirm", async () => {
+    const { app } = await makeTestApp();
+
+    // 1. Recurring EUR cash income on day 5 (600 EUR, cardId = null -> Cash Wallet)
+    const incomeRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        name: "Cash EUR Rent Income",
+        incomeType: "rental",
+        amount: 600,
+        currency: "EUR",
+        frequency: "monthly",
+        billingDay: 5,
+        startDate: "2026-11-01",
+        defaultCardId: null,
+      }),
+    });
+    expect(incomeRes.status).toBe(200);
+    const incomeRuleId = incomeRes.data.recurring.id as string;
+
+    // 2. Recurring EUR cash rent expense on day 15 (500 EUR, cardId = null -> Cash Wallet)
+    const expenseRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        name: "Cash EUR Rent Expense",
+        expenseType: "rent",
+        amount: 500,
+        currency: "EUR",
+        frequency: "monthly",
+        billingDay: 15,
+        startDate: "2026-11-01",
+        defaultCardId: null,
+      }),
+    });
+    expect(expenseRes.status).toBe(200);
+    const expenseRuleId = expenseRes.data.recurring.id as string;
+
+    // Day 5 simulated EUR cash income covers Day 15 simulated EUR cash expense
+    const novTx = await req(app, "/api/transactions?month=2026-11");
+    expect(novTx.status).toBe(200);
+    const novIncome = novTx.data.find((t: { recurring_expense_id: string }) => t.recurring_expense_id === incomeRuleId);
+    const novExpense = novTx.data.find((t: { recurring_expense_id: string }) => t.recurring_expense_id === expenseRuleId);
+
+    expect(novIncome.type).toBe("income");
+    expect(novIncome.wallet_coverage_status).toBeNull();
+    expect(novExpense.wallet_coverage_status).toBe("covered");
+    expect(novExpense.wallet_covered_amount).toBe(500);
+    expect(novExpense.wallet_uncovered_amount).toBe(0);
+
+    // Confirming the EUR cash income updates live wallet cash_income and current_balance
+    const confirmInc = await req(
+      app,
+      `/api/recurring-expenses/${incomeRuleId}/occurrences/${novIncome.recurring_occurrence_id}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: 600,
+          billedDate: "2026-11-05",
+          cardId: null,
+        }),
+      }
+    );
+    expect(confirmInc.status).toBe(200);
+
+    const walletAfter = await req(app, "/api/wallet");
+    const eurHolding = walletAfter.data.holdings.find((h: { currency: string }) => h.currency === "EUR");
+    expect(eurHolding.cash_income).toBe(600);
+    expect(eurHolding.current_balance).toBe(600);
+  });
 });

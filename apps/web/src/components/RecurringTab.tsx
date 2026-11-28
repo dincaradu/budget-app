@@ -23,20 +23,21 @@ import type {
   FxRate,
   RecurringExpense,
   RecurringExpenseDetail,
-  RecurringExpenseType,
+  RecurringFlowType,
   RecurringOccurrence,
 } from "../types";
 import {
   ConfirmRecurringDialog,
   FREQUENCY_LABELS,
-  RECURRING_TYPE_LABELS,
+  getRecurringSubtypeLabel,
+  RECURRING_INCOME_TYPE_OPTIONS,
   RECURRING_TYPE_OPTIONS,
   RecurringFormModal,
 } from "./RecurringModals";
 
 type OccurrenceFilter = "all" | "simulated" | "billed" | "skipped";
 
-/** Recurring expenses manager with month-by-month simulation and billed-occurrence locking. */
+/** Recurring income & expenses manager with month-by-month simulation and confirmed-occurrence locking. */
 export function RecurringTab({
   month,
   recurringExpenses,
@@ -64,11 +65,12 @@ export function RecurringTab({
   const [occurrenceFilter, setOccurrenceFilter] = useState<OccurrenceFilter>("all");
 
   const [search, setSearch] = useState("");
-  const [typeFilter, setTypeFilter] = useState<RecurringExpenseType | "all">("all");
+  const [flowFilter, setFlowFilter] = useState<"all" | RecurringFlowType>("all");
+  const [typeFilter, setTypeFilter] = useState<string>("all");
   const [variabilityFilter, setVariabilityFilter] = useState<"all" | "fixed" | "variable">("all");
   const [activeFilter, setActiveFilter] = useState<"all" | "active" | "paused">("all");
 
-  const [creating, setCreating] = useState(false);
+  const [creatingType, setCreatingType] = useState<RecurringFlowType | null>(null);
   const [editingRule, setEditingRule] = useState<RecurringExpense | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<{
     rule: RecurringExpense;
@@ -105,56 +107,77 @@ export function RecurringTab({
 
   const stats = useMemo(() => {
     const active = recurringExpenses.filter((r) => r.is_active);
-    const fixedCount = active.filter((r) => !r.is_variable).length;
-    const variableCount = active.filter((r) => r.is_variable).length;
-    const monthlyEquivalentRon = active.reduce((s, r) => s + r.monthly_equivalent_ron, 0);
+    const activeIncome = active.filter((r) => r.type === "income");
+    const activeExpenses = active.filter((r) => r.type !== "income");
 
-    let monthBilledRon = 0;
-    let monthSimulatedRon = 0;
-    let monthBilledCount = 0;
+    const monthlyIncomeEquivRon = activeIncome.reduce((s, r) => s + r.monthly_equivalent_ron, 0);
+    const monthlyExpenseEquivRon = activeExpenses.reduce((s, r) => s + r.monthly_equivalent_ron, 0);
+    const netMonthlyEquivRon = monthlyIncomeEquivRon - monthlyExpenseEquivRon;
+
+    let monthIncomeTotalRon = 0;
+    let monthExpenseTotalRon = 0;
+    let monthConfirmedCount = 0;
     let monthSimulatedCount = 0;
     for (const r of recurringExpenses) {
       const occ = r.current_month_occurrence;
       if (!occ) continue;
       if (occ.status === "billed") {
-        monthBilledRon += occ.amount_ron;
-        monthBilledCount++;
+        if (r.type === "income") monthIncomeTotalRon += occ.amount_ron;
+        else monthExpenseTotalRon += occ.amount_ron;
+        monthConfirmedCount++;
       } else if (occ.status === "simulated" && r.is_active) {
-        monthSimulatedRon += occ.amount_ron;
+        if (r.type === "income") monthIncomeTotalRon += occ.amount_ron;
+        else monthExpenseTotalRon += occ.amount_ron;
         monthSimulatedCount++;
       }
     }
 
     return {
       activeCount: active.length,
-      fixedCount,
-      variableCount,
-      monthlyEquivalentRon,
-      monthTotalRon: monthBilledRon + monthSimulatedRon,
-      monthBilledCount,
+      incomeCount: activeIncome.length,
+      expenseCount: activeExpenses.length,
+      monthlyIncomeEquivRon,
+      monthlyExpenseEquivRon,
+      netMonthlyEquivRon,
+      monthIncomeTotalRon,
+      monthExpenseTotalRon,
+      monthConfirmedCount,
       monthSimulatedCount,
     };
   }, [recurringExpenses]);
 
   const visibleRules = useMemo(() => {
     return recurringExpenses.filter((r) => {
-      if (typeFilter !== "all" && r.expense_type !== typeFilter) return false;
+      const ruleFlow: RecurringFlowType = r.type === "income" ? "income" : "expense";
+      if (flowFilter !== "all" && ruleFlow !== flowFilter) return false;
+      if (typeFilter !== "all") {
+        if (typeFilter.startsWith("income:")) {
+          if (ruleFlow !== "income" || r.income_type !== typeFilter.slice("income:".length)) {
+            return false;
+          }
+        } else if (typeFilter.startsWith("expense:")) {
+          if (ruleFlow !== "expense" || r.expense_type !== typeFilter.slice("expense:".length)) {
+            return false;
+          }
+        }
+      }
       if (variabilityFilter === "fixed" && r.is_variable) return false;
       if (variabilityFilter === "variable" && !r.is_variable) return false;
       if (activeFilter === "active" && !r.is_active) return false;
       if (activeFilter === "paused" && r.is_active) return false;
       if (search.trim()) {
         const q = search.toLowerCase();
+        const subtypeLabel = getRecurringSubtypeLabel(ruleFlow, r.expense_type, r.income_type);
         return (
           r.name.toLowerCase().includes(q) ||
           r.merchant.toLowerCase().includes(q) ||
           (r.default_category_name ?? "").toLowerCase().includes(q) ||
-          RECURRING_TYPE_LABELS[r.expense_type].toLowerCase().includes(q)
+          subtypeLabel.toLowerCase().includes(q)
         );
       }
       return true;
     });
-  }, [recurringExpenses, typeFilter, variabilityFilter, activeFilter, search]);
+  }, [recurringExpenses, flowFilter, typeFilter, variabilityFilter, activeFilter, search]);
 
   async function handleToggleActive(rule: RecurringExpense) {
     const updated = await api.updateRecurringExpense(rule.id, { isActive: !rule.is_active });
@@ -212,13 +235,19 @@ export function RecurringTab({
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            Back to Recurring Expenses
+            Back to Recurring
           </button>
         </div>
       );
     }
 
     const { recurring, occurrences } = detail;
+    const isIncome = recurring.type === "income";
+    const subtypeLabel = getRecurringSubtypeLabel(
+      recurring.type,
+      recurring.expense_type,
+      recurring.income_type
+    );
     const visibleOccurrences = occurrences.filter((occ) => {
       if (occurrenceFilter === "all") return true;
       return occ.status === occurrenceFilter;
@@ -245,8 +274,17 @@ export function RecurringTab({
                 <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
                   {recurring.name}
                 </h2>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                    isIncome
+                      ? "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300"
+                      : "bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300"
+                  }`}
+                >
+                  {isIncome ? "Income" : "Expense"}
+                </span>
                 <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold uppercase text-slate-600 dark:text-slate-300">
-                  {RECURRING_TYPE_LABELS[recurring.expense_type]}
+                  {subtypeLabel}
                 </span>
                 {recurring.is_variable ? (
                   <span className="rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-800 dark:text-amber-300">
@@ -268,7 +306,9 @@ export function RecurringTab({
                 {FREQUENCY_LABELS[recurring.frequency]} on day {recurring.billing_day} · Since{" "}
                 {recurring.start_date}
                 {recurring.end_date ? ` until ${recurring.end_date}` : ""}
-                {recurring.default_card_name ? ` · Card: ${recurring.default_card_name}` : ""}
+                {recurring.default_card_name
+                  ? ` · ${isIncome ? "Deposit" : "Card"}: ${recurring.default_card_name}`
+                  : ""}
               </p>
             </div>
           </div>
@@ -315,7 +355,14 @@ export function RecurringTab({
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
               {recurring.is_variable ? "Simulated Baseline Amount" : "Configured Amount"}
             </div>
-            <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
+            <div
+              className={`mt-1.5 text-xl font-bold ${
+                isIncome
+                  ? "text-emerald-600 dark:text-emerald-400"
+                  : "text-slate-900 dark:text-slate-100"
+              }`}
+            >
+              {isIncome ? "+" : ""}
               {recurring.amount.toFixed(2)} {recurring.currency}
             </div>
             {recurring.currency !== "RON" && (
@@ -342,7 +389,7 @@ export function RecurringTab({
               Occurrences Status
             </div>
             <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
-              {recurring.billed_count} billed
+              {recurring.billed_count} {isIncome ? "received" : "billed"}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
               {recurring.simulated_count} simulated · {recurring.skipped_count} skipped
@@ -366,7 +413,8 @@ export function RecurringTab({
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 Simulated months follow the rule&apos;s current amount ({recurring.amount.toFixed(2)}{" "}
-                {recurring.currency}); billed months stay locked at their confirmed amount.
+                {recurring.currency}); {isIncome ? "received" : "billed"} months stay locked at
+                their confirmed amount.
               </p>
             </div>
             <div className="flex items-center gap-1 text-xs">
@@ -381,7 +429,7 @@ export function RecurringTab({
                       : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                   }`}
                 >
-                  {f}
+                  {f === "billed" && isIncome ? "received" : f}
                 </button>
               ))}
             </div>
@@ -448,7 +496,7 @@ export function RecurringTab({
                           {isBilled ? (
                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
                               <Lock className="h-3 w-3" />
-                              Billed (Locked)
+                              {isIncome ? "Received (Locked)" : "Billed (Locked)"}
                             </span>
                           ) : isSkipped ? (
                             <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
@@ -516,7 +564,7 @@ export function RecurringTab({
                                 className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
                               >
                                 <CheckCircle2 className="h-3 w-3" />
-                                Adjust &amp; Confirm
+                                {isIncome ? "Adjust & Receive" : "Adjust & Confirm"}
                               </button>
                               <button
                                 type="button"
@@ -578,6 +626,7 @@ export function RecurringTab({
           <ConfirmRecurringDialog
             recurringId={confirmTarget.rule.id}
             occurrenceId={confirmTarget.occurrence.id}
+            flowType={confirmTarget.rule.type}
             name={confirmTarget.rule.name}
             merchant={confirmTarget.rule.merchant}
             periodMonth={confirmTarget.occurrence.period_month}
@@ -615,43 +664,50 @@ export function RecurringTab({
             {stats.activeCount}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {stats.fixedCount} fixed · {stats.variableCount} variable
+            {stats.incomeCount} income · {stats.expenseCount} expenses
           </div>
         </div>
 
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Est. Monthly Baseline
+            Monthly Recurring Income
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-emerald-600 dark:text-emerald-400">
+            +{formatRon(stats.monthlyIncomeEquivRon)}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {formatRon(stats.monthIncomeTotalRon)} in {month}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Monthly Recurring Expenses
           </div>
           <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100">
-            {formatRon(stats.monthlyEquivalentRon)}
+            -{formatRon(stats.monthlyExpenseEquivRon)}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Normalized across frequencies
+            {formatRon(stats.monthExpenseTotalRon)} in {month}
           </div>
         </div>
 
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Due in {month}
+            Net Recurring Baseline
           </div>
-          <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100">
-            {formatRon(stats.monthTotalRon)}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {stats.monthBilledCount} billed · {stats.monthSimulatedCount} simulated
-          </div>
-        </div>
-
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Variable Bills
-          </div>
-          <div className="mt-1.5 text-2xl font-bold text-amber-600 dark:text-amber-400">
-            {stats.variableCount}
+          <div
+            className={`mt-1.5 text-2xl font-bold ${
+              stats.netMonthlyEquivRon >= 0
+                ? "text-emerald-600 dark:text-emerald-400"
+                : "text-rose-600 dark:text-rose-400"
+            }`}
+          >
+            {stats.netMonthlyEquivRon >= 0 ? "+" : ""}
+            {formatRon(stats.netMonthlyEquivRon)}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Adjust &amp; confirm when billed
+            {stats.monthConfirmedCount} confirmed · {stats.monthSimulatedCount} simulated in {month}
           </div>
         </div>
       </div>
@@ -664,23 +720,62 @@ export function RecurringTab({
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search subscriptions, HOA, utilities, rent..."
+            placeholder="Search salary, freelance, rent, subscriptions, HOA..."
             className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 pl-9 pr-3 py-1.5 text-sm text-slate-900 dark:text-slate-100"
           />
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 p-0.5">
+            {(
+              [
+                { value: "all", label: "All" },
+                { value: "income", label: "Income" },
+                { value: "expense", label: "Expenses" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => {
+                  setFlowFilter(opt.value);
+                  setTypeFilter("all");
+                }}
+                className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                  flowFilter === opt.value
+                    ? "bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-400 shadow-xs"
+                    : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <select
             value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value as RecurringExpenseType | "all")}
+            onChange={(e) => setTypeFilter(e.target.value)}
             className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
           >
-            <option value="all">All types</option>
-            {RECURRING_TYPE_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
+            <option value="all">All subtypes</option>
+            {flowFilter !== "expense" && (
+              <optgroup label="Recurring Income">
+                {RECURRING_INCOME_TYPE_OPTIONS.map((opt) => (
+                  <option key={`income:${opt.value}`} value={`income:${opt.value}`}>
+                    {opt.label}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {flowFilter !== "income" && (
+              <optgroup label="Recurring Expenses">
+                {RECURRING_TYPE_OPTIONS.map((opt) => (
+                  <option key={`expense:${opt.value}`} value={`expense:${opt.value}`}>
+                    {opt.label}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
 
           <select
@@ -707,11 +802,20 @@ export function RecurringTab({
 
           <button
             type="button"
-            onClick={() => setCreating(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 transition"
+            onClick={() => setCreatingType("income")}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 transition"
           >
             <Plus className="h-4 w-4" />
-            Add Recurring Expense
+            Add Income
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setCreatingType("expense")}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 transition"
+          >
+            <Plus className="h-4 w-4" />
+            Add Expense
           </button>
         </div>
       </div>
@@ -722,28 +826,44 @@ export function RecurringTab({
           <Repeat className="h-8 w-8 mx-auto text-slate-400" />
           <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
             {recurringExpenses.length === 0
-              ? "No recurring expenses configured yet"
-              : "No recurring expenses match your filters"}
+              ? "No recurring income or expenses configured yet"
+              : "No recurring rules match your filters"}
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-            Add rent, subscriptions, HOA fees, utilities, taxes, or service charges. They will be
-            simulated month-by-month in Income &amp; Expenses until confirmed as billed.
+            Add salary, freelance retainers, rent, subscriptions, HOA fees, utilities, or taxes.
+            They will be simulated month-by-month in Income &amp; Expenses until confirmed.
           </p>
           {recurringExpenses.length === 0 && (
-            <button
-              type="button"
-              onClick={() => setCreating(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
-            >
-              <Plus className="h-4 w-4" />
-              Add First Recurring Expense
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => setCreatingType("income")}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                <Plus className="h-4 w-4" />
+                Add Recurring Income
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreatingType("expense")}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+              >
+                <Plus className="h-4 w-4" />
+                Add Recurring Expense
+              </button>
+            </div>
           )}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {visibleRules.map((rule) => {
             const monthOcc = rule.current_month_occurrence;
+            const isIncome = rule.type === "income";
+            const subtypeLabel = getRecurringSubtypeLabel(
+              rule.type,
+              rule.expense_type,
+              rule.income_type
+            );
             return (
               <div
                 key={rule.id}
@@ -770,8 +890,17 @@ export function RecurringTab({
                       >
                         {rule.name}
                       </a>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                          isIncome
+                            ? "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300"
+                            : "bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300"
+                        }`}
+                      >
+                        {isIncome ? "Income" : "Expense"}
+                      </span>
                       <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-                        {RECURRING_TYPE_LABELS[rule.expense_type]}
+                        {subtypeLabel}
                       </span>
                       {rule.is_variable ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
@@ -796,7 +925,14 @@ export function RecurringTab({
                   </div>
 
                   <div className="text-right shrink-0">
-                    <div className="text-base font-bold text-slate-900 dark:text-slate-100">
+                    <div
+                      className={`text-base font-bold ${
+                        isIncome
+                          ? "text-emerald-600 dark:text-emerald-400"
+                          : "text-slate-900 dark:text-slate-100"
+                      }`}
+                    >
+                      {isIncome ? "+" : ""}
                       {rule.amount.toFixed(2)} {rule.currency}
                     </div>
                     {rule.currency !== "RON" && (
@@ -837,7 +973,8 @@ export function RecurringTab({
                         {monthOcc.status === "billed" ? (
                           <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-300">
                             <Lock className="h-3 w-3" />
-                            Billed {monthOcc.effective_amount.toFixed(2)} {monthOcc.currency}
+                            {isIncome ? "Received" : "Billed"} {monthOcc.effective_amount.toFixed(2)}{" "}
+                            {monthOcc.currency}
                           </span>
                         ) : monthOcc.status === "skipped" ? (
                           <span className="font-medium text-slate-500 dark:text-slate-400">
@@ -875,7 +1012,7 @@ export function RecurringTab({
                           className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
                         >
                           <CheckCircle2 className="h-3 w-3" />
-                          Confirm &amp; Bill
+                          {isIncome ? "Confirm & Receive" : "Confirm & Bill"}
                         </button>
                       )}
                     </>
@@ -898,14 +1035,15 @@ export function RecurringTab({
                     }}
                     className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                   >
-                    View schedule ({rule.billed_count} billed · {rule.simulated_count} simulated) →
+                    View schedule ({rule.billed_count} {isIncome ? "received" : "billed"} ·{" "}
+                    {rule.simulated_count} simulated) →
                   </a>
 
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
                       onClick={() => setEditingRule(rule)}
-                      title="Edit recurring expense"
+                      title={isIncome ? "Edit recurring income" : "Edit recurring expense"}
                       className="rounded p-1.5 text-slate-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
                     >
                       <Pencil className="h-3.5 w-3.5" />
@@ -925,7 +1063,7 @@ export function RecurringTab({
                     <button
                       type="button"
                       onClick={() => handleDeleteRule(rule.id)}
-                      title="Delete recurring expense"
+                      title={isIncome ? "Delete recurring income" : "Delete recurring expense"}
                       className="rounded p-1.5 text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -938,14 +1076,15 @@ export function RecurringTab({
         </div>
       )}
 
-      {creating && (
+      {creatingType && (
         <RecurringFormModal
+          initialType={creatingType}
           defaultMonth={month}
           cards={cards}
           categories={categories}
-          onClose={() => setCreating(false)}
+          onClose={() => setCreatingType(null)}
           onSaved={() => {
-            setCreating(false);
+            setCreatingType(null);
             onChanged();
           }}
         />
@@ -969,6 +1108,7 @@ export function RecurringTab({
         <ConfirmRecurringDialog
           recurringId={confirmTarget.rule.id}
           occurrenceId={confirmTarget.occurrence.id}
+          flowType={confirmTarget.rule.type}
           name={confirmTarget.rule.name}
           merchant={confirmTarget.rule.merchant}
           periodMonth={confirmTarget.occurrence.period_month}

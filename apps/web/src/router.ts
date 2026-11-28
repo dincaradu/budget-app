@@ -31,7 +31,7 @@ export interface AppRoute {
 export const TAB_TITLES: Record<TabId, string> = {
   overview: "Charts & Reports",
   transactions: "Income & Expenses",
-  recurring: "Recurring Expenses",
+  recurring: "Recurring",
   cards: "Cards & Wallet",
   loans: "Loans",
   bank: "Bank Matching",
