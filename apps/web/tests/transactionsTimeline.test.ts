@@ -3,6 +3,7 @@ import {
   getDefaultTimelineRange,
   getMonthsDescending,
   groupTransactionsByMonth,
+  mergeTimelineRanges,
 } from "../src/components/TransactionsTab";
 import type { Transaction } from "../src/types";
 
@@ -93,5 +94,49 @@ describe("TransactionsTab timeline helpers", () => {
     expect(groups[2].transactions.map((t) => t.id)).toEqual(["tx_oct_1", "tx_oct_2"]);
     expect(groups[2].incomeRon).toBe(0);
     expect(groups[2].expenseRon).toBe(200);
+  });
+
+  test("mergeTimelineRanges extends forward when advancing month without resetting earlier loaded months", () => {
+    const current = getDefaultTimelineRange("2026-11"); // 2026-10 .. 2026-12
+    const nextRequired = getDefaultTimelineRange("2026-12"); // 2026-11 .. 2027-01
+    expect(mergeTimelineRanges(current, nextRequired)).toEqual({
+      fromMonth: "2026-10",
+      toMonth: "2027-01",
+      expandedDirection: "next",
+    });
+  });
+
+  test("mergeTimelineRanges extends backward when moving to an earlier month without resetting later loaded months", () => {
+    const current = getDefaultTimelineRange("2026-11"); // 2026-10 .. 2026-12
+    const prevRequired = getDefaultTimelineRange("2026-10"); // 2026-09 .. 2026-11
+    expect(mergeTimelineRanges(current, prevRequired)).toEqual({
+      fromMonth: "2026-09",
+      toMonth: "2026-12",
+      expandedDirection: "prev",
+    });
+  });
+
+  test("mergeTimelineRanges keeps range unchanged when the new month window is already loaded", () => {
+    const current = { fromMonth: "2026-09", toMonth: "2027-01" };
+    const required = getDefaultTimelineRange("2026-11"); // 2026-10 .. 2026-12
+    expect(mergeTimelineRanges(current, required)).toEqual({
+      fromMonth: "2026-09",
+      toMonth: "2027-01",
+      expandedDirection: null,
+    });
+  });
+
+  test("mergeTimelineRanges preserves already-loaded months when jumping across gaps and year boundaries", () => {
+    const current = { fromMonth: "2026-10", toMonth: "2026-12" };
+    expect(mergeTimelineRanges(current, getDefaultTimelineRange("2027-03"))).toEqual({
+      fromMonth: "2026-10",
+      toMonth: "2027-04",
+      expandedDirection: "next",
+    });
+    expect(mergeTimelineRanges(current, getDefaultTimelineRange("2026-01"))).toEqual({
+      fromMonth: "2025-12",
+      toMonth: "2026-12",
+      expandedDirection: "prev",
+    });
   });
 });

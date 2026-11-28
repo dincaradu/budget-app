@@ -30,12 +30,29 @@ export interface MonthlyTransactionGroup {
   expenseRon: number;
 }
 
+export interface TimelineRange {
+  fromMonth: string;
+  toMonth: string;
+}
+
 /** Returns the default 3-month timeline window (previous, selected, and following month). */
-export function getDefaultTimelineRange(month: string): { fromMonth: string; toMonth: string } {
+export function getDefaultTimelineRange(month: string): TimelineRange {
   return {
     fromMonth: shiftMonth(month, -1),
     toMonth: shiftMonth(month, 1),
   };
+}
+
+/** Merges a required timeline window into the current range without shrinking already-loaded months. */
+export function mergeTimelineRanges(
+  current: TimelineRange,
+  required: TimelineRange
+): TimelineRange & { expandedDirection: "next" | "prev" | null } {
+  const fromMonth = required.fromMonth < current.fromMonth ? required.fromMonth : current.fromMonth;
+  const toMonth = required.toMonth > current.toMonth ? required.toMonth : current.toMonth;
+  const expandedDirection =
+    toMonth > current.toMonth ? "next" : fromMonth < current.fromMonth ? "prev" : null;
+  return { fromMonth, toMonth, expandedDirection };
 }
 
 /** Returns every YYYY-MM month from `toMonth` down to `fromMonth` inclusive in descending order. */
@@ -143,15 +160,24 @@ export function TransactionsTab({
   const [loadingDirection, setLoadingDirection] = useState<"next" | "prev" | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const requestIdRef = useRef(0);
+  const loadedRangeRef = useRef<TimelineRange>({ fromMonth, toMonth });
+  const targetRangeRef = useRef<TimelineRange>({ fromMonth, toMonth });
+  const transactionsRef = useRef(transactions);
+  const prevMonthRef = useRef(month);
+
+  loadedRangeRef.current = { fromMonth, toMonth };
+  transactionsRef.current = transactions;
 
   useEffect(() => {
+    if (prevMonthRef.current === month) return;
+    prevMonthRef.current = month;
+
     const nextDefault = getDefaultTimelineRange(month);
-    requestIdRef.current += 1;
-    setFromMonth(nextDefault.fromMonth);
-    setToMonth(nextDefault.toMonth);
-    setRangeTransactions(null);
-    setLoadingDirection(null);
-    setLoadError(null);
+    const merged = mergeTimelineRanges(targetRangeRef.current, nextDefault);
+    if (merged.expandedDirection !== null) {
+      setRangeTransactions((prev) => prev ?? transactionsRef.current);
+      void fetchRange(merged.fromMonth, merged.toMonth, merged.expandedDirection);
+    }
   }, [month]);
 
   const isExpanded =
@@ -163,6 +189,7 @@ export function TransactionsTab({
     direction: "next" | "prev" | null
   ) {
     const requestId = ++requestIdRef.current;
+    targetRangeRef.current = { fromMonth: nextFrom, toMonth: nextTo };
     if (direction !== null) {
       setLoadingDirection(direction);
     }
@@ -175,6 +202,7 @@ export function TransactionsTab({
       setRangeTransactions(txs);
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
+      targetRangeRef.current = loadedRangeRef.current;
       setLoadError(err instanceof Error ? err.message : "Failed to load transactions");
     } finally {
       if (requestId === requestIdRef.current) {
@@ -194,6 +222,7 @@ export function TransactionsTab({
   function handleResetRange() {
     const nextDefault = getDefaultTimelineRange(month);
     requestIdRef.current += 1;
+    targetRangeRef.current = nextDefault;
     setFromMonth(nextDefault.fromMonth);
     setToMonth(nextDefault.toMonth);
     setRangeTransactions(null);
