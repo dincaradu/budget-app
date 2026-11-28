@@ -1,4 +1,4 @@
-import type { DbClient } from "../db";
+import { isBenefitCardType, type DbClient } from "../db";
 import { buildFxRateLookup, computeTotalRon, round2, type FxRateLookup } from "./currency";
 
 export type WalletCoverageStatus = "covered" | "partial" | "none";
@@ -72,7 +72,8 @@ export interface TimelineRowInput {
 }
 
 export interface DynamicTimelineRow extends Omit<TimelineRowInput, "raw_fee_amount"> {
-  balance_after_ron: number;
+  balance_after_ron: number | null;
+  card_balance_after_ron: number | null;
   wallet_coverage_status: WalletCoverageStatus | null;
   wallet_covered_amount: number | null;
   wallet_uncovered_amount: number | null;
@@ -242,7 +243,8 @@ export async function getWalletSummary(
 export function applyDynamicSimulationToTimeline(
   rows: TimelineRowInput[],
   walletSummary: WalletSummary,
-  fxLookup: FxRateLookup
+  fxLookup: FxRateLookup,
+  cardInitialBalances?: Map<string, number>
 ): DynamicTimelineRow[] {
   const sorted = [...rows].sort((a, b) => {
     if (a.date !== b.date) return a.date < b.date ? -1 : 1;
@@ -256,19 +258,42 @@ export function applyDynamicSimulationToTimeline(
     remainingWallet.set(h.currency, Math.max(0, round2(h.current_balance)));
   }
 
+  const benefitCardBalance = new Map<string, number>();
+  if (cardInitialBalances) {
+    for (const [cardId, initBal] of cardInitialBalances.entries()) {
+      benefitCardBalance.set(cardId, round2(Number(initBal) || 0));
+    }
+  }
+
   let runningBalanceRon = 0;
   const result: DynamicTimelineRow[] = [];
 
   for (const input of sorted) {
     const { raw_fee_amount, ...base } = input;
     const isPlanned = Boolean(base.is_planned);
+    const isBenefitCard = isBenefitCardType(base.card_type);
 
     if (!isPlanned) {
       const signed = base.type === "income" ? Number(base.total_ron) : -Number(base.total_ron);
-      runningBalanceRon = round2(runningBalanceRon + signed);
+      let balanceAfterRon: number | null = null;
+      let cardBalanceAfterRon: number | null = null;
+
+      if (isBenefitCard) {
+        if (base.card_id) {
+          const prev = benefitCardBalance.get(base.card_id) ?? 0;
+          const next = round2(prev + signed);
+          benefitCardBalance.set(base.card_id, next);
+          cardBalanceAfterRon = next;
+        }
+      } else {
+        runningBalanceRon = round2(runningBalanceRon + signed);
+        balanceAfterRon = runningBalanceRon;
+      }
+
       result.push({
         ...base,
-        balance_after_ron: runningBalanceRon,
+        balance_after_ron: balanceAfterRon,
+        card_balance_after_ron: cardBalanceAfterRon,
         wallet_coverage_status: null,
         wallet_covered_amount: null,
         wallet_uncovered_amount: null,
@@ -314,7 +339,20 @@ export function applyDynamicSimulationToTimeline(
     }
 
     const signed = base.type === "income" ? totalRon : -totalRon;
-    runningBalanceRon = round2(runningBalanceRon + signed);
+    let balanceAfterRon: number | null = null;
+    let cardBalanceAfterRon: number | null = null;
+
+    if (isBenefitCard) {
+      if (base.card_id) {
+        const prev = benefitCardBalance.get(base.card_id) ?? 0;
+        const next = round2(prev + signed);
+        benefitCardBalance.set(base.card_id, next);
+        cardBalanceAfterRon = next;
+      }
+    } else {
+      runningBalanceRon = round2(runningBalanceRon + signed);
+      balanceAfterRon = runningBalanceRon;
+    }
 
     result.push({
       ...base,
@@ -326,7 +364,8 @@ export function applyDynamicSimulationToTimeline(
       exchange_rate_date: rateInfo.rateDate,
       commission_ron: commissionRon,
       total_ron: totalRon,
-      balance_after_ron: runningBalanceRon,
+      balance_after_ron: balanceAfterRon,
+      card_balance_after_ron: cardBalanceAfterRon,
       wallet_coverage_status: walletCoverageStatus,
       wallet_covered_amount: walletCoveredAmount,
       wallet_uncovered_amount: walletUncoveredAmount,

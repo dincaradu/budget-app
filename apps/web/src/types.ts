@@ -51,6 +51,10 @@ export interface BnrSyncResult {
 
 export type CardType = "debit" | "credit" | "meal_ticket" | "vacation";
 
+export function isBenefitCardType(type: CardType | string | null | undefined): boolean {
+  return type === "meal_ticket" || type === "vacation";
+}
+
 export function formatCardType(type: CardType | string | null | undefined): string {
   switch (type) {
     case "debit":
@@ -199,7 +203,8 @@ export interface Transaction {
   exchange_rate_date?: string | null;
   commission_ron: number;
   total_ron: number;
-  balance_after_ron?: number;
+  balance_after_ron?: number | null;
+  card_balance_after_ron?: number | null;
   source: "manual" | "receipt" | "bank_import";
   reconciliation_status: "unmatched" | "matched";
   receipt_id: string | null;
@@ -539,6 +544,7 @@ export interface OverviewReport {
     creditBalanceRon: number;
     mealTicketBalanceRon?: number;
     vacationBalanceRon?: number;
+    benefitBalanceRon?: number;
   };
   walletSummary?: WalletSummary;
   loansSummary?: {

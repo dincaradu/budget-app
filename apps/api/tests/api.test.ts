@@ -1608,6 +1608,32 @@ describe("Budget API end-to-end flows", () => {
     expect(vacationRes.data.credit_limit_ron).toBeNull();
     expect(vacationRes.data.current_balance_ron).toBe(1450);
 
+    // Add a debit card and a liquid salary + expense to verify benefit cards don't shift liquid balances
+    const debitRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Main Debit",
+        cardType: "debit",
+        initialBalanceRon: 0,
+      }),
+    });
+    expect(debitRes.status).toBe(200);
+
+    await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-11-05",
+        description: "Monthly Salary",
+        categoryId: "cat_salary",
+        cardId: debitRes.data.id,
+        originalAmount: 5000,
+        originalCurrency: "RON",
+      }),
+    });
+
     // Spend on meal ticket card & top up vacation card
     const groceryRes = await req(app, "/api/transactions", {
       method: "POST",
@@ -1640,13 +1666,51 @@ describe("Budget API end-to-end flows", () => {
     });
     expect(voucherBonusRes.status).toBe(200);
 
-    // Check overview summary includes mealTicketBalanceRon & vacationBalanceRon
+    const rentRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-15",
+        description: "Rent",
+        categoryId: "cat_housing",
+        cardId: debitRes.data.id,
+        originalAmount: 2000,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(rentRes.status).toBe(200);
+
+    // Check overview summary: totalBalanceRon includes only liquid (debit+credit), while benefits are reported separately,
+    // and category spending still includes groceries paid with meal tickets
     const overview = await req(app, "/api/reports/overview?month=2026-11");
     expect(overview.status).toBe(200);
-    expect(overview.data.cardsSummary.cardCount).toBe(2);
+    expect(overview.data.cardsSummary.cardCount).toBe(3);
+    expect(overview.data.cardsSummary.debitBalanceRon).toBe(3000);
+    expect(overview.data.cardsSummary.totalBalanceRon).toBe(3000);
     expect(overview.data.cardsSummary.mealTicketBalanceRon).toBe(420);
     expect(overview.data.cardsSummary.vacationBalanceRon).toBe(2000);
-    expect(overview.data.cardsSummary.totalBalanceRon).toBe(2420);
+    expect(overview.data.cardsSummary.benefitBalanceRon).toBe(2420);
+    const groceriesCat = overview.data.categoryBreakdown.find(
+      (c: { id: string }) => c.id === "cat_groceries"
+    );
+    expect(groceriesCat?.spentRon).toBe(180);
+
+    // Check timeline running balances: liquid balance ignores benefit card transactions, while card_balance_after_ron tracks each benefit card
+    const txList = await req(app, "/api/transactions?month=2026-11");
+    expect(txList.status).toBe(200);
+    const salaryTx = txList.data.find((t: { description: string }) => t.description === "Monthly Salary");
+    const groceryTx = txList.data.find((t: { description: string }) => t.description === "Supermarket groceries");
+    const voucherTx = txList.data.find((t: { description: string }) => t.description === "Annual holiday voucher");
+    const rentTx = txList.data.find((t: { description: string }) => t.description === "Rent");
+    expect(salaryTx.balance_after_ron).toBe(5000);
+    expect(salaryTx.card_balance_after_ron).toBeNull();
+    expect(groceryTx.balance_after_ron).toBeNull();
+    expect(groceryTx.card_balance_after_ron).toBe(420);
+    expect(voucherTx.balance_after_ron).toBeNull();
+    expect(voucherTx.card_balance_after_ron).toBe(2000);
+    expect(rentTx.balance_after_ron).toBe(3000);
+    expect(rentTx.card_balance_after_ron).toBeNull();
 
     // Update card type via PATCH (e.g. credit card -> vacation clears credit_limit_ron)
     const creditRes = await req(app, "/api/cards", {

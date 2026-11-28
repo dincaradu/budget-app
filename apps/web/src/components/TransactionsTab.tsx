@@ -2,7 +2,7 @@ import { useState } from "react";
 import { CalendarClock, CheckCircle2, Clock, Lock, Pencil, Plus, Search, SkipForward, Trash2, Wallet } from "lucide-react";
 import { api, formatCurrency, formatRon } from "../api";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
-import type { Card, Category, FxRate, Loan, Transaction, WalletSummary } from "../types";
+import { isBenefitCardType, type Card, type Category, type FxRate, type Loan, type Transaction, type WalletSummary } from "../types";
 import { DelayLoanInstallmentDialog, PayLoanInstallmentDialog } from "./LoanModals";
 import { ConfirmRecurringDialog } from "./RecurringModals";
 import { TransactionModal } from "./TransactionModal";
@@ -74,6 +74,11 @@ export function TransactionsTab({
     await api.skipRecurringOccurrence(tx.recurring_expense_id, tx.recurring_occurrence_id);
     onChanged();
   }
+
+  const selectedFilterCard = cards.find((c) => c.id === filterCardId);
+  const filteringBenefitCard = Boolean(
+    selectedFilterCard && isBenefitCardType(selectedFilterCard.card_type)
+  );
 
   const visibleTransactions = transactions.filter((t) => {
     if (filterType !== "all" && t.type !== filterType) return false;
@@ -181,8 +186,15 @@ export function TransactionsTab({
                 </tr>
               ) : (
                 visibleTransactions.map((tx) => {
-                  const rawBalance = tx.balance_after_ron ?? 0;
-                  const balanceAfter = Math.abs(rawBalance) < 0.0001 ? 0 : rawBalance;
+                  const displayedBalanceRaw = filteringBenefitCard
+                    ? tx.card_balance_after_ron
+                    : tx.balance_after_ron;
+                  const hasDisplayedBalance =
+                    displayedBalanceRaw !== null && displayedBalanceRaw !== undefined;
+                  const balanceAfter =
+                    hasDisplayedBalance && Math.abs(displayedBalanceRaw) < 0.0001
+                      ? 0
+                      : (displayedBalanceRaw ?? 0);
                   const isPlanned = Boolean(tx.is_planned);
                   const isDelayed = tx.loan_installment_status === "delayed";
                   const isSimulatedRecurring = Boolean(isPlanned && tx.recurring_expense_id);
@@ -404,12 +416,18 @@ export function TransactionsTab({
                     </td>
                     <td
                       className={`px-4 py-3 text-right whitespace-nowrap font-semibold tabular-nums ${
-                        balanceAfter < 0
-                          ? "text-rose-600 dark:text-rose-400"
-                          : "text-slate-800 dark:text-slate-200"
+                        !hasDisplayedBalance
+                          ? "text-slate-400 dark:text-slate-500 font-normal"
+                          : balanceAfter < 0
+                            ? "text-rose-600 dark:text-rose-400"
+                            : "text-slate-800 dark:text-slate-200"
                       }`}
                     >
-                      {formatRon(balanceAfter)}
+                      {hasDisplayedBalance ? (
+                        formatRon(balanceAfter)
+                      ) : (
+                        <span title="Benefit card — excluded from liquid balance">—</span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-center">
                       {isSimulatedRecurring ? (

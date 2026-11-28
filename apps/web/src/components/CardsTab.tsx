@@ -15,6 +15,7 @@ import {
 import { api, formatCurrency, formatRon } from "../api";
 import {
   formatCardType,
+  isBenefitCardType,
   type Card,
   type CardTransfer,
   type CardType,
@@ -681,14 +682,15 @@ export function CardsTab({
   const mealTicketCards = cards.filter((c) => c.card_type === "meal_ticket");
   const vacationCards = cards.filter((c) => c.card_type === "vacation");
   const benefitCards = [...mealTicketCards, ...vacationCards];
-  const totalCardBalance = cards.reduce((s, c) => s + c.current_balance_ron, 0);
+  const liquidCards = cards.filter((c) => !isBenefitCardType(c.card_type));
   const debitBalance = debitCards.reduce((s, c) => s + c.current_balance_ron, 0);
   const creditBalance = creditCards.reduce((s, c) => s + c.current_balance_ron, 0);
+  const liquidCardBalance = debitBalance + creditBalance;
   const mealTicketBalance = mealTicketCards.reduce((s, c) => s + c.current_balance_ron, 0);
   const vacationBalance = vacationCards.reduce((s, c) => s + c.current_balance_ron, 0);
   const benefitBalance = mealTicketBalance + vacationBalance;
   const walletTotalRon = wallet?.totalBalanceRon ?? 0;
-  const totalLiquidityRon = totalCardBalance + walletTotalRon;
+  const totalLiquidityRon = liquidCardBalance + walletTotalRon;
   const holdings = wallet?.holdings ?? [];
 
   return (
@@ -714,8 +716,13 @@ export function CardsTab({
             {formatRon(totalLiquidityRon)}
           </div>
           <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            {cards.length} cards · {holdings.length} wallet currencies
+            {liquidCards.length} liquid cards · {holdings.length} wallet currencies
           </div>
+          {benefitCards.length > 0 && (
+            <div className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-400">
+              + {formatRon(benefitBalance)} in benefits
+            </div>
+          )}
         </div>
 
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">

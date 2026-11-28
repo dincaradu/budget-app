@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { formatCurrency, formatRon } from "../api";
 import { isPlainLeftClick, type TabId } from "../router";
-import { formatCardType, type Card, type Loan, type OverviewReport, type WalletSummary } from "../types";
+import { formatCardType, isBenefitCardType, type Card, type Loan, type OverviewReport, type WalletSummary } from "../types";
 import {
   CategoryDonutChart,
   DailySpendingTrendChart,
@@ -120,14 +120,25 @@ export function OverviewTab({
       </div>
 
       {/* Cards & Balances Strip */}
-      {cards.length > 0 && (
+      {cards.length > 0 && (() => {
+        const liquidCardsBalance = cards
+          .filter((c) => !isBenefitCardType(c.card_type))
+          .reduce((s, c) => s + c.current_balance_ron, 0);
+        const benefitCards = cards.filter((c) => isBenefitCardType(c.card_type));
+        const benefitCardsBalance = benefitCards.reduce((s, c) => s + c.current_balance_ron, 0);
+        return (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <CreditCard className="h-4 w-4 text-indigo-500 dark:text-indigo-400" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Cards & Balances ({formatRon(cards.reduce((s, c) => s + c.current_balance_ron, 0))})
+                Cards & Balances ({formatRon(liquidCardsBalance)})
               </h3>
+              {benefitCards.length > 0 && (
+                <span className="rounded-full bg-amber-50 dark:bg-amber-950/60 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  + {formatRon(benefitCardsBalance)} benefits
+                </span>
+              )}
             </div>
             <a
               href={hrefForTab("cards")}
@@ -174,7 +185,8 @@ export function OverviewTab({
             ))}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Cash Wallet Strip */}
       {effectiveWallet && effectiveWallet.holdings.length > 0 && (

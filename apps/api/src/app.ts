@@ -889,8 +889,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
     const walletSummary =
       providedWalletSummary ?? (await getWalletSummary(db, fxLookup));
 
-    const realRows = await db.queryAll<TimelineRowInput>(
-      `SELECT t.id,
+    const [benefitCards, realRows] = await Promise.all([
+      db.queryAll<{ id: string; initial_balance_ron: number }>(
+        "SELECT id, initial_balance_ron FROM cards WHERE card_type IN ('meal_ticket', 'vacation')"
+      ),
+      db.queryAll<TimelineRowInput>(
+        `SELECT t.id,
               t.type,
               t.date,
               t.description,
@@ -939,11 +943,22 @@ export function createApp(db: DbClient, options?: AppOptions) {
        LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
        LEFT JOIN categories c ON c.id = t.category_id
        LEFT JOIN cards card ON card.id = t.card_id`
-    );
+      ),
+    ]);
+
+    const benefitCardInitialBalances = new Map<string, number>();
+    for (const bc of benefitCards) {
+      benefitCardInitialBalances.set(bc.id, Number(bc.initial_balance_ron) || 0);
+    }
 
     if (!includePlanned) {
       return {
-        rows: applyDynamicSimulationToTimeline(realRows, walletSummary, fxLookup),
+        rows: applyDynamicSimulationToTimeline(
+          realRows,
+          walletSummary,
+          fxLookup,
+          benefitCardInitialBalances
+        ),
         fxLookup,
         walletSummary,
       };
@@ -1057,7 +1072,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
     const rows = applyDynamicSimulationToTimeline(
       [...realRows, ...loanRows, ...recurringRows],
       walletSummary,
-      fxLookup
+      fxLookup,
+      benefitCardInitialBalances
     );
     return { rows, fxLookup, walletSummary };
   }
@@ -4902,31 +4918,36 @@ export function createApp(db: DbClient, options?: AppOptions) {
          ) eout ON eout.card_id = c.id`
       );
 
+      const debitBalanceRon = round2(
+        cardBalances
+          .filter((c) => c.card_type === "debit")
+          .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
+      );
+      const creditBalanceRon = round2(
+        cardBalances
+          .filter((c) => c.card_type === "credit")
+          .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
+      );
+      const mealTicketBalanceRon = round2(
+        cardBalances
+          .filter((c) => c.card_type === "meal_ticket")
+          .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
+      );
+      const vacationBalanceRon = round2(
+        cardBalances
+          .filter((c) => c.card_type === "vacation")
+          .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
+      );
+      const benefitBalanceRon = round2(mealTicketBalanceRon + vacationBalanceRon);
+
       const cardsSummary = {
         cardCount: cardBalances.length,
-        totalBalanceRon: round2(
-          cardBalances.reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
-        ),
-        debitBalanceRon: round2(
-          cardBalances
-            .filter((c) => c.card_type === "debit")
-            .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
-        ),
-        creditBalanceRon: round2(
-          cardBalances
-            .filter((c) => c.card_type === "credit")
-            .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
-        ),
-        mealTicketBalanceRon: round2(
-          cardBalances
-            .filter((c) => c.card_type === "meal_ticket")
-            .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
-        ),
-        vacationBalanceRon: round2(
-          cardBalances
-            .filter((c) => c.card_type === "vacation")
-            .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
-        ),
+        totalBalanceRon: round2(debitBalanceRon + creditBalanceRon),
+        debitBalanceRon,
+        creditBalanceRon,
+        mealTicketBalanceRon,
+        vacationBalanceRon,
+        benefitBalanceRon,
       };
 
       return {

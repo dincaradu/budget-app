@@ -31,6 +31,10 @@ export interface FxRateRow {
 
 export type CardType = "debit" | "credit" | "meal_ticket" | "vacation";
 
+export function isBenefitCardType(type: CardType | string | null | undefined): boolean {
+  return type === "meal_ticket" || type === "vacation";
+}
+
 export interface CardRow {
   id: string;
   name: string;
