@@ -1,7 +1,7 @@
 import { cors } from "@elysiajs/cors";
 import { Elysia, t } from "elysia";
 import type { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { createDatabase, newId } from "./db";
 import { computeTotalRon, normalizeToRon, round2, round4 } from "./services/currency";
@@ -16,6 +16,7 @@ import { parseReceiptWithAi } from "./services/receiptAi";
 
 export interface AppOptions {
   uploadsDir?: string;
+  statementsDir?: string;
 }
 
 const TRANSACTION_LEDGER_CTE = `
@@ -33,15 +34,89 @@ const TRANSACTION_LEDGER_CTE = `
   )
 `;
 
+const CARDS_ENRICHED_SELECT = `
+  SELECT c.*,
+         COALESCE(tx.income_ron, 0) as income_ron,
+         COALESCE(tx.expenses_ron, 0) as expenses_ron,
+         COALESCE(tx.tx_count, 0) as tx_count,
+         COALESCE(tin.transfers_in_ron, 0) as transfers_in_ron,
+         COALESCE(tout.transfers_out_ron, 0) as transfers_out_ron,
+         COALESCE(bi.statement_count, 0) as statement_count,
+         ROUND(
+           c.initial_balance_ron
+           + COALESCE(tx.income_ron, 0)
+           - COALESCE(tx.expenses_ron, 0)
+           + COALESCE(tin.transfers_in_ron, 0)
+           - COALESCE(tout.transfers_out_ron, 0),
+           2
+         ) as current_balance_ron
+  FROM cards c
+  LEFT JOIN (
+    SELECT card_id,
+           ROUND(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END), 2) as income_ron,
+           ROUND(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END), 2) as expenses_ron,
+           COUNT(*) as tx_count
+    FROM transactions
+    WHERE card_id IS NOT NULL
+    GROUP BY card_id
+  ) tx ON tx.card_id = c.id
+  LEFT JOIN (
+    SELECT to_card_id as card_id,
+           ROUND(SUM(amount_ron), 2) as transfers_in_ron
+    FROM card_transfers
+    WHERE to_card_id IS NOT NULL
+    GROUP BY to_card_id
+  ) tin ON tin.card_id = c.id
+  LEFT JOIN (
+    SELECT from_card_id as card_id,
+           ROUND(SUM(amount_ron + fee_ron), 2) as transfers_out_ron
+    FROM card_transfers
+    WHERE from_card_id IS NOT NULL
+    GROUP BY from_card_id
+  ) tout ON tout.card_id = c.id
+  LEFT JOIN (
+    SELECT card_id, COUNT(*) as statement_count
+    FROM bank_imports
+    WHERE card_id IS NOT NULL
+    GROUP BY card_id
+  ) bi ON bi.card_id = c.id
+`;
+
+const BANK_IMPORTS_ENRICHED_SELECT = `
+  SELECT bi.*,
+         c.name as card_name,
+         c.card_type as card_type,
+         c.color as card_color,
+         c.last4 as card_last4,
+         COALESCE(be.total_entries, 0) as total_entries,
+         COALESCE(be.matched_count, 0) as matched_count,
+         COALESCE(be.unmatched_count, 0) as unmatched_count,
+         COALESCE(be.ignored_count, 0) as ignored_count,
+         CASE WHEN TRIM(bi.stored_filename) != '' THEN 1 ELSE 0 END as has_file
+  FROM bank_imports bi
+  LEFT JOIN cards c ON c.id = bi.card_id
+  LEFT JOIN (
+    SELECT import_id,
+           COUNT(*) as total_entries,
+           SUM(CASE WHEN status = 'matched' THEN 1 ELSE 0 END) as matched_count,
+           SUM(CASE WHEN status = 'unmatched' THEN 1 ELSE 0 END) as unmatched_count,
+           SUM(CASE WHEN status = 'ignored' THEN 1 ELSE 0 END) as ignored_count
+    FROM bank_entries
+    GROUP BY import_id
+  ) be ON be.import_id = bi.id
+`;
+
 function hashBankEntry(
   bookingDate: string,
   direction: string,
   settledRon: number,
   description: string,
-  occurrenceIndex: number
+  occurrenceIndex: number,
+  cardId: string | null = null
 ): string {
   const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(`${bookingDate}|${direction}|${settledRon.toFixed(2)}|${description}|${occurrenceIndex}`);
+  const cardPart = cardId ? `${cardId}|` : "";
+  hasher.update(`${cardPart}${bookingDate}|${direction}|${settledRon.toFixed(2)}|${description}|${occurrenceIndex}`);
   return hasher.digest("hex");
 }
 
@@ -82,7 +157,53 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
   const db = dbInstance ?? createDatabase();
   const uploadsDir =
     options?.uploadsDir ?? resolve(import.meta.dir, "../uploads/receipts");
+  const statementsDir =
+    options?.statementsDir ??
+    (options?.uploadsDir
+      ? join(options.uploadsDir, "statements")
+      : resolve(import.meta.dir, "../uploads/statements"));
   mkdirSync(uploadsDir, { recursive: true });
+  mkdirSync(statementsDir, { recursive: true });
+
+  function normalizeCardId(cardId?: string | null): string | null {
+    if (!cardId) return null;
+    const trimmed = cardId.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+
+  function cardExists(cardId: string): boolean {
+    return Boolean(db.query("SELECT 1 FROM cards WHERE id = ?").get(cardId));
+  }
+
+  function getCardById(id: string) {
+    return db.query(`${CARDS_ENRICHED_SELECT} WHERE c.id = ?`).get(id);
+  }
+
+  function getBankImportById(id: string) {
+    const row = db
+      .query<Record<string, unknown>, [string]>(`${BANK_IMPORTS_ENRICHED_SELECT} WHERE bi.id = ?`)
+      .get(id);
+    if (!row) return null;
+    return { ...row, has_file: Boolean(row.has_file) };
+  }
+
+  function getTransferById(id: string) {
+    return db
+      .query(
+        `SELECT ct.*,
+                COALESCE(fc.name, ct.from_card_name) as from_card_name,
+                fc.card_type as from_card_type,
+                fc.color as from_card_color,
+                COALESCE(tc.name, ct.to_card_name) as to_card_name,
+                tc.card_type as to_card_type,
+                tc.color as to_card_color
+         FROM card_transfers ct
+         LEFT JOIN cards fc ON fc.id = ct.from_card_id
+         LEFT JOIN cards tc ON tc.id = ct.to_card_id
+         WHERE ct.id = ?`
+      )
+      .get(id);
+  }
 
   function getTransactionById(id: string) {
     return db
@@ -91,12 +212,112 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
          SELECT t.*,
                 c.name as category_name,
                 c.color as category_color,
+                card.name as card_name,
+                card.card_type as card_type,
+                card.color as card_color,
+                card.last4 as card_last4,
                 (SELECT COUNT(*) FROM receipt_items ri WHERE ri.receipt_id = t.receipt_id) as receipt_item_count
          FROM ledger t
          LEFT JOIN categories c ON c.id = t.category_id
+         LEFT JOIN cards card ON card.id = t.card_id
          WHERE t.id = ?`
       )
       .get(id);
+  }
+
+  async function processBankStatementImport(params: {
+    rawBytes: Uint8Array;
+    csvText: string;
+    filename: string;
+    bankName: string;
+    mimeType: string;
+    cardId: string | null;
+    delimiter?: string;
+    mapping?: Partial<ColumnMapping>;
+  }) {
+    const parsed = parseCsvText(params.csvText, params.delimiter);
+    const normalized = normalizeBankRows(parsed, params.mapping);
+    const importId = newId("imp");
+    const now = new Date().toISOString();
+    const safeOrigName = basename(params.filename || "statement.csv") || "statement.csv";
+    const ext =
+      (safeOrigName.split(".").pop() || "csv").replace(/[^a-z0-9]/gi, "").slice(0, 8) || "csv";
+    const storedFilename = `${importId}.${ext}`;
+    const diskPath = join(statementsDir, storedFilename);
+    await Bun.write(diskPath, params.rawBytes);
+
+    db.prepare(
+      `INSERT INTO bank_imports (
+        id, filename, bank_name, row_count, imported_at,
+        card_id, stored_filename, mime_type, file_size
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      importId,
+      safeOrigName,
+      params.bankName || "Bank CSV",
+      normalized.length,
+      now,
+      params.cardId,
+      storedFilename,
+      params.mimeType || "text/csv",
+      params.rawBytes.byteLength
+    );
+
+    const insertEntry = db.prepare(
+      `INSERT OR IGNORE INTO bank_entries (
+        id, import_id, booking_date, description, direction, settled_ron,
+        original_amount, original_currency, fee_ron, is_fee_entry,
+        entry_hash, status, matched_transaction_id, raw_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unmatched', NULL, ?, ?)`
+    );
+
+    // Track occurrences within the same statement so two identical coffees on the same day aren't dropped
+    const seenInBatch = new Map<string, number>();
+    let insertedCount = 0;
+    let duplicateCount = 0;
+
+    for (const row of normalized) {
+      const baseKey = `${row.bookingDate}|${row.direction}|${row.settledRon.toFixed(2)}|${row.description}`;
+      const occ = (seenInBatch.get(baseKey) ?? 0) + 1;
+      seenInBatch.set(baseKey, occ);
+
+      const hash = hashBankEntry(
+        row.bookingDate,
+        row.direction,
+        row.settledRon,
+        row.description,
+        occ,
+        params.cardId
+      );
+      const result = insertEntry.run(
+        newId("be"),
+        importId,
+        row.bookingDate,
+        row.description,
+        row.direction,
+        row.settledRon,
+        row.originalAmount,
+        row.originalCurrency,
+        row.feeRon,
+        row.isFeeEntry ? 1 : 0,
+        hash,
+        JSON.stringify(row.raw),
+        now
+      );
+      if (result.changes > 0) insertedCount++;
+      else duplicateCount++;
+    }
+
+    return {
+      importId,
+      filename: safeOrigName,
+      storedFilename,
+      fileSize: params.rawBytes.byteLength,
+      cardId: params.cardId,
+      totalParsed: normalized.length,
+      insertedCount,
+      duplicateCount,
+    };
   }
 
   return new Elysia()
@@ -236,6 +457,254 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
       }
     )
 
+    // ---------------- Cards & Transfers ----------------
+    .get("/api/cards", () => {
+      return db
+        .query(`${CARDS_ENRICHED_SELECT} ORDER BY c.card_type ASC, c.name ASC`)
+        .all();
+    })
+    .post(
+      "/api/cards",
+      ({ body, set }) => {
+        const name = body.name.trim();
+        if (!name) {
+          set.status = 400;
+          return { error: "Card name cannot be empty" };
+        }
+        const id = newId("card");
+        const now = new Date().toISOString();
+        const last4 = (body.last4 ?? "").replace(/[^a-zA-Z0-9]/g, "").slice(-4);
+        const currency = (body.currency ?? "RON").trim().toUpperCase() || "RON";
+        const initialBalanceRon = round2(body.initialBalanceRon ?? 0);
+        const creditLimitRon =
+          body.creditLimitRon !== undefined && body.creditLimitRon !== null
+            ? round2(body.creditLimitRon)
+            : null;
+        const color = (body.color ?? (body.cardType === "credit" ? "#ec4899" : "#6366f1")).trim();
+
+        db.prepare(
+          `INSERT INTO cards (
+            id, name, card_type, bank_name, last4, currency,
+            initial_balance_ron, credit_limit_ron, color, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          id,
+          name,
+          body.cardType,
+          (body.bankName ?? "").trim(),
+          last4,
+          currency,
+          initialBalanceRon,
+          creditLimitRon,
+          color,
+          now,
+          now
+        );
+
+        return getCardById(id);
+      },
+      {
+        body: t.Object({
+          name: t.String({ minLength: 1 }),
+          cardType: t.Union([t.Literal("debit"), t.Literal("credit")]),
+          bankName: t.Optional(t.String()),
+          last4: t.Optional(t.String()),
+          currency: t.Optional(t.String()),
+          initialBalanceRon: t.Optional(t.Number()),
+          creditLimitRon: t.Optional(t.Nullable(t.Number({ minimum: 0 }))),
+          color: t.Optional(t.String({ minLength: 3 })),
+        }),
+      }
+    )
+    .patch(
+      "/api/cards/:id",
+      ({ params, body, set }) => {
+        const existing = db
+          .query<{
+            id: string;
+            name: string;
+            card_type: "debit" | "credit";
+            bank_name: string;
+            last4: string;
+            currency: string;
+            initial_balance_ron: number;
+            credit_limit_ron: number | null;
+            color: string;
+          }, [string]>("SELECT * FROM cards WHERE id = ?")
+          .get(params.id);
+
+        if (!existing) {
+          set.status = 404;
+          return { error: "Card not found" };
+        }
+        if (body.name !== undefined && body.name.trim().length === 0) {
+          set.status = 400;
+          return { error: "Card name cannot be empty" };
+        }
+
+        const now = new Date().toISOString();
+        const nextName = body.name?.trim() ?? existing.name;
+        const nextType = body.cardType ?? existing.card_type;
+        const nextBank = body.bankName !== undefined ? body.bankName.trim() : existing.bank_name;
+        const nextLast4 =
+          body.last4 !== undefined
+            ? body.last4.replace(/[^a-zA-Z0-9]/g, "").slice(-4)
+            : existing.last4;
+        const nextCurrency =
+          body.currency !== undefined
+            ? body.currency.trim().toUpperCase() || "RON"
+            : existing.currency;
+        const nextInitialBalance =
+          body.initialBalanceRon !== undefined
+            ? round2(body.initialBalanceRon)
+            : existing.initial_balance_ron;
+        const nextCreditLimit =
+          body.creditLimitRon !== undefined
+            ? body.creditLimitRon === null
+              ? null
+              : round2(body.creditLimitRon)
+            : existing.credit_limit_ron;
+        const nextColor = body.color?.trim() ?? existing.color;
+
+        db.prepare(
+          `UPDATE cards SET
+            name = ?, card_type = ?, bank_name = ?, last4 = ?, currency = ?,
+            initial_balance_ron = ?, credit_limit_ron = ?, color = ?, updated_at = ?
+           WHERE id = ?`
+        ).run(
+          nextName,
+          nextType,
+          nextBank,
+          nextLast4,
+          nextCurrency,
+          nextInitialBalance,
+          nextCreditLimit,
+          nextColor,
+          now,
+          params.id
+        );
+
+        return getCardById(params.id);
+      },
+      {
+        body: t.Object({
+          name: t.Optional(t.String({ minLength: 1 })),
+          cardType: t.Optional(t.Union([t.Literal("debit"), t.Literal("credit")])),
+          bankName: t.Optional(t.String()),
+          last4: t.Optional(t.String()),
+          currency: t.Optional(t.String()),
+          initialBalanceRon: t.Optional(t.Number()),
+          creditLimitRon: t.Optional(t.Nullable(t.Number({ minimum: 0 }))),
+          color: t.Optional(t.String({ minLength: 3 })),
+        }),
+      }
+    )
+    .delete("/api/cards/:id", ({ params }) => {
+      db.prepare("DELETE FROM cards WHERE id = ?").run(params.id);
+      return { deleted: true };
+    })
+    .get("/api/card-transfers", ({ query }) => {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (query.cardId) {
+        clauses.push("(ct.from_card_id = ? OR ct.to_card_id = ?)");
+        params.push(query.cardId, query.cardId);
+      }
+      if (query.month) {
+        clauses.push("ct.date LIKE ?");
+        params.push(`${query.month}%`);
+      }
+      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      return db
+        .query(
+          `SELECT ct.*,
+                  COALESCE(fc.name, ct.from_card_name) as from_card_name,
+                  fc.card_type as from_card_type,
+                  fc.color as from_card_color,
+                  COALESCE(tc.name, ct.to_card_name) as to_card_name,
+                  tc.card_type as to_card_type,
+                  tc.color as to_card_color
+           FROM card_transfers ct
+           LEFT JOIN cards fc ON fc.id = ct.from_card_id
+           LEFT JOIN cards tc ON tc.id = ct.to_card_id
+           ${where}
+           ORDER BY ct.date DESC, ct.created_at DESC, ct.id DESC`
+        )
+        .all(...params);
+    })
+    .post(
+      "/api/card-transfers",
+      ({ body, set }) => {
+        if (body.fromCardId === body.toCardId) {
+          set.status = 400;
+          return { error: "Source and destination cards must be different" };
+        }
+
+        const fromCard = db
+          .query<{ id: string; name: string }, [string]>("SELECT id, name FROM cards WHERE id = ?")
+          .get(body.fromCardId);
+        if (!fromCard) {
+          set.status = 404;
+          return { error: "Source card not found" };
+        }
+
+        const toCard = db
+          .query<{ id: string; name: string }, [string]>("SELECT id, name FROM cards WHERE id = ?")
+          .get(body.toCardId);
+        if (!toCard) {
+          set.status = 404;
+          return { error: "Destination card not found" };
+        }
+
+        const id = newId("trf");
+        const now = new Date().toISOString();
+        const amountRon = round2(body.amountRon);
+        const feeRon = round2(body.feeRon ?? 0);
+        const description =
+          (body.description ?? "").trim() || `Transfer: ${fromCard.name} -> ${toCard.name}`;
+
+        db.prepare(
+          `INSERT INTO card_transfers (
+            id, from_card_id, to_card_id, from_card_name, to_card_name,
+            date, amount_ron, fee_ron, description, notes, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          id,
+          fromCard.id,
+          toCard.id,
+          fromCard.name,
+          toCard.name,
+          body.date,
+          amountRon,
+          feeRon,
+          description,
+          (body.notes ?? "").trim(),
+          now
+        );
+
+        return {
+          transfer: getTransferById(id),
+          fromCard: getCardById(fromCard.id),
+          toCard: getCardById(toCard.id),
+        };
+      },
+      {
+        body: t.Object({
+          fromCardId: t.String({ minLength: 1 }),
+          toCardId: t.String({ minLength: 1 }),
+          date: t.String({ minLength: 8 }),
+          amountRon: t.Number({ minimum: 0.01 }),
+          feeRon: t.Optional(t.Number({ minimum: 0 })),
+          description: t.Optional(t.String()),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .delete("/api/card-transfers/:id", ({ params }) => {
+      db.prepare("DELETE FROM card_transfers WHERE id = ?").run(params.id);
+      return { deleted: true };
+    })
+
     // ---------------- Transactions ----------------
     .get("/api/transactions", ({ query }) => {
       const clauses: string[] = [];
@@ -253,14 +722,24 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
         clauses.push("t.category_id = ?");
         params.push(query.categoryId);
       }
+      if (query.cardId) {
+        if (query.cardId === "unassigned") {
+          clauses.push("t.card_id IS NULL");
+        } else {
+          clauses.push("t.card_id = ?");
+          params.push(query.cardId);
+        }
+      }
       if (query.status && (query.status === "matched" || query.status === "unmatched")) {
         clauses.push("t.reconciliation_status = ?");
         params.push(query.status);
       }
       if (query.search) {
-        clauses.push("(LOWER(t.description) LIKE ? OR LOWER(t.merchant) LIKE ? OR LOWER(t.notes) LIKE ?)");
+        clauses.push(
+          "(LOWER(t.description) LIKE ? OR LOWER(t.merchant) LIKE ? OR LOWER(t.notes) LIKE ? OR LOWER(COALESCE(card.name, '')) LIKE ?)"
+        );
         const needle = `%${query.search.toLowerCase()}%`;
-        params.push(needle, needle, needle);
+        params.push(needle, needle, needle, needle);
       }
 
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
@@ -270,9 +749,14 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
            SELECT t.*,
                   c.name as category_name,
                   c.color as category_color,
+                  card.name as card_name,
+                  card.card_type as card_type,
+                  card.color as card_color,
+                  card.last4 as card_last4,
                   (SELECT COUNT(*) FROM receipt_items ri WHERE ri.receipt_id = t.receipt_id) as receipt_item_count
            FROM ledger t
            LEFT JOIN categories c ON c.id = t.category_id
+           LEFT JOIN cards card ON card.id = t.card_id
            ${where}
            ORDER BY t.date DESC, t.created_at DESC, t.id DESC`
         )
@@ -280,7 +764,13 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
     })
     .post(
       "/api/transactions",
-      ({ body }) => {
+      ({ body, set }) => {
+        const cardId = normalizeCardId(body.cardId);
+        if (cardId && !cardExists(cardId)) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+
         const id = newId("tx");
         const now = new Date().toISOString();
         const currency = (body.originalCurrency ?? "RON").trim().toUpperCase();
@@ -296,11 +786,11 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
 
         db.prepare(
           `INSERT INTO transactions (
-            id, type, date, description, merchant, category_id,
+            id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, notes, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unmatched', NULL, NULL, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unmatched', NULL, NULL, ?, ?, ?)`
         ).run(
           id,
           body.type,
@@ -308,6 +798,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           body.description.trim(),
           (body.merchant ?? "").trim(),
           body.categoryId ?? null,
+          cardId,
           round2(Math.abs(body.originalAmount)),
           currency,
           amountRon,
@@ -329,6 +820,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           description: t.String({ minLength: 1 }),
           merchant: t.Optional(t.String()),
           categoryId: t.Optional(t.Nullable(t.String())),
+          cardId: t.Optional(t.Nullable(t.String())),
           originalAmount: t.Number({ minimum: 0.01 }),
           originalCurrency: t.Optional(t.String()),
           amountRon: t.Optional(t.Number({ minimum: 0 })),
@@ -350,6 +842,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
             description: string;
             merchant: string;
             category_id: string | null;
+            card_id: string | null;
             original_amount: number;
             original_currency: string;
             amount_ron: number;
@@ -367,6 +860,13 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
         if (body.description !== undefined && body.description.trim().length === 0) {
           set.status = 400;
           return { error: "Description cannot be empty" };
+        }
+
+        const nextCardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : existing.card_id;
+        if (nextCardId && !cardExists(nextCardId)) {
+          set.status = 400;
+          return { error: "Card not found" };
         }
 
         const nextType = body.type ?? existing.type;
@@ -409,7 +909,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
 
         db.prepare(
           `UPDATE transactions SET
-            type = ?, date = ?, description = ?, merchant = ?, category_id = ?,
+            type = ?, date = ?, description = ?, merchant = ?, category_id = ?, card_id = ?,
             original_amount = ?, original_currency = ?, amount_ron = ?, exchange_rate = ?,
             commission_ron = ?, total_ron = ?, notes = ?, updated_at = ?
            WHERE id = ?`
@@ -419,6 +919,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           body.description?.trim() ?? existing.description,
           body.merchant?.trim() ?? existing.merchant,
           body.categoryId !== undefined ? body.categoryId : existing.category_id,
+          nextCardId,
           nextOriginalAmount,
           nextCurrency,
           amountRon,
@@ -439,6 +940,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           description: t.Optional(t.String({ minLength: 1 })),
           merchant: t.Optional(t.String()),
           categoryId: t.Optional(t.Nullable(t.String())),
+          cardId: t.Optional(t.Nullable(t.String())),
           originalAmount: t.Optional(t.Number({ minimum: 0.01 })),
           originalCurrency: t.Optional(t.String()),
           amountRon: t.Optional(t.Number({ minimum: 0 })),
@@ -482,92 +984,215 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
     )
     .post(
       "/api/bank/import",
-      ({ body }) => {
-        const parsed = parseCsvText(body.csvText, body.delimiter);
-        const normalized = normalizeBankRows(parsed, body.mapping as Partial<ColumnMapping>);
-        const importId = newId("imp");
-        const now = new Date().toISOString();
-
-        db.prepare(
-          "INSERT INTO bank_imports (id, filename, bank_name, row_count, imported_at) VALUES (?, ?, ?, ?, ?)"
-        ).run(importId, body.filename || "statement.csv", body.bankName || "Bank CSV", normalized.length, now);
-
-        const insertEntry = db.prepare(
-          `INSERT OR IGNORE INTO bank_entries (
-            id, import_id, booking_date, description, direction, settled_ron,
-            original_amount, original_currency, fee_ron, is_fee_entry,
-            entry_hash, status, matched_transaction_id, raw_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unmatched', NULL, ?, ?)`
-        );
-
-        // Track occurrences within the same statement so two identical coffees on the same day aren't dropped
-        const seenInBatch = new Map<string, number>();
-        let insertedCount = 0;
-        let duplicateCount = 0;
-
-        for (const row of normalized) {
-          const baseKey = `${row.bookingDate}|${row.direction}|${row.settledRon.toFixed(2)}|${row.description}`;
-          const occ = (seenInBatch.get(baseKey) ?? 0) + 1;
-          seenInBatch.set(baseKey, occ);
-
-          const hash = hashBankEntry(row.bookingDate, row.direction, row.settledRon, row.description, occ);
-          const result = insertEntry.run(
-            newId("be"),
-            importId,
-            row.bookingDate,
-            row.description,
-            row.direction,
-            row.settledRon,
-            row.originalAmount,
-            row.originalCurrency,
-            row.feeRon,
-            row.isFeeEntry ? 1 : 0,
-            hash,
-            JSON.stringify(row.raw),
-            now
-          );
-          if (result.changes > 0) insertedCount++;
-          else duplicateCount++;
+      async ({ body, set }) => {
+        const cardId = normalizeCardId(body.cardId);
+        if (cardId && !cardExists(cardId)) {
+          set.status = 400;
+          return { error: "Card not found" };
         }
-
-        return { importId, totalParsed: normalized.length, insertedCount, duplicateCount };
+        const rawBytes = new TextEncoder().encode(body.csvText);
+        return processBankStatementImport({
+          rawBytes,
+          csvText: body.csvText,
+          filename: body.filename || "statement.csv",
+          bankName: body.bankName || "Bank CSV",
+          mimeType: "text/csv",
+          cardId,
+          delimiter: body.delimiter,
+          mapping: body.mapping as Partial<ColumnMapping> | undefined,
+        });
       },
       {
         body: t.Object({
           csvText: t.String(),
           filename: t.Optional(t.String()),
           bankName: t.Optional(t.String()),
+          cardId: t.Optional(t.Nullable(t.String())),
           delimiter: t.Optional(t.String()),
           mapping: t.Optional(t.Record(t.String(), t.Number())),
         }),
       }
     )
+    .post(
+      "/api/bank/import-file",
+      async ({ body, set }) => {
+        const file = body.file;
+        if (!file) {
+          set.status = 400;
+          return { error: "Missing bank statement file" };
+        }
+        const cardId = normalizeCardId(body.cardId);
+        if (cardId && !cardExists(cardId)) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+
+        let parsedMapping: Partial<ColumnMapping> | undefined;
+        if (body.mapping && body.mapping.trim().length > 0) {
+          try {
+            parsedMapping = JSON.parse(body.mapping) as Partial<ColumnMapping>;
+          } catch {
+            set.status = 400;
+            return { error: "Invalid column mapping JSON" };
+          }
+        }
+
+        const rawBytes = new Uint8Array(await file.arrayBuffer());
+        const csvText = new TextDecoder("utf-8").decode(rawBytes);
+
+        return processBankStatementImport({
+          rawBytes,
+          csvText,
+          filename: file.name || "statement.csv",
+          bankName: (body.bankName ?? "").trim() || "Bank CSV",
+          mimeType: file.type || "text/csv",
+          cardId,
+          delimiter: body.delimiter || undefined,
+          mapping: parsedMapping,
+        });
+      },
+      {
+        body: t.Object({
+          file: t.File(),
+          bankName: t.Optional(t.String()),
+          cardId: t.Optional(t.String()),
+          delimiter: t.Optional(t.String()),
+          mapping: t.Optional(t.String()),
+        }),
+      }
+    )
+    .get("/api/bank/imports", () => {
+      const rows = db
+        .query<Record<string, unknown>, []>(
+          `${BANK_IMPORTS_ENRICHED_SELECT} ORDER BY bi.imported_at DESC`
+        )
+        .all();
+      return rows.map((row) => ({ ...row, has_file: Boolean(row.has_file) }));
+    })
+    .get("/api/bank/imports/:id/download", async ({ params, set }) => {
+      const row = db
+        .query<{ filename: string; stored_filename: string; mime_type: string }, [string]>(
+          "SELECT filename, stored_filename, mime_type FROM bank_imports WHERE id = ?"
+        )
+        .get(params.id);
+      if (!row || !row.stored_filename) {
+        set.status = 404;
+        return { error: "Saved bank statement file not found" };
+      }
+      const safeStored = basename(row.stored_filename);
+      const diskPath = join(statementsDir, safeStored);
+      const file = Bun.file(diskPath);
+      if (!(await file.exists())) {
+        set.status = 404;
+        return { error: "Statement file not found on disk" };
+      }
+      const downloadName = basename(row.filename || safeStored).replace(/["\r\n]/g, "_");
+      return new Response(file, {
+        headers: {
+          "Content-Type": row.mime_type || "text/csv; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${downloadName}"`,
+        },
+      });
+    })
+    .patch(
+      "/api/bank/imports/:id",
+      ({ params, body, set }) => {
+        const existing = db
+          .query<{ id: string; bank_name: string; card_id: string | null }, [string]>(
+            "SELECT id, bank_name, card_id FROM bank_imports WHERE id = ?"
+          )
+          .get(params.id);
+        if (!existing) {
+          set.status = 404;
+          return { error: "Bank statement import not found" };
+        }
+        const nextCardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : existing.card_id;
+        if (nextCardId && !cardExists(nextCardId)) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+        const nextBankName =
+          body.bankName !== undefined ? body.bankName.trim() || existing.bank_name : existing.bank_name;
+
+        db.prepare("UPDATE bank_imports SET card_id = ?, bank_name = ? WHERE id = ?").run(
+          nextCardId,
+          nextBankName,
+          params.id
+        );
+        return getBankImportById(params.id);
+      },
+      {
+        body: t.Object({
+          cardId: t.Optional(t.Nullable(t.String())),
+          bankName: t.Optional(t.String()),
+        }),
+      }
+    )
+    .delete("/api/bank/imports/:id", ({ params, set }) => {
+      const existing = db
+        .query<{ id: string; stored_filename: string }, [string]>(
+          "SELECT id, stored_filename FROM bank_imports WHERE id = ?"
+        )
+        .get(params.id);
+      if (!existing) {
+        set.status = 404;
+        return { error: "Bank statement import not found" };
+      }
+
+      db.prepare(
+        `UPDATE transactions
+         SET reconciliation_status = 'unmatched', bank_entry_id = NULL
+         WHERE bank_entry_id IN (SELECT id FROM bank_entries WHERE import_id = ?)`
+      ).run(params.id);
+      db.prepare("DELETE FROM bank_imports WHERE id = ?").run(params.id);
+
+      if (existing.stored_filename) {
+        rmSync(join(statementsDir, basename(existing.stored_filename)), { force: true });
+      }
+      return { deleted: true };
+    })
     .get("/api/bank/entries", ({ query }) => {
-      const statusFilter = query.status;
-      const where =
-        statusFilter && statusFilter !== "all" ? "WHERE be.status = ?" : "";
-      const entries = (
-        statusFilter && statusFilter !== "all"
-          ? db
-              .query<BankEntryRecord & { matched_tx_description?: string }, [string]>(
-                `SELECT be.*, t.description as matched_tx_description, t.total_ron as matched_tx_total_ron,
-                        t.original_amount as matched_tx_original_amount, t.original_currency as matched_tx_original_currency
-                 FROM bank_entries be
-                 LEFT JOIN transactions t ON t.id = be.matched_transaction_id
-                 ${where}
-                 ORDER BY be.booking_date DESC, be.created_at DESC`
-              )
-              .all(statusFilter)
-          : db
-              .query<BankEntryRecord & { matched_tx_description?: string }, []>(
-                `SELECT be.*, t.description as matched_tx_description, t.total_ron as matched_tx_total_ron,
-                        t.original_amount as matched_tx_original_amount, t.original_currency as matched_tx_original_currency
-                 FROM bank_entries be
-                 LEFT JOIN transactions t ON t.id = be.matched_transaction_id
-                 ORDER BY be.booking_date DESC, be.created_at DESC`
-              )
-              .all()
-      );
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (query.status && query.status !== "all") {
+        clauses.push("be.status = ?");
+        params.push(query.status);
+      }
+      if (query.cardId) {
+        if (query.cardId === "unassigned") {
+          clauses.push("bi.card_id IS NULL");
+        } else {
+          clauses.push("bi.card_id = ?");
+          params.push(query.cardId);
+        }
+      }
+      if (query.importId) {
+        clauses.push("be.import_id = ?");
+        params.push(query.importId);
+      }
+      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      const entries = db
+        .query<BankEntryRecord & { matched_tx_description?: string }, string[]>(
+          `SELECT be.*,
+                  bi.filename as import_filename,
+                  bi.bank_name as bank_name,
+                  bi.card_id as card_id,
+                  c.name as card_name,
+                  c.card_type as card_type,
+                  c.color as card_color,
+                  t.description as matched_tx_description,
+                  t.total_ron as matched_tx_total_ron,
+                  t.original_amount as matched_tx_original_amount,
+                  t.original_currency as matched_tx_original_currency
+           FROM bank_entries be
+           JOIN bank_imports bi ON bi.id = be.import_id
+           LEFT JOIN cards c ON c.id = bi.card_id
+           LEFT JOIN transactions t ON t.id = be.matched_transaction_id
+           ${where}
+           ORDER BY be.booking_date DESC, be.created_at DESC`
+        )
+        .all(...params);
 
       return entries.map((entry) => ({
         ...entry,
@@ -578,7 +1203,12 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
       "/api/bank/entries/:id/match",
       ({ params, body, set }) => {
         const entry = db
-          .query<BankEntryRecord, [string]>("SELECT * FROM bank_entries WHERE id = ?")
+          .query<BankEntryRecord & { import_card_id: string | null }, [string]>(
+            `SELECT be.*, bi.card_id as import_card_id
+             FROM bank_entries be
+             JOIN bank_imports bi ON bi.id = be.import_id
+             WHERE be.id = ?`
+          )
           .get(params.id);
         if (!entry) {
           set.status = 404;
@@ -589,6 +1219,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           .query<{
             id: string;
             type: "income" | "expense";
+            card_id: string | null;
             original_amount: number;
             original_currency: string;
             amount_ron: number;
@@ -600,6 +1231,17 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
         if (!tx) {
           set.status = 404;
           return { error: "Transaction not found" };
+        }
+
+        let nextCardId = tx.card_id;
+        if (body.cardId !== undefined) {
+          nextCardId = normalizeCardId(body.cardId);
+          if (nextCardId && !cardExists(nextCardId)) {
+            set.status = 400;
+            return { error: "Card not found" };
+          }
+        } else if (tx.card_id === null && entry.import_card_id) {
+          nextCardId = entry.import_card_id;
         }
 
         const amountRon = round2(body.amountRon ?? entry.settled_ron);
@@ -616,7 +1258,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
         db.prepare(
           `UPDATE transactions SET
             amount_ron = ?, exchange_rate = ?, commission_ron = ?, total_ron = ?,
-            date = ?, reconciliation_status = 'matched', bank_entry_id = ?, updated_at = ?
+            date = ?, card_id = ?, reconciliation_status = 'matched', bank_entry_id = ?, updated_at = ?
            WHERE id = ?`
         ).run(
           amountRon,
@@ -624,6 +1266,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           commissionRon,
           totalRon,
           body.updateDate ? entry.booking_date : tx.date,
+          nextCardId,
           entry.id,
           now,
           tx.id
@@ -635,13 +1278,14 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
 
         return {
           matched: true,
-          transaction: db.query("SELECT * FROM transactions WHERE id = ?").get(tx.id),
+          transaction: getTransactionById(tx.id),
           bankEntry: db.query("SELECT * FROM bank_entries WHERE id = ?").get(entry.id),
         };
       },
       {
         body: t.Object({
           transactionId: t.String(),
+          cardId: t.Optional(t.Nullable(t.String())),
           amountRon: t.Optional(t.Number({ minimum: 0 })),
           commissionRon: t.Optional(t.Number({ minimum: 0 })),
           updateDate: t.Optional(t.Boolean()),
@@ -652,7 +1296,12 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
       "/api/bank/entries/:id/create-transaction",
       ({ params, body, set }) => {
         const entry = db
-          .query<BankEntryRecord, [string]>("SELECT * FROM bank_entries WHERE id = ?")
+          .query<BankEntryRecord & { import_card_id: string | null }, [string]>(
+            `SELECT be.*, bi.card_id as import_card_id
+             FROM bank_entries be
+             JOIN bank_imports bi ON bi.id = be.import_id
+             WHERE be.id = ?`
+          )
           .get(params.id);
         if (!entry) {
           set.status = 404;
@@ -689,8 +1338,15 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
 
           return {
             attachedAsCommission: true,
-            transaction: db.query("SELECT * FROM transactions WHERE id = ?").get(targetTx.id),
+            transaction: getTransactionById(targetTx.id),
           };
+        }
+
+        const cardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : entry.import_card_id;
+        if (cardId && !cardExists(cardId)) {
+          set.status = 400;
+          return { error: "Card not found" };
         }
 
         // Option B: create a brand new transaction from the bank line
@@ -720,11 +1376,11 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
 
         db.prepare(
           `INSERT INTO transactions (
-            id, type, date, description, merchant, category_id,
+            id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, notes, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bank_import', 'matched', NULL, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bank_import', 'matched', NULL, ?, ?, ?, ?)`
         ).run(
           txId,
           txType,
@@ -732,6 +1388,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           (body.description ?? entry.description).trim(),
           (body.merchant ?? "").trim(),
           body.categoryId ?? defaultCat,
+          cardId,
           originalAmount,
           originalCurrency,
           amountRon,
@@ -750,12 +1407,13 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
 
         return {
           created: true,
-          transaction: db.query("SELECT * FROM transactions WHERE id = ?").get(txId),
+          transaction: getTransactionById(txId),
         };
       },
       {
         body: t.Object({
           categoryId: t.Optional(t.String()),
+          cardId: t.Optional(t.Nullable(t.String())),
           description: t.Optional(t.String()),
           merchant: t.Optional(t.String()),
           commissionRon: t.Optional(t.Number({ minimum: 0 })),
@@ -790,7 +1448,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
     .get("/api/receipts", () => {
       const receipts = db
         .query<Record<string, unknown>, []>(
-          `SELECT r.*, t.id as transaction_id, t.category_id as category_id
+          `SELECT r.*, t.id as transaction_id, t.category_id as category_id, t.card_id as card_id
            FROM receipts r
            LEFT JOIN transactions t ON t.receipt_id = r.id
            ORDER BY r.receipt_date DESC, r.created_at DESC`
@@ -806,7 +1464,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
     .get("/api/receipts/:id", ({ params, set }) => {
       const receipt = db
         .query<Record<string, unknown>, [string]>(
-          `SELECT r.*, t.id as transaction_id, t.category_id as category_id
+          `SELECT r.*, t.id as transaction_id, t.category_id as category_id, t.card_id as card_id
            FROM receipts r
            LEFT JOIN transactions t ON t.receipt_id = r.id
            WHERE r.id = ?`
@@ -911,6 +1569,12 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           return { error: "Receipt not found" };
         }
 
+        const cardId = normalizeCardId(body.cardId);
+        if (cardId && !cardExists(cardId)) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+
         const currency = (body.currency || "RON").trim().toUpperCase();
         const itemsSum = round2(
           body.items.reduce((sum, item) => sum + (Number(item.totalPrice) || 0), 0)
@@ -977,7 +1641,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
             const totalRonWithComm = computeTotalRon("expense", amountRon, existingTx.commission_ron);
             db.prepare(
               `UPDATE transactions SET
-                date = ?, description = ?, merchant = ?, category_id = ?,
+                date = ?, description = ?, merchant = ?, category_id = ?, card_id = ?,
                 original_amount = ?, original_currency = ?, amount_ron = ?, exchange_rate = ?,
                 total_ron = ?, notes = ?, updated_at = ?
                WHERE id = ?`
@@ -986,6 +1650,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
               description,
               body.merchant.trim(),
               body.categoryId ?? "cat_groceries",
+              cardId,
               total,
               currency,
               amountRon,
@@ -1000,17 +1665,18 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
             linkedTxId = newId("tx");
             db.prepare(
               `INSERT INTO transactions (
-                id, type, date, description, merchant, category_id,
+                id, type, date, description, merchant, category_id, card_id,
                 original_amount, original_currency, amount_ron, exchange_rate,
                 commission_ron, total_ron, source, reconciliation_status,
                 receipt_id, bank_entry_id, notes, created_at, updated_at
-              ) VALUES (?, 'expense', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'receipt', 'unmatched', ?, NULL, ?, ?, ?)`
+              ) VALUES (?, 'expense', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'receipt', 'unmatched', ?, NULL, ?, ?, ?)`
             ).run(
               linkedTxId,
               body.receiptDate,
               description,
               body.merchant.trim(),
               body.categoryId ?? "cat_groceries",
+              cardId,
               total,
               currency,
               amountRon,
@@ -1040,6 +1706,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           total: t.Number({ minimum: 0 }),
           totalRon: t.Optional(t.Number({ minimum: 0 })),
           categoryId: t.Optional(t.String()),
+          cardId: t.Optional(t.Nullable(t.String())),
           status: t.Optional(t.Union([t.Literal("pending"), t.Literal("approved")])),
           notes: t.Optional(t.String()),
           approveToBudget: t.Optional(t.Boolean()),
@@ -1231,6 +1898,54 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           ? round2((netRon / summaryRow.income_ron) * 100)
           : 0;
 
+      const cardBalances = db
+        .query<{ card_type: "debit" | "credit"; current_balance_ron: number }, []>(
+          `SELECT c.card_type,
+                  ROUND(
+                    c.initial_balance_ron
+                    + COALESCE(tx.income_ron, 0)
+                    - COALESCE(tx.expenses_ron, 0)
+                    + COALESCE(tin.transfers_in_ron, 0)
+                    - COALESCE(tout.transfers_out_ron, 0),
+                    2
+                  ) as current_balance_ron
+           FROM cards c
+           LEFT JOIN (
+             SELECT card_id,
+                    ROUND(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END), 2) as income_ron,
+                    ROUND(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END), 2) as expenses_ron
+             FROM transactions
+             WHERE card_id IS NOT NULL
+             GROUP BY card_id
+           ) tx ON tx.card_id = c.id
+           LEFT JOIN (
+             SELECT to_card_id as card_id, ROUND(SUM(amount_ron), 2) as transfers_in_ron
+             FROM card_transfers WHERE to_card_id IS NOT NULL GROUP BY to_card_id
+           ) tin ON tin.card_id = c.id
+           LEFT JOIN (
+             SELECT from_card_id as card_id, ROUND(SUM(amount_ron + fee_ron), 2) as transfers_out_ron
+             FROM card_transfers WHERE from_card_id IS NOT NULL GROUP BY from_card_id
+           ) tout ON tout.card_id = c.id`
+        )
+        .all();
+
+      const cardsSummary = {
+        cardCount: cardBalances.length,
+        totalBalanceRon: round2(
+          cardBalances.reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
+        ),
+        debitBalanceRon: round2(
+          cardBalances
+            .filter((c) => c.card_type === "debit")
+            .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
+        ),
+        creditBalanceRon: round2(
+          cardBalances
+            .filter((c) => c.card_type === "credit")
+            .reduce((sum, c) => sum + (Number(c.current_balance_ron) || 0), 0)
+        ),
+      };
+
       return {
         month,
         summary: {
@@ -1246,6 +1961,7 @@ export function createApp(dbInstance?: Database, options?: AppOptions) {
           receiptsCount: receiptStats.receipts_count,
           receiptItemsCount: receiptStats.items_count,
         },
+        cardsSummary,
         categoryBreakdown,
         dailySeries,
         monthlySeries,

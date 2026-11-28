@@ -1,56 +1,112 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   Check,
+  Download,
   FileSpreadsheet,
+  Filter,
   Link2,
   PlusCircle,
   Sparkles,
+  Trash2,
   Unlink,
+  Upload,
   X,
 } from "lucide-react";
 import { api, formatRon } from "../api";
 import type { BankStatusFilter } from "../router";
-import type { BankEntry, Category, ColumnMapping, Transaction } from "../types";
+import type { BankEntry, BankImport, Card, Category, ColumnMapping, Transaction } from "../types";
+
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export function BankReconciliationTab({
   entries,
+  bankImports,
   unmatchedTransactions,
   categories,
+  cards,
   statusFilter,
   onStatusFilterChange,
   onChanged,
 }: {
   entries: BankEntry[];
+  bankImports: BankImport[];
   unmatchedTransactions: Transaction[];
   categories: Category[];
+  cards: Card[];
   statusFilter: BankStatusFilter;
   onStatusFilterChange: (status: BankStatusFilter) => void;
   onChanged: () => void;
 }) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [csvText, setCsvText] = useState("");
-  const [filename, setFilename] = useState("statement.csv");
+  const [selectedCardId, setSelectedCardId] = useState("");
   const [bankName, setBankName] = useState("Romanian Bank CSV");
+  const [bankNameCustomized, setBankNameCustomized] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof api.previewBankCsv>> | null>(
     null
   );
   const [mapping, setMapping] = useState<ColumnMapping | null>(null);
   const [importMessage, setImportMessage] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  // Entry list filters
+  const [cardFilter, setCardFilter] = useState("all");
+  const [importFilterId, setImportFilterId] = useState<string | null>(null);
 
   // Match modal state
   const [matchingEntry, setMatchingEntry] = useState<BankEntry | null>(null);
   const [selectedTxId, setSelectedTxId] = useState("");
+  const [matchCardId, setMatchCardId] = useState("");
   const [settledRonInput, setSettledRonInput] = useState("");
   const [commissionInput, setCommissionInput] = useState("0");
   const [updateDate, setUpdateDate] = useState(true);
 
   async function handleFileSelect(file: File) {
-    const text = await file.text();
-    setFilename(file.name);
-    setCsvText(text);
-    const res = await api.previewBankCsv(text);
-    setPreview(res);
-    setMapping(res.mapping);
+    setImportError(null);
     setImportMessage(null);
+    const text = await file.text();
+    setSelectedFile(file);
+    setCsvText(text);
+    try {
+      const res = await api.previewBankCsv(text);
+      setPreview(res);
+      setMapping(res.mapping);
+    } catch (err) {
+      setPreview(null);
+      setMapping(null);
+      setImportError(err instanceof Error ? err.message : "Failed to preview CSV file");
+    }
+  }
+
+  function clearSelectedFile() {
+    setSelectedFile(null);
+    setCsvText("");
+    setPreview(null);
+    setMapping(null);
+    setImportError(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  }
+
+  function handleCardSelection(nextCardId: string) {
+    setSelectedCardId(nextCardId);
+    if (!bankNameCustomized) {
+      const card = cards.find((c) => c.id === nextCardId);
+      if (card) {
+        setBankName(card.bank_name || card.name);
+      } else {
+        setBankName("Romanian Bank CSV");
+      }
+    }
   }
 
   async function handlePreview(customMapping?: Partial<ColumnMapping>) {
@@ -61,26 +117,44 @@ export function BankReconciliationTab({
   }
 
   async function handleImport() {
-    if (!csvText.trim()) return;
-    const res = await api.importBankCsv({
-      csvText,
-      filename,
-      bankName,
-      mapping: mapping ?? undefined,
-    });
-    setImportMessage(
-      `Imported ${res.insertedCount} new bank entries (${res.duplicateCount} duplicates skipped).`
-    );
-    setPreview(null);
-    setCsvText("");
-    onChanged();
+    if (!selectedFile) return;
+    setImporting(true);
+    setImportError(null);
+    try {
+      const res = await api.importBankFile({
+        file: selectedFile,
+        bankName,
+        cardId: selectedCardId || null,
+        delimiter: preview?.delimiter,
+        mapping: mapping ?? undefined,
+      });
+      setImportMessage(
+        `Saved "${res.filename}" (${formatFileSize(res.fileSize)}) and imported ${res.insertedCount} new bank entries (${res.duplicateCount} duplicates skipped).`
+      );
+      clearSelectedFile();
+      onChanged();
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : "Failed to import bank statement");
+    } finally {
+      setImporting(false);
+    }
   }
 
   function openMatchModal(entry: BankEntry, preselectedTxId?: string) {
     setMatchingEntry(entry);
     const firstSuggestion = entry.suggestions[0];
-    const txId = preselectedTxId ?? firstSuggestion?.transaction.id ?? unmatchedTransactions[0]?.id ?? "";
+    const txId =
+      preselectedTxId ??
+      firstSuggestion?.transaction.id ??
+      unmatchedTransactions.find((t) =>
+        entry.direction === "debit" ? t.type === "expense" : t.type === "income"
+      )?.id ??
+      "";
     setSelectedTxId(txId);
+    const txObj =
+      entry.suggestions.find((s) => s.transaction.id === txId)?.transaction ??
+      unmatchedTransactions.find((t) => t.id === txId);
+    setMatchCardId(txObj?.card_id ?? entry.card_id ?? "");
     setSettledRonInput(String(entry.settled_ron));
     setCommissionInput(String(entry.fee_ron || 0));
   }
@@ -89,6 +163,7 @@ export function BankReconciliationTab({
     if (!matchingEntry || !selectedTxId) return;
     await api.matchBankEntry(matchingEntry.id, {
       transactionId: selectedTxId,
+      cardId: matchCardId || null,
       amountRon: Number(settledRonInput) || matchingEntry.settled_ron,
       commissionRon: Number(commissionInput) || 0,
       updateDate,
@@ -106,6 +181,7 @@ export function BankReconciliationTab({
         : "cat_other";
     await api.createTxFromBankEntry(entry.id, {
       categoryId: defaultCat,
+      cardId: entry.card_id ?? null,
       commissionRon: entry.fee_ron,
     });
     onChanged();
@@ -119,79 +195,180 @@ export function BankReconciliationTab({
     onChanged();
   }
 
-  const visibleEntries = entries.filter((e) =>
-    statusFilter === "all" ? true : e.status === statusFilter
-  );
+  const visibleEntries = entries.filter((e) => {
+    if (statusFilter !== "all" && e.status !== statusFilter) return false;
+    if (importFilterId && e.import_id !== importFilterId) return false;
+    if (cardFilter === "unassigned" && e.card_id) return false;
+    if (cardFilter !== "all" && cardFilter !== "unassigned" && e.card_id !== cardFilter) {
+      return false;
+    }
+    return true;
+  });
 
   const selectedTx =
     matchingEntry?.suggestions.find((s) => s.transaction.id === selectedTxId)?.transaction ??
     unmatchedTransactions.find((t) => t.id === selectedTxId);
 
+  const activeImport = importFilterId
+    ? bankImports.find((imp) => imp.id === importFilterId) ?? null
+    : null;
+
   return (
     <div className="space-y-6">
-      {/* CSV Import Panel */}
+      {/* File-Only CSV Import Panel */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
               <FileSpreadsheet className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-              Import Bank Statement (CSV)
+              Upload Bank Statement File
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Supports RON & foreign-currency descriptions (e.g. ING, BT, Revolut, BCR) and commission columns.
+              Upload your bank statement CSV, associate it with a card, and keep the original file saved for future download.
             </p>
           </div>
-          <label className="cursor-pointer rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500">
-            Choose CSV File
-            <input
-              type="file"
-              accept=".csv,.txt"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) handleFileSelect(file);
-              }}
-            />
-          </label>
         </div>
 
-        <textarea
-          rows={4}
-          placeholder="Or paste your bank statement CSV here (headers + rows)..."
-          value={csvText}
-          onChange={(e) => setCsvText(e.target.value)}
-          className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 p-3 font-mono text-xs"
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".csv,.txt"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (file) handleFileSelect(file);
+          }}
         />
 
-        <div className="flex flex-wrap items-center gap-3">
-          <input
-            type="text"
-            value={bankName}
-            onChange={(e) => setBankName(e.target.value)}
-            placeholder="Bank name (e.g. ING, BT, Revolut)"
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-1.5 text-xs"
-          />
-          <button
-            type="button"
-            onClick={() => handlePreview()}
-            disabled={!csvText.trim()}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+        {!selectedFile ? (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragActive(true);
+            }}
+            onDragLeave={() => setDragActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragActive(false);
+              const file = e.dataTransfer.files?.[0];
+              if (file) handleFileSelect(file);
+            }}
+            onClick={() => fileInputRef.current?.click()}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
+            className={`cursor-pointer rounded-xl border-2 border-dashed p-6 text-center transition ${
+              dragActive
+                ? "border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30"
+                : "border-slate-200 dark:border-slate-700 hover:border-indigo-400 dark:hover:border-indigo-500 bg-slate-50/60 dark:bg-slate-800/40"
+            }`}
           >
-            Preview & Map Columns
-          </button>
-          {preview && (
-            <button
-              type="button"
-              onClick={handleImport}
-              className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+            <Upload className="h-7 w-7 mx-auto text-indigo-500 dark:text-indigo-400 mb-2" />
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Click to choose a bank statement file or drag & drop it here
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+              Supports CSV / TXT exports (ING, BT, Revolut, BCR, etc.) · File is archived and downloadable later
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/50 dark:bg-indigo-950/30 p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <FileSpreadsheet className="h-5 w-5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  {selectedFile.name}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {formatFileSize(selectedFile.size)}
+                  {preview ? ` · ${preview.totalRows} rows detected` : ""}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+              >
+                Change File
+              </button>
+              <button
+                type="button"
+                onClick={clearSelectedFile}
+                aria-label="Clear selected file"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-600"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-end">
+          <label className="block text-xs">
+            <span className="font-medium text-slate-500 dark:text-slate-400">Associated Card</span>
+            <select
+              value={selectedCardId}
+              onChange={(e) => handleCardSelection(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-xs"
             >
-              Import {preview.totalRows} Rows
-            </button>
-          )}
-          {importMessage && (
-            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">{importMessage}</span>
-          )}
+              <option value="">No specific card</option>
+              {cards.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.card_type}
+                  {c.last4 ? ` •••• ${c.last4}` : ""})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="block text-xs">
+            <span className="font-medium text-slate-500 dark:text-slate-400">Bank / Statement Label</span>
+            <input
+              type="text"
+              value={bankName}
+              onChange={(e) => {
+                setBankName(e.target.value);
+                setBankNameCustomized(true);
+              }}
+              placeholder="e.g. ING, BT, Revolut"
+              className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2 text-xs"
+            />
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {preview && selectedFile && (
+              <button
+                type="button"
+                disabled={importing}
+                onClick={handleImport}
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {importing
+                  ? "Saving & Importing..."
+                  : `Import ${preview.totalRows} Rows & Save File`}
+              </button>
+            )}
+          </div>
         </div>
+
+        {importError && (
+          <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+            {importError}
+          </div>
+        )}
+
+        {importMessage && (
+          <div className="rounded-lg border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+            {importMessage}
+          </div>
+        )}
 
         {preview && mapping && (
           <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-4">
@@ -270,26 +447,171 @@ export function BankReconciliationTab({
         )}
       </div>
 
+      {/* Saved Bank Statements Archive */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-3.5">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Saved Bank Statements ({bankImports.length})
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Uploaded statement files are archived here so you can download them or update their associated card.
+            </p>
+          </div>
+        </div>
+
+        {bankImports.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-400 dark:text-slate-500">
+            No bank statements uploaded yet.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            {bankImports.map((imp) => {
+              const isFiltered = importFilterId === imp.id;
+              return (
+                <div
+                  key={imp.id}
+                  className={`px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 ${
+                    isFiltered ? "bg-indigo-50/40 dark:bg-indigo-950/20" : ""
+                  }`}
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-xs text-slate-900 dark:text-slate-100">
+                        {imp.filename}
+                      </span>
+                      <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300">
+                        {imp.bank_name}
+                      </span>
+                      {imp.file_size > 0 && (
+                        <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                          {formatFileSize(imp.file_size)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-2">
+                      <span>Uploaded {imp.imported_at.slice(0, 10)}</span>
+                      <span>· {imp.total_entries} entries</span>
+                      <span>· {imp.matched_count} matched</span>
+                      <span>· {imp.unmatched_count} pending</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label={`Card for ${imp.filename}`}
+                      value={imp.card_id ?? ""}
+                      onChange={async (e) => {
+                        await api.updateBankImport(imp.id, {
+                          cardId: e.target.value || null,
+                        });
+                        onChanged();
+                      }}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1 text-xs"
+                    >
+                      <option value="">No card</option>
+                      {cards.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.card_type})
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={() => setImportFilterId(isFiltered ? null : imp.id)}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                        isFiltered
+                          ? "border-indigo-500 bg-indigo-600 text-white"
+                          : "border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      }`}
+                    >
+                      <Filter className="h-3 w-3" />
+                      {isFiltered ? "Showing Entries" : "View Entries"}
+                    </button>
+
+                    {imp.has_file && (
+                      <a
+                        href={api.getBankImportDownloadUrl(imp.id)}
+                        download={imp.filename}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Download
+                      </a>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api.deleteBankImport(imp.id);
+                        if (importFilterId === imp.id) setImportFilterId(null);
+                        onChanged();
+                      }}
+                      aria-label={`Delete statement ${imp.filename}`}
+                      className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* Reconciliation Queue */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 p-4">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Bank Statement Entries & Matching ({visibleEntries.length})
-          </h3>
-          <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium">
-            {(["unmatched", "matched", "all"] as const).map((s) => (
-              <button
-                key={s}
-                onClick={() => onStatusFilterChange(s)}
-                className={`rounded-md px-3 py-1 capitalize transition ${
-                  statusFilter === s
-                    ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
-                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
-                }`}
-              >
-                {s}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Bank Statement Entries & Matching ({visibleEntries.length})
+            </h3>
+            {activeImport && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+                File: {activeImport.filename}
+                <button
+                  type="button"
+                  onClick={() => setImportFilterId(null)}
+                  className="hover:text-indigo-900 dark:hover:text-indigo-100"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={cardFilter}
+              onChange={(e) => setCardFilter(e.target.value)}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1 text-xs"
+            >
+              <option value="all">All cards</option>
+              <option value="unassigned">Unassigned statements</option>
+              {cards.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+
+            <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium">
+              {(["unmatched", "matched", "all"] as const).map((s) => (
+                <button
+                  key={s}
+                  onClick={() => onStatusFilterChange(s)}
+                  className={`rounded-md px-3 py-1 capitalize transition ${
+                    statusFilter === s
+                      ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                      : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                  }`}
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -303,11 +625,25 @@ export function BankReconciliationTab({
               <div key={entry.id} className="p-4 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-mono text-slate-500 dark:text-slate-400">{entry.booking_date}</span>
                       <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
                         {entry.description}
                       </span>
+                      {entry.card_name && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:text-slate-200">
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: entry.card_color ?? "#6366f1" }}
+                          />
+                          {entry.card_name}
+                        </span>
+                      )}
+                      {entry.import_filename && (
+                        <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                          ({entry.import_filename})
+                        </span>
+                      )}
                       {entry.is_fee_entry === 1 && (
                         <span className="rounded-full bg-rose-50 dark:bg-rose-950/60 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
                           Fee / Commission
@@ -477,6 +813,7 @@ export function BankReconciliationTab({
                 Date: {matchingEntry.booking_date} · Bank settled:{" "}
                 <strong className="text-slate-900 dark:text-slate-100">{formatRon(matchingEntry.settled_ron)}</strong>
                 {matchingEntry.fee_ron > 0 && ` · Bank fee: ${formatRon(matchingEntry.fee_ron)}`}
+                {matchingEntry.card_name && ` · Card: ${matchingEntry.card_name}`}
               </div>
             </div>
 
@@ -486,7 +823,12 @@ export function BankReconciliationTab({
               </label>
               <select
                 value={selectedTxId}
-                onChange={(e) => setSelectedTxId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedTxId(nextId);
+                  const txObj = unmatchedTransactions.find((t) => t.id === nextId);
+                  setMatchCardId(txObj?.card_id ?? matchingEntry.card_id ?? "");
+                }}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
               >
                 {unmatchedTransactions
@@ -498,6 +840,24 @@ export function BankReconciliationTab({
                       {t.date} — {t.description} ({t.original_amount} {t.original_currency})
                     </option>
                   ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Card Assignment
+              </label>
+              <select
+                value={matchCardId}
+                onChange={(e) => setMatchCardId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
+              >
+                <option value="">No card / Cash</option>
+                {cards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.card_type})
+                  </option>
+                ))}
               </select>
             </div>
 

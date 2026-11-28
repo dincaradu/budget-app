@@ -1,6 +1,7 @@
 import {
   ArrowDownRight,
   ArrowUpRight,
+  CreditCard,
   Landmark,
   Percent,
   Receipt,
@@ -8,7 +9,7 @@ import {
 } from "lucide-react";
 import { formatRon } from "../api";
 import { isPlainLeftClick, type TabId } from "../router";
-import type { OverviewReport } from "../types";
+import type { Card, OverviewReport } from "../types";
 import {
   CategoryDonutChart,
   DailySpendingTrendChart,
@@ -17,10 +18,12 @@ import {
 
 export function OverviewTab({
   report,
+  cards,
   hrefForTab,
   onNavigate,
 }: {
   report: OverviewReport | null;
+  cards: Card[];
   hrefForTab: (tab: TabId) => string;
   onNavigate: (tab: TabId) => void;
 }) {
@@ -104,6 +107,63 @@ export function OverviewTab({
           </div>
         </div>
       </div>
+
+      {/* Cards & Balances Strip */}
+      {cards.length > 0 && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2">
+              <CreditCard className="h-4 w-4 text-indigo-500 dark:text-indigo-400" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Cards & Balances ({formatRon(cards.reduce((s, c) => s + c.current_balance_ron, 0))})
+              </h3>
+            </div>
+            <a
+              href={hrefForTab("cards")}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigate("cards");
+                }
+              }}
+              className="text-xs font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+            >
+              Manage cards & transfers →
+            </a>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {cards.map((card) => (
+              <div
+                key={card.id}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5 flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                    <span
+                      className="h-2 w-2 rounded-full shrink-0"
+                      style={{ backgroundColor: card.color }}
+                    />
+                    <span className="truncate">{card.name}</span>
+                  </div>
+                  <div className="text-[10px] uppercase text-slate-400 dark:text-slate-500">
+                    {card.card_type}
+                    {card.last4 ? ` · •••• ${card.last4}` : ""}
+                  </div>
+                </div>
+                <div
+                  className={`text-sm font-bold whitespace-nowrap tabular-nums ${
+                    card.current_balance_ron < 0
+                      ? "text-rose-600 dark:text-rose-400"
+                      : "text-slate-900 dark:text-slate-100"
+                  }`}
+                >
+                  {formatRon(card.current_balance_ron)}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Main Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

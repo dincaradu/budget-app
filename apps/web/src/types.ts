@@ -12,6 +12,66 @@ export interface FxRate {
   updated_at: string;
 }
 
+export interface Card {
+  id: string;
+  name: string;
+  card_type: "debit" | "credit";
+  bank_name: string;
+  last4: string;
+  currency: string;
+  initial_balance_ron: number;
+  credit_limit_ron: number | null;
+  color: string;
+  income_ron: number;
+  expenses_ron: number;
+  tx_count: number;
+  transfers_in_ron: number;
+  transfers_out_ron: number;
+  statement_count: number;
+  current_balance_ron: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CardTransfer {
+  id: string;
+  from_card_id: string | null;
+  to_card_id: string | null;
+  from_card_name: string;
+  from_card_type?: "debit" | "credit" | null;
+  from_card_color?: string | null;
+  to_card_name: string;
+  to_card_type?: "debit" | "credit" | null;
+  to_card_color?: string | null;
+  date: string;
+  amount_ron: number;
+  fee_ron: number;
+  description: string;
+  notes: string;
+  created_at: string;
+}
+
+export interface BankImport {
+  id: string;
+  filename: string;
+  bank_name: string;
+  row_count: number;
+  imported_at: string;
+  card_id: string | null;
+  card_name?: string | null;
+  card_type?: "debit" | "credit" | null;
+  card_color?: string | null;
+  card_last4?: string | null;
+  stored_filename: string;
+  mime_type: string;
+  file_size: number;
+  total_entries: number;
+  matched_count: number;
+  unmatched_count: number;
+  ignored_count: number;
+  has_file: boolean;
+}
+
 export interface Transaction {
   id: string;
   type: "income" | "expense";
@@ -21,6 +81,11 @@ export interface Transaction {
   category_id: string | null;
   category_name?: string | null;
   category_color?: string | null;
+  card_id: string | null;
+  card_name?: string | null;
+  card_type?: "debit" | "credit" | null;
+  card_color?: string | null;
+  card_last4?: string | null;
   original_amount: number;
   original_currency: string;
   amount_ron: number;
@@ -48,6 +113,12 @@ export interface MatchSuggestion {
 export interface BankEntry {
   id: string;
   import_id: string;
+  import_filename?: string;
+  bank_name?: string;
+  card_id?: string | null;
+  card_name?: string | null;
+  card_type?: "debit" | "credit" | null;
+  card_color?: string | null;
   booking_date: string;
   description: string;
   direction: "debit" | "credit";
@@ -105,6 +176,7 @@ export interface Receipt {
   notes: string;
   transaction_id?: string | null;
   category_id?: string | null;
+  card_id?: string | null;
   items: ReceiptItem[];
 }
 
@@ -122,6 +194,12 @@ export interface OverviewReport {
     unmatchedBankCount: number;
     receiptsCount: number;
     receiptItemsCount: number;
+  };
+  cardsSummary?: {
+    cardCount: number;
+    totalBalanceRon: number;
+    debitBalanceRon: number;
+    creditBalanceRon: number;
   };
   categoryBreakdown: Array<{
     id: string;

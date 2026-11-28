@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { api, formatRon } from "../api";
 import { isPlainLeftClick } from "../router";
-import type { Category, Receipt } from "../types";
+import type { Card, Category, Receipt } from "../types";
 
 interface EditableItem {
   name: string;
@@ -24,6 +24,7 @@ export function ReceiptsTab({
   receipts,
   receiptsLoaded,
   categories,
+  cards,
   selectedReceiptId,
   hrefForReceipt,
   onSelectReceipt,
@@ -32,6 +33,7 @@ export function ReceiptsTab({
   receipts: Receipt[];
   receiptsLoaded: boolean;
   categories: Category[];
+  cards: Card[];
   selectedReceiptId: string | null;
   hrefForReceipt: (id: string) => string;
   onSelectReceipt: (id: string | null, options?: { replace?: boolean }) => void;
@@ -48,6 +50,7 @@ export function ReceiptsTab({
   const [currency, setCurrency] = useState("RON");
   const [total, setTotal] = useState("0");
   const [categoryId, setCategoryId] = useState("cat_groceries");
+  const [cardId, setCardId] = useState("");
   const [notes, setNotes] = useState("");
   const [items, setItems] = useState<EditableItem[]>([]);
   const [saving, setSaving] = useState(false);
@@ -61,6 +64,7 @@ export function ReceiptsTab({
     setCurrency(r.currency || "RON");
     setTotal(String(r.total || 0));
     setCategoryId(suggestedCat ?? r.category_id ?? "cat_groceries");
+    setCardId(r.card_id ?? "");
     setNotes(r.notes || "");
     setItems(
       (r.items ?? []).map((it) => ({
@@ -142,6 +146,7 @@ export function ReceiptsTab({
         currency,
         total: numericTotal,
         categoryId,
+        cardId: cardId || null,
         notes,
         approveToBudget,
         items: items.filter((i) => i.name.trim().length > 0),
@@ -350,6 +355,22 @@ export function ReceiptsTab({
                       {["RON", "EUR", "USD", "GBP", "CHF"].map((c) => (
                         <option key={c} value={c}>
                           {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="col-span-2">
+                    <label className="block text-slate-500 dark:text-slate-400 mb-1">Card (when approved to budget)</label>
+                    <select
+                      value={cardId}
+                      onChange={(e) => setCardId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="">No card / Cash</option>
+                      {cards.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.card_type === "credit" ? "Credit" : "Debit"}
+                          {c.last4 ? ` ••${c.last4}` : ""})
                         </option>
                       ))}
                     </select>

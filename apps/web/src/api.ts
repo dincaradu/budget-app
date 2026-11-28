@@ -1,5 +1,8 @@
 import type {
   BankEntry,
+  BankImport,
+  Card,
+  CardTransfer,
   Category,
   ColumnMapping,
   FxRate,
@@ -15,6 +18,7 @@ export interface CreateTransactionPayload {
   description: string;
   merchant?: string;
   categoryId?: string | null;
+  cardId?: string | null;
   originalAmount: number;
   originalCurrency?: string;
   amountRon?: number;
@@ -30,6 +34,7 @@ export interface UpdateTransactionPayload {
   description?: string;
   merchant?: string;
   categoryId?: string | null;
+  cardId?: string | null;
   originalAmount?: number;
   originalCurrency?: string;
   amountRon?: number;
@@ -83,6 +88,66 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  getCards: () => jsonFetch<Card[]>("/api/cards"),
+  createCard: (body: {
+    name: string;
+    cardType: "debit" | "credit";
+    bankName?: string;
+    last4?: string;
+    currency?: string;
+    initialBalanceRon?: number;
+    creditLimitRon?: number | null;
+    color?: string;
+  }) =>
+    jsonFetch<Card>("/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  updateCard: (
+    id: string,
+    body: {
+      name?: string;
+      cardType?: "debit" | "credit";
+      bankName?: string;
+      last4?: string;
+      currency?: string;
+      initialBalanceRon?: number;
+      creditLimitRon?: number | null;
+      color?: string;
+    }
+  ) =>
+    jsonFetch<Card>(`/api/cards/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteCard: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/cards/${id}`, { method: "DELETE" }),
+
+  getCardTransfers: (params?: { cardId?: string; month?: string }) => {
+    const qs = new URLSearchParams(
+      Object.entries(params ?? {}).filter(([, v]) => Boolean(v)) as Array<[string, string]>
+    ).toString();
+    return jsonFetch<CardTransfer[]>(`/api/card-transfers${qs ? `?${qs}` : ""}`);
+  },
+  createCardTransfer: (body: {
+    fromCardId: string;
+    toCardId: string;
+    date: string;
+    amountRon: number;
+    feeRon?: number;
+    description?: string;
+    notes?: string;
+  }) =>
+    jsonFetch<{ transfer: CardTransfer; fromCard: Card; toCard: Card }>("/api/card-transfers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteCardTransfer: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/card-transfers/${id}`, { method: "DELETE" }),
+
   getTransactions: (params: Record<string, string>) => {
     const qs = new URLSearchParams(
       Object.entries(params).filter(([, v]) => v !== "" && v !== "all")
@@ -129,6 +194,7 @@ export const api = {
     csvText: string;
     filename: string;
     bankName: string;
+    cardId?: string | null;
     delimiter?: string;
     mapping?: Partial<ColumnMapping>;
   }) =>
@@ -140,11 +206,55 @@ export const api = {
         body: JSON.stringify(body),
       }
     ),
+  importBankFile: async (body: {
+    file: File;
+    bankName?: string;
+    cardId?: string | null;
+    delimiter?: string;
+    mapping?: Partial<ColumnMapping>;
+  }) => {
+    const form = new FormData();
+    form.append("file", body.file);
+    if (body.bankName) form.append("bankName", body.bankName);
+    if (body.cardId) form.append("cardId", body.cardId);
+    if (body.delimiter) form.append("delimiter", body.delimiter);
+    if (body.mapping) form.append("mapping", JSON.stringify(body.mapping));
+    return jsonFetch<{
+      importId: string;
+      filename: string;
+      storedFilename: string;
+      fileSize: number;
+      cardId: string | null;
+      totalParsed: number;
+      insertedCount: number;
+      duplicateCount: number;
+    }>("/api/bank/import-file", {
+      method: "POST",
+      body: form,
+    });
+  },
+  getBankImports: () => jsonFetch<BankImport[]>("/api/bank/imports"),
+  updateBankImport: (id: string, body: { cardId?: string | null; bankName?: string }) =>
+    jsonFetch<BankImport>(`/api/bank/imports/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteBankImport: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/bank/imports/${id}`, { method: "DELETE" }),
+  getBankImportDownloadUrl: (id: string) =>
+    `/api/bank/imports/${encodeURIComponent(id)}/download`,
   getBankEntries: (status = "all") =>
     jsonFetch<BankEntry[]>(`/api/bank/entries?status=${encodeURIComponent(status)}`),
   matchBankEntry: (
     entryId: string,
-    body: { transactionId: string; amountRon?: number; commissionRon?: number; updateDate?: boolean }
+    body: {
+      transactionId: string;
+      cardId?: string | null;
+      amountRon?: number;
+      commissionRon?: number;
+      updateDate?: boolean;
+    }
   ) =>
     jsonFetch(`/api/bank/entries/${entryId}/match`, {
       method: "POST",
@@ -155,6 +265,7 @@ export const api = {
     entryId: string,
     body: {
       categoryId?: string;
+      cardId?: string | null;
       description?: string;
       merchant?: string;
       commissionRon?: number;
@@ -194,6 +305,7 @@ export const api = {
       total: number;
       totalRon?: number;
       categoryId?: string;
+      cardId?: string | null;
       notes?: string;
       approveToBudget: boolean;
       items: Array<{

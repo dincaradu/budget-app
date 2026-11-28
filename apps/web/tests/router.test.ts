@@ -33,6 +33,9 @@ describe("URL router helpers", () => {
     expect(parseRoute("/transactions/", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("transactions", DEFAULT_MONTH)
     );
+    expect(parseRoute("/cards", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("cards", DEFAULT_MONTH)
+    );
     expect(parseRoute("/bank", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("bank", DEFAULT_MONTH)
     );
@@ -80,7 +83,7 @@ describe("URL router helpers", () => {
     expect(
       parseRoute(
         "/transactions",
-        "?month=2026-08&type=expense&status=unmatched&q=coffee%20shop",
+        "?month=2026-08&type=expense&status=unmatched&card=card_ing&q=coffee%20shop",
         DEFAULT_MONTH
       )
     ).toEqual({
@@ -89,6 +92,7 @@ describe("URL router helpers", () => {
       receiptId: null,
       txType: "expense",
       txStatus: "unmatched",
+      txCardId: "card_ing",
       txSearch: "coffee shop",
       bankStatus: "unmatched",
     });
@@ -116,6 +120,7 @@ describe("URL router helpers", () => {
 
   test("buildRouteUrl omits defaults and preserves non-defaults and spaces in q", () => {
     expect(buildRouteUrl(createDefaultRoute("overview", DEFAULT_MONTH), DEFAULT_MONTH)).toBe("/");
+    expect(buildRouteUrl(createDefaultRoute("cards", DEFAULT_MONTH), DEFAULT_MONTH)).toBe("/cards");
     expect(
       buildRouteUrl(createDefaultRoute("transactions", DEFAULT_MONTH), DEFAULT_MONTH)
     ).toBe("/transactions");
@@ -133,11 +138,12 @@ describe("URL router helpers", () => {
           ...createDefaultRoute("transactions", "2026-09"),
           txType: "income",
           txStatus: "matched",
+          txCardId: "card_123",
           txSearch: "mega ",
         },
         DEFAULT_MONTH
       )
-    ).toBe("/transactions?month=2026-09&type=income&status=matched&q=mega+");
+    ).toBe("/transactions?month=2026-09&type=income&status=matched&card=card_123&q=mega+");
 
     expect(
       buildRouteUrl(
@@ -154,8 +160,10 @@ describe("URL router helpers", () => {
     const urls = [
       "/",
       "/?month=2026-03",
+      "/cards",
+      "/cards?month=2026-03",
       "/transactions",
-      "/transactions?month=2026-05&type=expense&status=unmatched&q=mega+image",
+      "/transactions?month=2026-05&type=expense&status=unmatched&card=card_1&q=mega+image",
       "/bank",
       "/bank?month=2026-05&status=all",
       "/receipts",

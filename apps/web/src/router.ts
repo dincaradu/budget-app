@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 
-export type TabId = "overview" | "transactions" | "bank" | "receipts" | "settings";
+export type TabId = "overview" | "cards" | "transactions" | "bank" | "receipts" | "settings";
 export type TxTypeFilter = "all" | "income" | "expense";
 export type TxStatusFilter = "all" | "matched" | "unmatched";
 export type BankStatusFilter = "unmatched" | "matched" | "all";
@@ -12,12 +12,14 @@ export interface AppRoute {
   receiptId: string | null;
   txType: TxTypeFilter;
   txStatus: TxStatusFilter;
+  txCardId: string;
   txSearch: string;
   bankStatus: BankStatusFilter;
 }
 
 export const TAB_TITLES: Record<TabId, string> = {
   overview: "Charts & Reports",
+  cards: "Cards",
   transactions: "Income & Expenses",
   bank: "Bank Matching",
   receipts: "Receipts & Items",
@@ -44,6 +46,7 @@ export function createDefaultRoute(tab: TabId, month: string): AppRoute {
     receiptId: null,
     txType: "all",
     txStatus: "all",
+    txCardId: "all",
     txSearch: "",
     bankStatus: "unmatched",
   };
@@ -71,6 +74,8 @@ export function parseRoute(
 
   if (segments.length === 0 || (segments.length === 1 && segments[0] === "overview")) {
     tab = "overview";
+  } else if (segments.length === 1 && segments[0] === "cards") {
+    tab = "cards";
   } else if (segments.length === 1 && segments[0] === "transactions") {
     tab = "transactions";
   } else if (segments.length === 1 && segments[0] === "bank") {
@@ -101,6 +106,10 @@ export function parseRoute(
     if (rawStatus === "matched" || rawStatus === "unmatched") {
       route.txStatus = rawStatus;
     }
+    const rawCard = params.get("card");
+    if (rawCard && rawCard.trim().length > 0) {
+      route.txCardId = rawCard.trim();
+    }
     route.txSearch = params.get("q") ?? "";
   } else if (tab === "bank") {
     const rawStatus = params.get("status");
@@ -115,7 +124,9 @@ export function parseRoute(
 /** Serializes an AppRoute into a canonical relative URL path and query string. */
 export function buildRouteUrl(route: AppRoute, defaultMonth = getDefaultMonth()): string {
   let pathname = "/";
-  if (route.tab === "transactions") {
+  if (route.tab === "cards") {
+    pathname = "/cards";
+  } else if (route.tab === "transactions") {
     pathname = "/transactions";
   } else if (route.tab === "bank") {
     pathname = "/bank";
@@ -138,6 +149,9 @@ export function buildRouteUrl(route: AppRoute, defaultMonth = getDefaultMonth())
     }
     if (route.txStatus !== "all") {
       params.set("status", route.txStatus);
+    }
+    if (route.txCardId && route.txCardId !== "all") {
+      params.set("card", route.txCardId);
     }
     if (route.txSearch.length > 0) {
       params.set("q", route.txSearch);
@@ -249,7 +263,14 @@ export function useAppRoute() {
   );
 
   const setTransactionFilters = useCallback(
-    (patch: Partial<{ txType: TxTypeFilter; txStatus: TxStatusFilter; txSearch: string }>) => {
+    (
+      patch: Partial<{
+        txType: TxTypeFilter;
+        txStatus: TxStatusFilter;
+        txCardId: string;
+        txSearch: string;
+      }>
+    ) => {
       const current = routeRef.current;
       navigate(
         {
@@ -258,6 +279,7 @@ export function useAppRoute() {
           receiptId: null,
           txType: patch.txType ?? current.txType,
           txStatus: patch.txStatus ?? current.txStatus,
+          txCardId: patch.txCardId ?? current.txCardId,
           txSearch: patch.txSearch ?? current.txSearch,
         },
         { replace: true }

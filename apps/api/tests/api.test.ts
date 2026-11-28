@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
@@ -469,5 +470,429 @@ describe("Budget API end-to-end flows", () => {
       3473, // 1500 + 2000 - 27
       3500, // 1500 + 2000
     ]);
+  });
+
+  test("declares debit/credit cards, assigns transactions, and computes live card balances", async () => {
+    const { app } = makeTestApp();
+
+    // Create debit and credit cards
+    const debitRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "ING Debit",
+        cardType: "debit",
+        bankName: "ING",
+        last4: "4821",
+        initialBalanceRon: 1500,
+        color: "#6366f1",
+      }),
+    });
+    expect(debitRes.status).toBe(200);
+    expect(debitRes.data.current_balance_ron).toBe(1500);
+    expect(debitRes.data.last4).toBe("4821");
+
+    const creditRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "BT Star Credit",
+        cardType: "credit",
+        bankName: "Banca Transilvania",
+        last4: "9001",
+        initialBalanceRon: 0,
+        creditLimitRon: 10000,
+      }),
+    });
+    expect(creditRes.status).toBe(200);
+    expect(creditRes.data.card_type).toBe("credit");
+    expect(creditRes.data.credit_limit_ron).toBe(10000);
+
+    // Edit card metadata & opening balance
+    const patchCardRes = await req(app, `/api/cards/${debitRes.data.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "ING Personal Debit",
+        initialBalanceRon: 2000,
+      }),
+    });
+    expect(patchCardRes.status).toBe(200);
+    expect(patchCardRes.data.name).toBe("ING Personal Debit");
+    expect(patchCardRes.data.current_balance_ron).toBe(2000);
+
+    // Assign income (+3000) and expense (-250 - 5 commission = -255) to debit card
+    const salaryTx = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-11-05",
+        description: "Salary",
+        categoryId: "cat_salary",
+        cardId: debitRes.data.id,
+        originalAmount: 3000,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(salaryTx.status).toBe(200);
+    expect(salaryTx.data.card_id).toBe(debitRes.data.id);
+    expect(salaryTx.data.card_name).toBe("ING Personal Debit");
+
+    const groceryTx = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-06",
+        description: "Mega Image",
+        categoryId: "cat_groceries",
+        cardId: debitRes.data.id,
+        originalAmount: 250,
+        originalCurrency: "RON",
+        commissionRon: 5,
+      }),
+    });
+    expect(groceryTx.status).toBe(200);
+
+    // Verify debit card balance = 2000 + 3000 - 255 = 4745
+    let cardsList = await req(app, "/api/cards");
+    let debitCard = cardsList.data.find((c: { id: string }) => c.id === debitRes.data.id);
+    expect(debitCard.current_balance_ron).toBe(4745);
+    expect(debitCard.tx_count).toBe(2);
+
+    // Filter transactions by cardId
+    const filteredByCard = await req(app, `/api/transactions?cardId=${debitRes.data.id}`);
+    expect(filteredByCard.status).toBe(200);
+    expect(filteredByCard.data.length).toBe(2);
+
+    // Reassign groceryTx to credit card -> debit becomes 5000, credit becomes -255
+    const moveTxRes = await req(app, `/api/transactions/${groceryTx.data.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cardId: creditRes.data.id }),
+    });
+    expect(moveTxRes.status).toBe(200);
+    expect(moveTxRes.data.card_id).toBe(creditRes.data.id);
+
+    cardsList = await req(app, "/api/cards");
+    debitCard = cardsList.data.find((c: { id: string }) => c.id === debitRes.data.id);
+    let creditCard = cardsList.data.find((c: { id: string }) => c.id === creditRes.data.id);
+    expect(debitCard.current_balance_ron).toBe(5000);
+    expect(creditCard.current_balance_ron).toBe(-255);
+
+    // Delete groceryTx -> credit balance returns to 0
+    await req(app, `/api/transactions/${groceryTx.data.id}`, { method: "DELETE" });
+    cardsList = await req(app, "/api/cards");
+    creditCard = cardsList.data.find((c: { id: string }) => c.id === creditRes.data.id);
+    expect(creditCard.current_balance_ron).toBe(0);
+  });
+
+  test("transfers money between cards without distorting income/expense reports and preserves surviving card balance on delete", async () => {
+    const { app } = makeTestApp();
+
+    const cardA = (
+      await req(app, "/api/cards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Main Debit",
+          cardType: "debit",
+          initialBalanceRon: 4000,
+        }),
+      })
+    ).data;
+
+    const cardB = (
+      await req(app, "/api/cards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Credit Card",
+          cardType: "credit",
+          initialBalanceRon: -500,
+          creditLimitRon: 5000,
+        }),
+      })
+    ).data;
+
+    // Validation: same card rejected 400, missing card rejected 404
+    const sameCardRes = await req(app, "/api/card-transfers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fromCardId: cardA.id,
+        toCardId: cardA.id,
+        date: "2026-11-10",
+        amountRon: 100,
+      }),
+    });
+    expect(sameCardRes.status).toBe(400);
+
+    const missingCardRes = await req(app, "/api/card-transfers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fromCardId: cardA.id,
+        toCardId: "card_missing",
+        date: "2026-11-10",
+        amountRon: 100,
+      }),
+    });
+    expect(missingCardRes.status).toBe(404);
+
+    // Transfer 600 RON + 5 RON fee from Main Debit to Credit Card
+    const trfRes = await req(app, "/api/card-transfers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fromCardId: cardA.id,
+        toCardId: cardB.id,
+        date: "2026-11-12",
+        amountRon: 600,
+        feeRon: 5,
+        description: "Pay off credit card",
+      }),
+    });
+    expect(trfRes.status).toBe(200);
+    expect(trfRes.data.fromCard.current_balance_ron).toBe(3395); // 4000 - 600 - 5
+    expect(trfRes.data.toCard.current_balance_ron).toBe(100); // -500 + 600
+
+    // Overview income/expenses remain 0 (transfers do not count as income/expenses)
+    const overview = await req(app, "/api/reports/overview?month=2026-11");
+    expect(overview.status).toBe(200);
+    expect(overview.data.summary.incomeRon).toBe(0);
+    expect(overview.data.summary.expensesRon).toBe(0);
+    expect(overview.data.cardsSummary.totalBalanceRon).toBe(3495);
+
+    // Delete transfer -> balances revert
+    const delTrfRes = await req(app, `/api/card-transfers/${trfRes.data.transfer.id}`, {
+      method: "DELETE",
+    });
+    expect(delTrfRes.status).toBe(200);
+
+    const cardsAfterDel = await req(app, "/api/cards");
+    expect(
+      cardsAfterDel.data.find((c: { id: string }) => c.id === cardA.id).current_balance_ron
+    ).toBe(4000);
+    expect(
+      cardsAfterDel.data.find((c: { id: string }) => c.id === cardB.id).current_balance_ron
+    ).toBe(-500);
+
+    // Re-create transfer and delete cardA -> cardB keeps its +500 balance from transfer
+    await req(app, "/api/card-transfers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fromCardId: cardA.id,
+        toCardId: cardB.id,
+        date: "2026-11-13",
+        amountRon: 500,
+      }),
+    });
+    await req(app, `/api/cards/${cardA.id}`, { method: "DELETE" });
+
+    const cardsAfterCardDel = await req(app, "/api/cards");
+    expect(cardsAfterCardDel.data.length).toBe(1);
+    expect(cardsAfterCardDel.data[0].current_balance_ron).toBe(0);
+
+    const transfersList = await req(app, "/api/card-transfers");
+    expect(transfersList.data.length).toBe(1);
+    expect(transfersList.data[0].from_card_id).toBeNull();
+    expect(transfersList.data[0].from_card_name).toBe("Main Debit");
+  });
+
+  test("uploads bank statement file with card association, saves raw bytes for download, propagates card to transactions, and cleans up on delete", async () => {
+    const { app, uploadsDir } = makeTestApp();
+    const statementsDir = join(uploadsDir, "statements");
+
+    const card = (
+      await req(app, "/api/cards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Revolut Card",
+          cardType: "debit",
+          bankName: "Revolut",
+          initialBalanceRon: 1000,
+        }),
+      })
+    ).data;
+
+    // Create an unmatched manual transaction with no card yet
+    const manualTx = (
+      await req(app, "/api/transactions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "expense",
+          date: "2026-11-15",
+          description: "Coffee Shop",
+          categoryId: "cat_dining",
+          originalAmount: 25,
+          originalCurrency: "RON",
+        }),
+      })
+    ).data;
+    expect(manualTx.card_id).toBeNull();
+
+    // Upload CSV statement file via multipart FormData
+    const csvContent = [
+      "Date,Description,Amount,Currency,Fee",
+      "2026-11-15,POS COFFEE SHOP,-25.00,RON,0",
+      "2026-11-16,CARREFOUR MARKET,-120.00,RON,0",
+    ].join("\n");
+
+    const form = new FormData();
+    form.append(
+      "file",
+      new File([csvContent], "revolut-nov.csv", { type: "text/csv" })
+    );
+    form.append("bankName", "Revolut");
+    form.append("cardId", card.id);
+
+    const uploadRes = await req(app, "/api/bank/import-file", {
+      method: "POST",
+      body: form,
+    });
+    expect(uploadRes.status).toBe(200);
+    expect(uploadRes.data.filename).toBe("revolut-nov.csv");
+    expect(uploadRes.data.cardId).toBe(card.id);
+    expect(uploadRes.data.insertedCount).toBe(2);
+    expect(existsSync(join(statementsDir, uploadRes.data.storedFilename))).toBe(true);
+
+    // List saved bank imports
+    const importsRes = await req(app, "/api/bank/imports");
+    expect(importsRes.status).toBe(200);
+    expect(importsRes.data.length).toBe(1);
+    expect(importsRes.data[0].card_id).toBe(card.id);
+    expect(importsRes.data[0].card_name).toBe("Revolut Card");
+    expect(importsRes.data[0].has_file).toBe(true);
+
+    // Download the saved statement file and verify exact raw contents & header
+    const downloadRaw = await app.handle(
+      new Request(`http://localhost/api/bank/imports/${uploadRes.data.importId}/download`)
+    );
+    expect(downloadRaw.status).toBe(200);
+    expect(downloadRaw.headers.get("content-disposition")).toContain('filename="revolut-nov.csv"');
+    expect(await downloadRaw.text()).toBe(csvContent);
+
+    // Match manualTx to coffee entry -> inherits statement's card
+    const entriesRes = await req(app, "/api/bank/entries?status=unmatched");
+    expect(entriesRes.status).toBe(200);
+    const coffeeEntry = entriesRes.data.find((e: { description: string }) =>
+      e.description.includes("COFFEE")
+    );
+    const marketEntry = entriesRes.data.find((e: { description: string }) =>
+      e.description.includes("CARREFOUR")
+    );
+    expect(coffeeEntry.card_id).toBe(card.id);
+
+    const matchRes = await req(app, `/api/bank/entries/${coffeeEntry.id}/match`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ transactionId: manualTx.id }),
+    });
+    expect(matchRes.status).toBe(200);
+    expect(matchRes.data.transaction.card_id).toBe(card.id);
+
+    // Create transaction from market entry -> inherits statement's card
+    const createRes = await req(app, `/api/bank/entries/${marketEntry.id}/create-transaction`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ categoryId: "cat_groceries" }),
+    });
+    expect(createRes.status).toBe(200);
+    expect(createRes.data.transaction.card_id).toBe(card.id);
+
+    // Card balance updated: 1000 - 25 - 120 = 855
+    const cardsList = await req(app, "/api/cards");
+    expect(cardsList.data[0].current_balance_ron).toBe(855);
+    expect(cardsList.data[0].statement_count).toBe(1);
+
+    // Delete bank import -> removes disk file and unmatches linked transactions
+    const delImportRes = await req(app, `/api/bank/imports/${uploadRes.data.importId}`, {
+      method: "DELETE",
+    });
+    expect(delImportRes.status).toBe(200);
+    expect(existsSync(join(statementsDir, uploadRes.data.storedFilename))).toBe(false);
+
+    const downloadAfterDel = await app.handle(
+      new Request(`http://localhost/api/bank/imports/${uploadRes.data.importId}/download`)
+    );
+    expect(downloadAfterDel.status).toBe(404);
+
+    const txAfterDel = await req(app, "/api/transactions");
+    const unmatchedManual = txAfterDel.data.find((t: { id: string }) => t.id === manualTx.id);
+    expect(unmatchedManual.reconciliation_status).toBe("unmatched");
+    expect(unmatchedManual.bank_entry_id).toBeNull();
+  });
+
+  test("migrates an older database missing cards tables and new columns cleanly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "budget-migrate-"));
+    const dbPath = join(dir, "legacy.db");
+    const legacy = new Database(dbPath, { create: true });
+    legacy.exec(`
+      CREATE TABLE categories (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL,
+        color TEXT NOT NULL,
+        monthly_limit_ron REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE bank_imports (
+        id TEXT PRIMARY KEY,
+        filename TEXT NOT NULL,
+        bank_name TEXT NOT NULL DEFAULT 'Custom CSV',
+        row_count INTEGER NOT NULL DEFAULT 0,
+        imported_at TEXT NOT NULL
+      );
+      CREATE TABLE transactions (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        date TEXT NOT NULL,
+        description TEXT NOT NULL,
+        merchant TEXT NOT NULL DEFAULT '',
+        category_id TEXT,
+        original_amount REAL NOT NULL,
+        original_currency TEXT NOT NULL DEFAULT 'RON',
+        amount_ron REAL NOT NULL,
+        exchange_rate REAL NOT NULL DEFAULT 1,
+        commission_ron REAL NOT NULL DEFAULT 0,
+        total_ron REAL NOT NULL,
+        source TEXT NOT NULL DEFAULT 'manual',
+        reconciliation_status TEXT NOT NULL DEFAULT 'unmatched',
+        receipt_id TEXT,
+        bank_entry_id TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    legacy.close();
+
+    const migrated = createDatabase(dbPath);
+    const txCols = migrated
+      .query<{ name: string }, []>("PRAGMA table_info(transactions)")
+      .all()
+      .map((c) => c.name);
+    const impCols = migrated
+      .query<{ name: string }, []>("PRAGMA table_info(bank_imports)")
+      .all()
+      .map((c) => c.name);
+    const tables = migrated
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
+      .all()
+      .map((t) => t.name);
+
+    expect(txCols).toContain("card_id");
+    expect(impCols).toContain("card_id");
+    expect(impCols).toContain("stored_filename");
+    expect(impCols).toContain("mime_type");
+    expect(impCols).toContain("file_size");
+    expect(tables).toContain("cards");
+    expect(tables).toContain("card_transfers");
+    migrated.close();
   });
 });

@@ -6,7 +6,7 @@ import {
   type CreateTransactionPayload,
   type UpdateTransactionPayload,
 } from "../api";
-import type { Category, FxRate, Transaction } from "../types";
+import type { Card, Category, FxRate, Transaction } from "../types";
 
 const BASE_CURRENCIES = ["RON", "EUR", "USD", "GBP", "CHF", "PLN", "HUF", "BGN"];
 
@@ -40,6 +40,7 @@ export function TransactionModal({
   transaction,
   defaultMonth,
   categories,
+  cards,
   fxRates,
   onClose,
   onSaved,
@@ -47,6 +48,7 @@ export function TransactionModal({
   transaction?: Transaction;
   defaultMonth?: string;
   categories: Category[];
+  cards: Card[];
   fxRates: FxRate[];
   onClose: () => void;
   onSaved: () => void;
@@ -62,6 +64,7 @@ export function TransactionModal({
   const [categoryId, setCategoryId] = useState(() =>
     transaction ? (transaction.category_id ?? "") : getDefaultCategoryId(categories, "expense")
   );
+  const [cardId, setCardId] = useState(transaction?.card_id ?? "");
   const [originalAmount, setOriginalAmount] = useState(
     transaction ? String(transaction.original_amount) : ""
   );
@@ -166,6 +169,7 @@ export function TransactionModal({
           description: description.trim(),
           merchant: merchant.trim(),
           categoryId: categoryId || null,
+          cardId: cardId || null,
           originalAmount: parsedOrig,
           originalCurrency,
           commissionRon: parsedComm,
@@ -189,6 +193,7 @@ export function TransactionModal({
           description: description.trim(),
           merchant: merchant.trim(),
           categoryId: categoryId || null,
+          cardId: cardId || null,
           originalAmount: parsedOrig,
           originalCurrency,
           commissionRon: parsedComm,
@@ -331,6 +336,23 @@ export function TransactionModal({
               />
             </div>
 
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Card</label>
+              <select
+                value={cardId}
+                onChange={(e) => setCardId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+              >
+                <option value="">No card / Cash</option>
+                {cards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.card_type === "credit" ? "Credit" : "Debit"}
+                    {c.last4 ? ` ••${c.last4}` : ""})
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Amount</label>
               <input
@@ -391,7 +413,23 @@ export function TransactionModal({
               />
             </div>
 
-            <div className={originalCurrency === "RON" ? "sm:col-span-2" : ""}>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Card</label>
+              <select
+                value={cardId}
+                onChange={(e) => setCardId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+              >
+                <option value="">No card / Cash</option>
+                {cards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.card_type})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Notes</label>
               <textarea
                 rows={2}

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   ArrowLeftRight,
   BarChart3,
+  CreditCard,
   Landmark,
   Receipt,
   Settings,
@@ -10,6 +11,7 @@ import {
 import { api } from "./api";
 import { BankReconciliationTab } from "./components/BankReconciliationTab";
 import { BudgetsSettingsTab } from "./components/BudgetsSettingsTab";
+import { CardsTab } from "./components/CardsTab";
 import { OverviewTab } from "./components/OverviewTab";
 import { ReceiptsTab } from "./components/ReceiptsTab";
 import { ThemeSelector } from "./components/ThemeSelector";
@@ -23,6 +25,9 @@ import {
 import { useTheme } from "./theme";
 import type {
   BankEntry,
+  BankImport,
+  Card,
+  CardTransfer,
   Category,
   FxRate,
   OverviewReport,
@@ -49,31 +54,41 @@ export function App() {
 
   const [report, setReport] = useState<OverviewReport | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [cards, setCards] = useState<Card[]>([]);
+  const [cardTransfers, setCardTransfers] = useState<CardTransfer[]>([]);
   const [fxRates, setFxRates] = useState<FxRate[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [allUnmatchedTx, setAllUnmatchedTx] = useState<Transaction[]>([]);
   const [bankEntries, setBankEntries] = useState<BankEntry[]>([]);
+  const [bankImports, setBankImports] = useState<BankImport[]>([]);
   const [receipts, setReceipts] = useState<ReceiptType[]>([]);
   const [receiptsLoaded, setReceiptsLoaded] = useState(false);
   const [settings, setSettings] = useState<SettingsStatus | null>(null);
 
   const refreshAll = useCallback(async () => {
-    const [ov, cats, rates, txs, unmatchedTxs, bank, rcps, st] = await Promise.all([
-      api.getOverview(month),
-      api.getCategories(),
-      api.getFxRates(),
-      api.getTransactions({ month }),
-      api.getTransactions({ status: "unmatched" }),
-      api.getBankEntries("all"),
-      api.getReceipts(),
-      api.getSettings(),
-    ]);
+    const [ov, cats, cardList, transfers, rates, txs, unmatchedTxs, bank, imports, rcps, st] =
+      await Promise.all([
+        api.getOverview(month),
+        api.getCategories(),
+        api.getCards(),
+        api.getCardTransfers(),
+        api.getFxRates(),
+        api.getTransactions({ month }),
+        api.getTransactions({ status: "unmatched" }),
+        api.getBankEntries("all"),
+        api.getBankImports(),
+        api.getReceipts(),
+        api.getSettings(),
+      ]);
     setReport(ov);
     setCategories(cats);
+    setCards(cardList);
+    setCardTransfers(transfers);
     setFxRates(rates);
     setTransactions(txs);
     setAllUnmatchedTx(unmatchedTxs);
     setBankEntries(bank);
+    setBankImports(imports);
     setReceipts(rcps);
     setReceiptsLoaded(true);
     setSettings(st);
@@ -87,6 +102,7 @@ export function App() {
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof BarChart3; badge?: number }> = [
     { id: "overview", label: "Charts & Reports", icon: BarChart3 },
+    { id: "cards", label: "Cards", icon: CreditCard, badge: cards.length || undefined },
     { id: "transactions", label: "Income & Expenses", icon: ArrowLeftRight },
     { id: "bank", label: "Bank Matching", icon: Landmark, badge: unmatchedBankCount },
     { id: "receipts", label: "Receipts & Items", icon: Receipt },
@@ -173,8 +189,19 @@ export function App() {
         {tab === "overview" && (
           <OverviewTab
             report={report}
+            cards={cards}
             hrefForTab={hrefForTab}
             onNavigate={navigateToTab}
+          />
+        )}
+        {tab === "cards" && (
+          <CardsTab
+            cards={cards}
+            transfers={cardTransfers}
+            onViewCardTransactions={(cardId) =>
+              navigate({ ...createDefaultRoute("transactions", month), txCardId: cardId })
+            }
+            onChanged={refreshAll}
           />
         )}
         {tab === "transactions" && (
@@ -182,9 +209,11 @@ export function App() {
             month={month}
             transactions={transactions}
             categories={categories}
+            cards={cards}
             fxRates={fxRates}
             filterType={route.txType}
             filterStatus={route.txStatus}
+            filterCardId={route.txCardId}
             search={route.txSearch}
             onFilterChange={setTransactionFilters}
             hrefForReceipt={hrefForReceipt}
@@ -197,8 +226,10 @@ export function App() {
         {tab === "bank" && (
           <BankReconciliationTab
             entries={bankEntries}
+            bankImports={bankImports}
             unmatchedTransactions={allUnmatchedTx}
             categories={categories}
+            cards={cards}
             statusFilter={route.bankStatus}
             onStatusFilterChange={setBankStatus}
             onChanged={refreshAll}
@@ -209,6 +240,7 @@ export function App() {
             receipts={receipts}
             receiptsLoaded={receiptsLoaded}
             categories={categories}
+            cards={cards}
             selectedReceiptId={route.receiptId}
             hrefForReceipt={hrefForReceipt}
             onSelectReceipt={setReceiptId}

@@ -17,6 +17,20 @@ export interface FxRateRow {
   updated_at: string;
 }
 
+export interface CardRow {
+  id: string;
+  name: string;
+  card_type: "debit" | "credit";
+  bank_name: string;
+  last4: string;
+  currency: string;
+  initial_balance_ron: number;
+  credit_limit_ron: number | null;
+  color: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export const DEFAULT_CATEGORIES: Array<{
   id: string;
   name: string;
@@ -49,6 +63,17 @@ export const DEFAULT_FX_RATES: Record<string, number> = {
   HUF: 0.0124,
   BGN: 2.55,
 };
+
+/** Adds a column to an existing SQLite table if it does not already exist. */
+function ensureColumn(db: Database, table: string, column: string, definition: string): void {
+  const columns = db
+    .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
+    .all()
+    .map((c) => c.name);
+  if (!columns.includes(column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
 
 /** Opens and initializes the SQLite database with schema and default seed data. */
 export function createDatabase(dbPath?: string): Database {
@@ -85,6 +110,34 @@ export function createDatabase(dbPath?: string): Database {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS cards (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      card_type TEXT NOT NULL CHECK (card_type IN ('debit', 'credit')),
+      bank_name TEXT NOT NULL DEFAULT '',
+      last4 TEXT NOT NULL DEFAULT '',
+      currency TEXT NOT NULL DEFAULT 'RON',
+      initial_balance_ron REAL NOT NULL DEFAULT 0,
+      credit_limit_ron REAL,
+      color TEXT NOT NULL DEFAULT '#6366f1',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS card_transfers (
+      id TEXT PRIMARY KEY,
+      from_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      to_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      from_card_name TEXT NOT NULL DEFAULT '',
+      to_card_name TEXT NOT NULL DEFAULT '',
+      date TEXT NOT NULL,
+      amount_ron REAL NOT NULL,
+      fee_ron REAL NOT NULL DEFAULT 0,
+      description TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS receipts (
       id TEXT PRIMARY KEY,
       merchant TEXT NOT NULL DEFAULT '',
@@ -119,7 +172,11 @@ export function createDatabase(dbPath?: string): Database {
       filename TEXT NOT NULL,
       bank_name TEXT NOT NULL DEFAULT 'Custom CSV',
       row_count INTEGER NOT NULL DEFAULT 0,
-      imported_at TEXT NOT NULL
+      imported_at TEXT NOT NULL,
+      card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      stored_filename TEXT NOT NULL DEFAULT '',
+      mime_type TEXT NOT NULL DEFAULT 'text/csv',
+      file_size INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS bank_entries (
@@ -147,6 +204,7 @@ export function createDatabase(dbPath?: string): Database {
       description TEXT NOT NULL,
       merchant TEXT NOT NULL DEFAULT '',
       category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+      card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
       original_amount REAL NOT NULL,
       original_currency TEXT NOT NULL DEFAULT 'RON',
       amount_ron REAL NOT NULL,
@@ -161,12 +219,23 @@ export function createDatabase(dbPath?: string): Database {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+  `);
 
+  ensureColumn(db, "transactions", "card_id", "TEXT REFERENCES cards(id) ON DELETE SET NULL");
+  ensureColumn(db, "bank_imports", "card_id", "TEXT REFERENCES cards(id) ON DELETE SET NULL");
+  ensureColumn(db, "bank_imports", "stored_filename", "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, "bank_imports", "mime_type", "TEXT NOT NULL DEFAULT 'text/csv'");
+  ensureColumn(db, "bank_imports", "file_size", "INTEGER NOT NULL DEFAULT 0");
+
+  db.exec(`
     CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date);
     CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category_id);
+    CREATE INDEX IF NOT EXISTS idx_transactions_card ON transactions(card_id);
+    CREATE INDEX IF NOT EXISTS idx_bank_imports_card ON bank_imports(card_id);
     CREATE INDEX IF NOT EXISTS idx_bank_entries_date ON bank_entries(booking_date);
     CREATE INDEX IF NOT EXISTS idx_bank_entries_status ON bank_entries(status);
     CREATE INDEX IF NOT EXISTS idx_receipt_items_receipt ON receipt_items(receipt_id);
+    CREATE INDEX IF NOT EXISTS idx_card_transfers_date ON card_transfers(date);
   `);
 
   const now = new Date().toISOString();

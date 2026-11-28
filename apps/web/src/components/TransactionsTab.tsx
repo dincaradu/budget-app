@@ -2,16 +2,18 @@ import { useState } from "react";
 import { CheckCircle2, Clock, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { api, formatRon } from "../api";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
-import type { Category, FxRate, Transaction } from "../types";
+import type { Card, Category, FxRate, Transaction } from "../types";
 import { TransactionModal } from "./TransactionModal";
 
 export function TransactionsTab({
   month,
   transactions,
   categories,
+  cards,
   fxRates,
   filterType,
   filterStatus,
+  filterCardId,
   search,
   onFilterChange,
   hrefForReceipt,
@@ -21,12 +23,19 @@ export function TransactionsTab({
   month: string;
   transactions: Transaction[];
   categories: Category[];
+  cards: Card[];
   fxRates: FxRate[];
   filterType: TxTypeFilter;
   filterStatus: TxStatusFilter;
+  filterCardId: string;
   search: string;
   onFilterChange: (
-    patch: Partial<{ txType: TxTypeFilter; txStatus: TxStatusFilter; txSearch: string }>
+    patch: Partial<{
+      txType: TxTypeFilter;
+      txStatus: TxStatusFilter;
+      txCardId: string;
+      txSearch: string;
+    }>
   ) => void;
   hrefForReceipt: (id: string) => string;
   onOpenReceipt: (id: string) => void;
@@ -46,12 +55,17 @@ export function TransactionsTab({
   const visibleTransactions = transactions.filter((t) => {
     if (filterType !== "all" && t.type !== filterType) return false;
     if (filterStatus !== "all" && t.reconciliation_status !== filterStatus) return false;
+    if (filterCardId === "unassigned" && t.card_id !== null) return false;
+    if (filterCardId !== "all" && filterCardId !== "unassigned" && t.card_id !== filterCardId) {
+      return false;
+    }
     if (search.trim()) {
       const q = search.toLowerCase();
       return (
         t.description.toLowerCase().includes(q) ||
         t.merchant.toLowerCase().includes(q) ||
-        (t.category_name ?? "").toLowerCase().includes(q)
+        (t.category_name ?? "").toLowerCase().includes(q) ||
+        (t.card_name ?? "").toLowerCase().includes(q)
       );
     }
     return true;
@@ -94,6 +108,20 @@ export function TransactionsTab({
               <option value="unmatched">Unmatched</option>
             </select>
 
+            <select
+              value={filterCardId}
+              onChange={(e) => onFilterChange({ txCardId: e.target.value })}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+            >
+              <option value="all">All cards</option>
+              <option value="unassigned">No card / Cash</option>
+              {cards.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+
             <button
               type="button"
               onClick={() => setAddingTx(true)}
@@ -112,6 +140,7 @@ export function TransactionsTab({
                 <th className="px-4 py-3">Date</th>
                 <th className="px-4 py-3">Description</th>
                 <th className="px-4 py-3">Category</th>
+                <th className="px-4 py-3">Card</th>
                 <th className="px-4 py-3 text-right">Original</th>
                 <th className="px-4 py-3 text-right">Commission</th>
                 <th className="px-4 py-3 text-right">Total (RON)</th>
@@ -123,7 +152,7 @@ export function TransactionsTab({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {visibleTransactions.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
+                  <td colSpan={10} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
                     No transactions found for {month}.
                   </td>
                 </tr>
@@ -171,6 +200,19 @@ export function TransactionsTab({
                         />
                         {tx.category_name ?? "Uncategorized"}
                       </span>
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      {tx.card_name ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-200">
+                          <span
+                            className="h-2 w-2 rounded-full"
+                            style={{ backgroundColor: tx.card_color ?? "#6366f1" }}
+                          />
+                          {tx.card_name}
+                        </span>
+                      ) : (
+                        <span className="text-xs text-slate-400 dark:text-slate-500">—</span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
                       {tx.original_amount.toFixed(2)} {tx.original_currency}
@@ -245,6 +287,7 @@ export function TransactionsTab({
           key={`add-${month}`}
           defaultMonth={month}
           categories={categories}
+          cards={cards}
           fxRates={fxRates}
           onClose={() => setAddingTx(false)}
           onSaved={() => {
@@ -259,6 +302,7 @@ export function TransactionsTab({
           key={editingTx.id}
           transaction={editingTx}
           categories={categories}
+          cards={cards}
           fxRates={fxRates}
           onClose={() => setEditingTx(null)}
           onSaved={() => {

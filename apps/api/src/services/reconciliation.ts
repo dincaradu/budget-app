@@ -12,6 +12,7 @@ export interface BankEntryRecord {
   fee_ron: number;
   is_fee_entry: number;
   status: string;
+  card_id?: string | null;
 }
 
 export interface TransactionCandidateRow {
@@ -21,6 +22,7 @@ export interface TransactionCandidateRow {
   description: string;
   merchant: string;
   category_id: string | null;
+  card_id: string | null;
   original_amount: number;
   original_currency: string;
   amount_ron: number;
@@ -77,7 +79,7 @@ export function findMatchSuggestions(
 
   const candidates = db
     .query<TransactionCandidateRow, [string]>(
-      `SELECT id, type, date, description, merchant, category_id,
+      `SELECT id, type, date, description, merchant, category_id, card_id,
               original_amount, original_currency, amount_ron, exchange_rate,
               commission_ron, total_ron, source, reconciliation_status
        FROM transactions
@@ -168,6 +170,17 @@ export function findMatchSuggestions(
     } else if (overlap > 0) {
       score += 8;
       reasons.push("Partial text match");
+    }
+
+    // Card match adjustment
+    if (entry.card_id && tx.card_id) {
+      if (entry.card_id === tx.card_id) {
+        score += 10;
+        reasons.push("Same card");
+      } else {
+        score -= 25;
+        reasons.push("Different card");
+      }
     }
 
     if (score >= 30) {
