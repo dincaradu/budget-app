@@ -119,7 +119,6 @@ export function App() {
     { id: "bank", label: "Bank Matching", icon: Landmark, badge: unmatchedBankCount },
     { id: "receipts", label: "Receipts & Items", icon: Receipt },
     { id: "rates", label: "Exchange Rates", icon: Coins },
-    { id: "settings", label: "Budgets & AI", icon: Settings },
   ];
 
   return (
@@ -159,6 +158,25 @@ export function App() {
               />
             </label>
             <ThemeSelector theme={theme} onChange={setTheme} />
+            <a
+              href={hrefForTab("settings")}
+              aria-label="Settings"
+              title="Settings"
+              aria-current={tab === "settings" ? "page" : undefined}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  navigateToTab("settings");
+                }
+              }}
+              className={`h-8 w-8 inline-flex items-center justify-center rounded-lg border transition ${
+                tab === "settings"
+                  ? "border-indigo-600 bg-indigo-50 text-indigo-600 dark:border-indigo-400 dark:bg-indigo-950/60 dark:text-indigo-400"
+                  : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-slate-100"
+              }`}
+            >
+              <Settings className="h-4 w-4" />
+            </a>
           </div>
         </div>
 

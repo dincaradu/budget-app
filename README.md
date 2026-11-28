@@ -14,7 +14,7 @@ Full-stack personal budgeting web app built with **Bun + Elysia + PostgreSQL (`B
    ```bash
    bun install
    ```
-2. Optional: copy `.env.example` to `.env` to customize `DATABASE_URL` or add `GEMINI_API_KEY` / `OPENAI_API_KEY` for AI receipt parsing (you can also configure keys in the **Budgets & AI** tab). By default, the API connects to `postgres://budget:budget@localhost:5432/budget`.
+2. Optional: copy `.env.example` to `.env` to customize `DATABASE_URL` or add `GEMINI_API_KEY` / `OPENAI_API_KEY` for AI receipt parsing (you can also configure keys in **Settings**). By default, the API connects to `postgres://budget:budget@localhost:5432/budget`.
 3. Start the PostgreSQL Docker container:
    ```bash
    bun run db:start

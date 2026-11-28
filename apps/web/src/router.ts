@@ -34,7 +34,7 @@ export const TAB_TITLES: Record<TabId, string> = {
   bank: "Bank Matching",
   receipts: "Receipts & Items",
   rates: "Exchange Rates",
-  settings: "Budgets & AI",
+  settings: "Settings",
 };
 
 const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;

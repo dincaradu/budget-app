@@ -4,6 +4,7 @@ import {
   createDefaultRoute,
   isValidMonth,
   parseRoute,
+  TAB_TITLES,
 } from "../src/router";
 
 const DEFAULT_MONTH = "2026-11";
@@ -51,6 +52,7 @@ describe("URL router helpers", () => {
     expect(parseRoute("/settings", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("settings", DEFAULT_MONTH)
     );
+    expect(TAB_TITLES.settings).toBe("Settings");
   });
 
   test("parses receipt IDs including URL-encoded characters and rejects blank IDs", () => {
