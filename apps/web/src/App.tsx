@@ -16,6 +16,7 @@ import { BudgetsSettingsTab } from "./components/BudgetsSettingsTab";
 import { CardsTab } from "./components/CardsTab";
 import { ExchangeRatesTab } from "./components/ExchangeRatesTab";
 import { LoansTab } from "./components/LoansTab";
+import { MonthPicker } from "./components/MonthPicker";
 import { OverviewTab } from "./components/OverviewTab";
 import { ReceiptsTab } from "./components/ReceiptsTab";
 import { ThemeSelector } from "./components/ThemeSelector";
@@ -148,15 +149,7 @@ export function App() {
           </a>
 
           <div className="flex flex-wrap items-center gap-3">
-            <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Month
-              <input
-                type="month"
-                value={month}
-                onChange={(e) => setMonth(e.target.value)}
-                className="ml-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100"
-              />
-            </label>
+            <MonthPicker value={month} onChange={setMonth} />
             <ThemeSelector theme={theme} onChange={setTheme} />
             <a
               href={hrefForTab("settings")}
