@@ -7,10 +7,11 @@ import {
   Percent,
   Receipt,
   Scale,
+  Wallet,
 } from "lucide-react";
-import { formatRon } from "../api";
+import { formatCurrency, formatRon } from "../api";
 import { isPlainLeftClick, type TabId } from "../router";
-import type { Card, Loan, OverviewReport } from "../types";
+import type { Card, Loan, OverviewReport, WalletSummary } from "../types";
 import {
   CategoryDonutChart,
   DailySpendingTrendChart,
@@ -20,6 +21,7 @@ import {
 export function OverviewTab({
   report,
   cards,
+  wallet,
   loans,
   hrefForTab,
   hrefForLoan,
@@ -28,6 +30,7 @@ export function OverviewTab({
 }: {
   report: OverviewReport | null;
   cards: Card[];
+  wallet?: WalletSummary | null;
   loans: Loan[];
   hrefForTab: (tab: TabId) => string;
   hrefForLoan: (loanId: string) => string;
@@ -39,6 +42,7 @@ export function OverviewTab({
   }
 
   const { summary } = report;
+  const effectiveWallet = wallet ?? report.walletSummary ?? null;
 
   return (
     <div className="space-y-6">
@@ -165,6 +169,59 @@ export function OverviewTab({
                   }`}
                 >
                   {formatRon(card.current_balance_ron)}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Cash Wallet Strip */}
+      {effectiveWallet && effectiveWallet.holdings.length > 0 && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div className="flex items-center gap-2">
+              <Wallet className="h-4 w-4 text-emerald-500 dark:text-emerald-400" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Cash Wallet ({formatRon(effectiveWallet.totalBalanceRon)})
+              </h3>
+            </div>
+            <a
+              href={hrefForTab("cards")}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigate("cards");
+                }
+              }}
+              className="text-xs font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+            >
+              Manage wallet &amp; exchanges →
+            </a>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {effectiveWallet.holdings.map((h) => (
+              <div
+                key={h.currency}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5 flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
+                    <span>{h.currency} Cash</span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                    {h.currency !== "RON" ? `≈ ${formatRon(h.current_balance_ron)}` : "Local cash"}
+                  </div>
+                </div>
+                <div
+                  className={`text-sm font-bold whitespace-nowrap tabular-nums ${
+                    h.current_balance < 0
+                      ? "text-rose-600 dark:text-rose-400"
+                      : "text-slate-900 dark:text-slate-100"
+                  }`}
+                >
+                  {formatCurrency(h.current_balance, h.currency)}
                 </div>
               </div>
             ))}

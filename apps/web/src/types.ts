@@ -64,10 +64,61 @@ export interface Card {
   tx_count: number;
   transfers_in_ron: number;
   transfers_out_ron: number;
+  exchanges_in_ron?: number;
+  exchanges_out_ron?: number;
   statement_count: number;
   current_balance_ron: number;
   created_at: string;
   updated_at: string;
+}
+
+export type WalletCoverageStatus = "covered" | "partial" | "none";
+
+export interface WalletCurrencyHolding {
+  currency: string;
+  initial_balance: number;
+  cash_income: number;
+  cash_expenses: number;
+  exchanges_in: number;
+  exchanges_out: number;
+  fees_ron: number;
+  current_balance: number;
+  fx_rate_to_ron: number;
+  current_balance_ron: number;
+  notes: string;
+  updated_at: string | null;
+}
+
+export interface WalletSummary {
+  totalBalanceRon: number;
+  currencyCount: number;
+  holdings: WalletCurrencyHolding[];
+}
+
+export interface CurrencyExchange {
+  id: string;
+  date: string;
+  from_source_type: "wallet" | "card";
+  from_card_id: string | null;
+  from_card_name: string;
+  from_card_type?: "debit" | "credit" | null;
+  from_card_color?: string | null;
+  from_currency: string;
+  from_amount: number;
+  from_amount_ron: number;
+  to_source_type: "wallet" | "card";
+  to_card_id: string | null;
+  to_card_name: string;
+  to_card_type?: "debit" | "credit" | null;
+  to_card_color?: string | null;
+  to_currency: string;
+  to_amount: number;
+  to_amount_ron: number;
+  exchange_rate: number;
+  fee_ron: number;
+  description: string;
+  notes: string;
+  created_at: string;
 }
 
 export interface CardTransfer {
@@ -150,6 +201,11 @@ export interface Transaction {
   recurring_is_variable?: number | boolean | null;
   recurring_expense_type?: RecurringExpenseType | null;
   recurring_period_month?: string | null;
+  wallet_coverage_status?: WalletCoverageStatus | null;
+  wallet_covered_amount?: number | null;
+  wallet_uncovered_amount?: number | null;
+  wallet_available_before?: number | null;
+  uncovered_ron?: number | null;
   notes: string;
 }
 
@@ -181,7 +237,12 @@ export interface RecurringOccurrence {
   effective_date: string;
   currency: string;
   fx_rate_to_ron: number;
+  fx_rate_date?: string | null;
+  fx_rate_source?: string | null;
   amount_ron: number;
+  wallet_coverage_status?: WalletCoverageStatus | null;
+  wallet_covered_amount?: number | null;
+  wallet_uncovered_amount?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -446,6 +507,7 @@ export interface OverviewReport {
     debitBalanceRon: number;
     creditBalanceRon: number;
   };
+  walletSummary?: WalletSummary;
   loansSummary?: {
     loanCount: number;
     totalRemainingRon: number;

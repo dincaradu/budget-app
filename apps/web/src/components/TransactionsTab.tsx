@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { CalendarClock, CheckCircle2, Clock, Lock, Pencil, Plus, Search, SkipForward, Trash2 } from "lucide-react";
-import { api, formatRon } from "../api";
+import { CalendarClock, CheckCircle2, Clock, Lock, Pencil, Plus, Search, SkipForward, Trash2, Wallet } from "lucide-react";
+import { api, formatCurrency, formatRon } from "../api";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
-import type { Card, Category, FxRate, Loan, Transaction } from "../types";
+import type { Card, Category, FxRate, Loan, Transaction, WalletSummary } from "../types";
 import { DelayLoanInstallmentDialog, PayLoanInstallmentDialog } from "./LoanModals";
 import { ConfirmRecurringDialog } from "./RecurringModals";
 import { TransactionModal } from "./TransactionModal";
@@ -12,6 +12,7 @@ export function TransactionsTab({
   transactions,
   categories,
   cards,
+  wallet: _wallet,
   fxRates,
   loans,
   filterType,
@@ -31,6 +32,7 @@ export function TransactionsTab({
   transactions: Transaction[];
   categories: Category[];
   cards: Card[];
+  wallet?: WalletSummary | null;
   fxRates: FxRate[];
   loans: Loan[];
   filterType: TxTypeFilter;
@@ -134,8 +136,8 @@ export function TransactionsTab({
               onChange={(e) => onFilterChange({ txCardId: e.target.value })}
               className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
             >
-              <option value="all">All cards</option>
-              <option value="unassigned">No card / Cash</option>
+              <option value="all">All cards &amp; wallet</option>
+              <option value="unassigned">Cash Wallet</option>
               {cards.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -304,17 +306,20 @@ export function TransactionsTab({
                           {tx.card_name}
                         </span>
                       ) : (
-                        <span className="text-xs text-slate-400 dark:text-slate-500">—</span>
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                          <Wallet className="h-3 w-3" />
+                          Cash Wallet
+                        </span>
                       )}
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
                       {tx.original_amount.toFixed(2)} {tx.original_currency}
                       {tx.original_currency !== "RON" && (
                         <div
-                          className="text-[10px] text-slate-400 dark:text-slate-500 flex items-center justify-end gap-1"
+                          className="text-[10px] text-slate-400 dark:text-slate-500 flex flex-col items-end gap-0.5"
                           title={
                             tx.exchange_rate_date
-                              ? `BNR rate from ${tx.exchange_rate_date}`
+                              ? `Closest ${tx.exchange_rate_source === "bnr" ? "BNR" : "ref"} rate from ${tx.exchange_rate_date}`
                               : tx.exchange_rate_source === "bank"
                                 ? "Bank settled FX rate"
                                 : tx.exchange_rate_source === "custom"
@@ -322,20 +327,40 @@ export function TransactionsTab({
                                   : "Reference FX rate"
                           }
                         >
-                          <span>@{tx.exchange_rate}</span>
-                          {tx.exchange_rate_source === "bnr" ? (
-                            <span className="rounded bg-emerald-100/80 dark:bg-emerald-950/60 px-1 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
-                              BNR
+                          <div className="flex items-center justify-end gap-1">
+                            <span>@{tx.exchange_rate}</span>
+                            {isPlanned && tx.wallet_coverage_status === "covered" ? (
+                              <span className="rounded bg-emerald-100 dark:bg-emerald-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                {tx.original_currency} Wallet
+                              </span>
+                            ) : isPlanned && tx.wallet_coverage_status === "partial" ? (
+                              <span className="rounded bg-amber-100 dark:bg-amber-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                                Partial Wallet
+                              </span>
+                            ) : isPlanned && tx.wallet_coverage_status === "none" ? (
+                              <span className="rounded bg-indigo-100/80 dark:bg-indigo-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                Auto FX{tx.exchange_rate_date ? ` (${tx.exchange_rate_date})` : ""}
+                              </span>
+                            ) : tx.exchange_rate_source === "bnr" ? (
+                              <span className="rounded bg-emerald-100/80 dark:bg-emerald-950/60 px-1 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                BNR
+                              </span>
+                            ) : tx.exchange_rate_source === "custom" ? (
+                              <span className="rounded bg-amber-100/80 dark:bg-amber-950/60 px-1 py-0.2 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                                Custom
+                              </span>
+                            ) : tx.exchange_rate_source === "bank" ? (
+                              <span className="rounded bg-indigo-100/80 dark:bg-indigo-950/60 px-1 py-0.2 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                Bank
+                              </span>
+                            ) : null}
+                          </div>
+                          {isPlanned && tx.wallet_coverage_status === "partial" && (
+                            <span className="text-[9px] text-amber-700 dark:text-amber-300">
+                              {tx.wallet_covered_amount?.toFixed(2)} {tx.original_currency} wallet +{" "}
+                              {tx.wallet_uncovered_amount?.toFixed(2)} {tx.original_currency} FX
                             </span>
-                          ) : tx.exchange_rate_source === "custom" ? (
-                            <span className="rounded bg-amber-100/80 dark:bg-amber-950/60 px-1 py-0.2 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
-                              Custom
-                            </span>
-                          ) : tx.exchange_rate_source === "bank" ? (
-                            <span className="rounded bg-indigo-100/80 dark:bg-indigo-950/60 px-1 py-0.2 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
-                              Bank
-                            </span>
-                          ) : null}
+                          )}
                         </div>
                       )}
                     </td>
@@ -347,8 +372,35 @@ export function TransactionsTab({
                         tx.type === "income" ? "text-emerald-600 dark:text-emerald-400" : "text-slate-900 dark:text-slate-100"
                       }`}
                     >
-                      {tx.type === "income" ? "+" : "-"}
-                      {formatRon(tx.total_ron)}
+                      {isPlanned &&
+                      tx.original_currency !== "RON" &&
+                      tx.wallet_coverage_status === "covered" ? (
+                        <div>
+                          <div className="text-emerald-700 dark:text-emerald-300">
+                            -{formatCurrency(tx.original_amount, tx.original_currency)}
+                          </div>
+                          <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
+                            ≈ {formatRon(tx.total_ron)}
+                          </div>
+                        </div>
+                      ) : isPlanned &&
+                        tx.original_currency !== "RON" &&
+                        tx.wallet_coverage_status === "partial" ? (
+                        <div>
+                          <div>
+                            -{formatCurrency(tx.wallet_covered_amount ?? 0, tx.original_currency)} +{" "}
+                            {formatRon(tx.uncovered_ron ?? 0)}
+                          </div>
+                          <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
+                            Full equiv: {formatRon(tx.total_ron)}
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          {tx.type === "income" ? "+" : "-"}
+                          {formatRon(tx.total_ron)}
+                        </>
+                      )}
                     </td>
                     <td
                       className={`px-4 py-3 text-right whitespace-nowrap font-semibold tabular-nums ${

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   ArrowLeftRight,
   ArrowRight,
+  Coins,
   CreditCard,
   Landmark,
   Pencil,
@@ -10,8 +11,16 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import { api, formatRon } from "../api";
-import type { Card, CardTransfer } from "../types";
+import { api, formatCurrency, formatRon } from "../api";
+import type {
+  Card,
+  CardTransfer,
+  CurrencyExchange,
+  FxRate,
+  WalletCurrencyHolding,
+  WalletSummary,
+} from "../types";
+import { CurrencyExchangeModal, WalletBalanceModal } from "./WalletModals";
 
 const CARD_COLORS = [
   "#6366f1",
@@ -593,11 +602,17 @@ function TransferModal({
 export function CardsTab({
   cards,
   transfers,
+  wallet,
+  exchanges,
+  fxRates,
   onViewCardTransactions,
   onChanged,
 }: {
   cards: Card[];
   transfers: CardTransfer[];
+  wallet: WalletSummary | null;
+  exchanges: CurrencyExchange[];
+  fxRates: FxRate[];
   onViewCardTransactions: (cardId: string) => void;
   onChanged: () => void;
 }) {
@@ -605,29 +620,64 @@ export function CardsTab({
   const [editingCard, setEditingCard] = useState<Card | null>(null);
   const [transferFromId, setTransferFromId] = useState<string | null>(null);
 
+  const [addingWalletCurrency, setAddingWalletCurrency] = useState(false);
+  const [editingHolding, setEditingHolding] = useState<WalletCurrencyHolding | null>(null);
+  const [exchangeConfig, setExchangeConfig] = useState<{
+    fromSource?: "wallet" | "card";
+    fromCurrency?: string;
+    fromCardId?: string;
+    toSource?: "wallet" | "card";
+    toCurrency?: string;
+  } | null>(null);
+
   const debitCards = cards.filter((c) => c.card_type === "debit");
   const creditCards = cards.filter((c) => c.card_type === "credit");
-  const totalBalance = cards.reduce((s, c) => s + c.current_balance_ron, 0);
+  const totalCardBalance = cards.reduce((s, c) => s + c.current_balance_ron, 0);
   const debitBalance = debitCards.reduce((s, c) => s + c.current_balance_ron, 0);
   const creditBalance = creditCards.reduce((s, c) => s + c.current_balance_ron, 0);
+  const walletTotalRon = wallet?.totalBalanceRon ?? 0;
+  const totalLiquidityRon = totalCardBalance + walletTotalRon;
+  const holdings = wallet?.holdings ?? [];
 
   return (
     <div className="space-y-6">
       {/* KPI Summary */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
           <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>Total Across Cards ({cards.length})</span>
+            <span>Total Liquidity (Cards + Cash)</span>
             <Wallet className="h-4 w-4 text-indigo-500" />
           </div>
           <div
             className={`mt-2 text-2xl font-bold ${
-              totalBalance < 0
+              totalLiquidityRon < 0
                 ? "text-rose-600 dark:text-rose-400"
                 : "text-slate-900 dark:text-slate-100"
             }`}
           >
-            {formatRon(totalBalance)}
+            {formatRon(totalLiquidityRon)}
+          </div>
+          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+            {cards.length} cards · {holdings.length} wallet currencies
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+            <span>Cash Wallet ({holdings.length})</span>
+            <Coins className="h-4 w-4 text-emerald-500" />
+          </div>
+          <div
+            className={`mt-2 text-2xl font-bold ${
+              walletTotalRon < 0
+                ? "text-rose-600 dark:text-rose-400"
+                : "text-slate-900 dark:text-slate-100"
+            }`}
+          >
+            {formatRon(walletTotalRon)}
+          </div>
+          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+            Multi-currency physical cash
           </div>
         </div>
 
@@ -656,6 +706,174 @@ export function CardsTab({
             {formatRon(creditBalance)}
           </div>
         </div>
+      </div>
+
+      {/* Cash Wallet Section */}
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Cash Wallet (Multi-Currency)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Hold cash across currencies, exchange between currencies or cards, and cover future foreign-currency bills automatically.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setExchangeConfig({ fromSource: "wallet", toSource: "wallet" })}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Coins className="h-4 w-4 text-indigo-500" />
+              Exchange Currency
+            </button>
+            <button
+              type="button"
+              onClick={() => setAddingWalletCurrency(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+            >
+              <Plus className="h-4 w-4" />
+              Add Currency
+            </button>
+          </div>
+        </div>
+
+        {holdings.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-8 text-center space-y-2.5">
+            <Wallet className="h-8 w-8 mx-auto text-slate-300 dark:text-slate-600" />
+            <div className="text-sm font-medium text-slate-700 dark:text-slate-200">
+              Your Cash Wallet is empty
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+              Add starting cash in RON, EUR, USD, or any currency, or withdraw/exchange from a card. Simulated cash payments in foreign currencies will automatically check your wallet first.
+            </p>
+            <div className="pt-1 flex justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => setAddingWalletCurrency(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Set Opening Cash
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {holdings.map((h) => (
+              <div
+                key={h.currency}
+                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden flex flex-col justify-between"
+              >
+                <div className="h-1.5 w-full bg-emerald-500" />
+                <div className="p-5 space-y-3.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          {h.currency} Cash
+                        </span>
+                        <span className="rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 text-[10px] font-semibold uppercase text-emerald-700 dark:text-emerald-300">
+                          Wallet
+                        </span>
+                      </div>
+                      {h.notes && (
+                        <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                          {h.notes}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[11px] uppercase tracking-wide text-slate-400 dark:text-slate-500">
+                      Available Cash
+                    </div>
+                    <div
+                      className={`mt-0.5 text-2xl font-bold tabular-nums ${
+                        h.current_balance < 0
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-slate-900 dark:text-slate-100"
+                      }`}
+                    >
+                      {formatCurrency(h.current_balance, h.currency)}
+                    </div>
+                    {h.currency !== "RON" && (
+                      <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        ≈ {formatRon(h.current_balance_ron)} (@{h.fx_rate_to_ron})
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800 pt-2.5 flex flex-wrap gap-x-3 gap-y-1">
+                    <span>Opening: {formatCurrency(h.initial_balance, h.currency)}</span>
+                    {h.exchanges_in > 0 && (
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        +{h.exchanges_in.toFixed(2)} exch in
+                      </span>
+                    )}
+                    {h.exchanges_out > 0 && (
+                      <span className="text-amber-600 dark:text-amber-400">
+                        -{h.exchanges_out.toFixed(2)} exch out
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExchangeConfig({
+                            fromSource: "wallet",
+                            fromCurrency: h.currency,
+                            toSource: "wallet",
+                            toCurrency: h.currency === "EUR" ? "RON" : "EUR",
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <Coins className="h-3 w-3" /> Exchange
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onViewCardTransactions("unassigned")}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50"
+                      >
+                        Cash Tx
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setEditingHolding(h)}
+                        aria-label={`Edit ${h.currency} wallet`}
+                        className="rounded p-1.5 text-slate-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      {h.updated_at !== null && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.deleteWalletBalance(h.currency);
+                            onChanged();
+                          }}
+                          aria-label={`Reset ${h.currency} opening balance`}
+                          title="Remove opening balance entry"
+                          className="rounded p-1.5 text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Action Bar */}
@@ -820,6 +1038,111 @@ export function CardsTab({
         </div>
       )}
 
+      {/* Currency Exchanges & Cash Movements History */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-3.5">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Currency Exchanges &amp; Cash Movements ({exchanges.length})
+          </h3>
+        </div>
+
+        {exchanges.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-400 dark:text-slate-500">
+            No currency exchanges or cash withdrawals recorded yet.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-left text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <th className="px-4 py-2.5">Date</th>
+                  <th className="px-4 py-2.5">Route</th>
+                  <th className="px-4 py-2.5">Description</th>
+                  <th className="px-4 py-2.5 text-right">Out</th>
+                  <th className="px-4 py-2.5 text-right">In</th>
+                  <th className="px-4 py-2.5 text-right">Fee</th>
+                  <th className="px-4 py-2.5" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {exchanges.map((ex) => (
+                  <tr key={ex.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/60">
+                    <td className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      {ex.date}
+                    </td>
+                    <td className="px-4 py-3 text-xs font-medium text-slate-800 dark:text-slate-200">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{
+                            backgroundColor:
+                              ex.from_source_type === "wallet"
+                                ? "#10b981"
+                                : ex.from_card_color ?? "#64748b",
+                          }}
+                        />
+                        {ex.from_source_type === "wallet"
+                          ? `${ex.from_currency} Wallet`
+                          : ex.from_card_name || "Card"}
+                        <ArrowRight className="h-3 w-3 text-slate-400" />
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{
+                            backgroundColor:
+                              ex.to_source_type === "wallet"
+                                ? "#10b981"
+                                : ex.to_card_color ?? "#64748b",
+                          }}
+                        />
+                        {ex.to_source_type === "wallet"
+                          ? `${ex.to_currency} Wallet`
+                          : ex.to_card_name || "Card"}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+                      <div>{ex.description}</div>
+                      {ex.from_currency !== ex.to_currency && (
+                        <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                          1 {ex.from_currency} = {ex.exchange_rate} {ex.to_currency}
+                          {ex.notes ? ` · ${ex.notes}` : ""}
+                        </div>
+                      )}
+                      {ex.from_currency === ex.to_currency && ex.notes && (
+                        <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                          {ex.notes}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                      -{formatCurrency(ex.from_amount, ex.from_currency)}
+                    </td>
+                    <td className="px-4 py-3 text-right text-xs font-semibold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                      +{formatCurrency(ex.to_amount, ex.to_currency)}
+                    </td>
+                    <td className="px-4 py-3 text-right text-xs text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                      {ex.fee_ron > 0 ? formatRon(ex.fee_ron) : "—"}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.deleteExchange(ex.id);
+                          onChanged();
+                        }}
+                        aria-label={`Delete exchange ${ex.description}`}
+                        className="rounded p-1 text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {/* Transfers History */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
         <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-3.5">
@@ -929,6 +1252,40 @@ export function CardsTab({
           onClose={() => setTransferFromId(null)}
           onSaved={() => {
             setTransferFromId(null);
+            onChanged();
+          }}
+        />
+      )}
+
+      {(addingWalletCurrency || editingHolding) && (
+        <WalletBalanceModal
+          holding={editingHolding ?? undefined}
+          existingCurrencies={holdings.map((h) => h.currency)}
+          onClose={() => {
+            setAddingWalletCurrency(false);
+            setEditingHolding(null);
+          }}
+          onSaved={() => {
+            setAddingWalletCurrency(false);
+            setEditingHolding(null);
+            onChanged();
+          }}
+        />
+      )}
+
+      {exchangeConfig !== null && (
+        <CurrencyExchangeModal
+          wallet={wallet}
+          cards={cards}
+          fxRates={fxRates}
+          initialFromSource={exchangeConfig.fromSource}
+          initialFromCurrency={exchangeConfig.fromCurrency}
+          initialFromCardId={exchangeConfig.fromCardId}
+          initialToSource={exchangeConfig.toSource}
+          initialToCurrency={exchangeConfig.toCurrency}
+          onClose={() => setExchangeConfig(null)}
+          onSaved={() => {
+            setExchangeConfig(null);
             onChanged();
           }}
         />

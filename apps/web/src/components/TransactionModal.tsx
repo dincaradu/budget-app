@@ -506,7 +506,7 @@ export function TransactionModal({
                 onChange={(e) => setCardId(e.target.value)}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
               >
-                <option value="">No card / Cash</option>
+                <option value="">Cash Wallet</option>
                 {cards.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name} ({c.card_type === "credit" ? "Credit" : "Debit"}

@@ -7,6 +7,7 @@ import type {
   CardTransfer,
   Category,
   ColumnMapping,
+  CurrencyExchange,
   CustomInstallmentInput,
   FxRate,
   FxRateHistoryRow,
@@ -25,6 +26,7 @@ import type {
   RecurringFrequency,
   SettingsStatus,
   Transaction,
+  WalletSummary,
 } from "./types";
 
 export interface CreateTransactionPayload {
@@ -183,6 +185,48 @@ export const api = {
     }),
   deleteCardTransfer: (id: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/card-transfers/${id}`, { method: "DELETE" }),
+
+  getWallet: () => jsonFetch<WalletSummary>("/api/wallet"),
+  setWalletBalance: (currency: string, body: { initialBalance: number; notes?: string }) =>
+    jsonFetch<WalletSummary>(`/api/wallet/balances/${encodeURIComponent(currency)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteWalletBalance: (currency: string) =>
+    jsonFetch<WalletSummary>(`/api/wallet/balances/${encodeURIComponent(currency)}`, {
+      method: "DELETE",
+    }),
+
+  getExchanges: (params?: { currency?: string; month?: string; cardId?: string }) => {
+    const qs = new URLSearchParams(
+      Object.entries(params ?? {}).filter(([, v]) => Boolean(v)) as Array<[string, string]>
+    ).toString();
+    return jsonFetch<CurrencyExchange[]>(`/api/exchanges${qs ? `?${qs}` : ""}`);
+  },
+  createExchange: (body: {
+    date: string;
+    fromSourceType: "wallet" | "card";
+    fromCardId?: string | null;
+    fromCurrency?: string;
+    fromAmount: number;
+    toSourceType: "wallet" | "card";
+    toCardId?: string | null;
+    toCurrency?: string;
+    toAmount: number;
+    feeRon?: number;
+    description?: string;
+    notes?: string;
+  }) =>
+    jsonFetch<{ exchange: CurrencyExchange; wallet: WalletSummary }>("/api/exchanges", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteExchange: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/exchanges/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 
   getTransactions: (params: Record<string, string>) => {
     const qs = new URLSearchParams(
@@ -598,4 +642,12 @@ export function formatRon(value: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })} RON`;
+}
+
+export function formatCurrency(value: number, currency: string): string {
+  const safe = Math.abs(value) < 0.0001 ? 0 : value;
+  return `${safe.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} ${currency}`;
 }

@@ -36,6 +36,7 @@ import type {
   Card,
   CardTransfer,
   Category,
+  CurrencyExchange,
   FxRate,
   Loan,
   OverviewReport,
@@ -43,6 +44,7 @@ import type {
   RecurringExpense,
   SettingsStatus,
   Transaction,
+  WalletSummary,
 } from "./types";
 
 export function App() {
@@ -69,6 +71,8 @@ export function App() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [cards, setCards] = useState<Card[]>([]);
   const [cardTransfers, setCardTransfers] = useState<CardTransfer[]>([]);
+  const [wallet, setWallet] = useState<WalletSummary | null>(null);
+  const [exchanges, setExchanges] = useState<CurrencyExchange[]>([]);
   const [loans, setLoans] = useState<Loan[]>([]);
   const [recurringExpenses, setRecurringExpenses] = useState<RecurringExpense[]>([]);
   const [fxRates, setFxRates] = useState<FxRate[]>([]);
@@ -86,6 +90,8 @@ export function App() {
       cats,
       cardList,
       transfers,
+      walletSummary,
+      exchangeList,
       loanList,
       recurringList,
       rates,
@@ -100,6 +106,8 @@ export function App() {
       api.getCategories(),
       api.getCards(),
       api.getCardTransfers(),
+      api.getWallet(),
+      api.getExchanges(),
       api.getLoans(),
       api.getRecurringExpenses(month),
       api.getFxRates(),
@@ -114,6 +122,8 @@ export function App() {
     setCategories(cats);
     setCards(cardList);
     setCardTransfers(transfers);
+    setWallet(walletSummary);
+    setExchanges(exchangeList);
     setLoans(loanList);
     setRecurringExpenses(recurringList);
     setFxRates(rates);
@@ -138,7 +148,7 @@ export function App() {
     { id: "overview", label: "Charts & Reports", icon: BarChart3 },
     { id: "transactions", label: "Income & Expenses", icon: ArrowLeftRight },
     { id: "recurring", label: "Recurring", icon: Repeat, badge: activeRecurringCount || undefined },
-    { id: "cards", label: "Cards", icon: CreditCard, badge: cards.length || undefined },
+    { id: "cards", label: "Cards & Wallet", icon: CreditCard, badge: cards.length || undefined },
     { id: "loans", label: "Loans", icon: Banknote, badge: activeLoansCount || undefined },
     { id: "bank", label: "Bank Matching", icon: Landmark, badge: unmatchedBankCount },
     { id: "receipts", label: "Receipts & Items", icon: Receipt },
@@ -237,6 +247,7 @@ export function App() {
           <OverviewTab
             report={report}
             cards={cards}
+            wallet={wallet}
             loans={loans}
             hrefForTab={hrefForTab}
             hrefForLoan={hrefForLoan}
@@ -252,6 +263,7 @@ export function App() {
             transactions={transactions}
             categories={categories}
             cards={cards}
+            wallet={wallet}
             fxRates={fxRates}
             loans={loans}
             filterType={route.txType}
@@ -291,6 +303,9 @@ export function App() {
           <CardsTab
             cards={cards}
             transfers={cardTransfers}
+            wallet={wallet}
+            exchanges={exchanges}
+            fxRates={fxRates}
             onViewCardTransactions={(cardId) =>
               navigate({ ...createDefaultRoute("transactions", month), txCardId: cardId })
             }

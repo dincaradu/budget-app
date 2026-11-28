@@ -32,7 +32,7 @@ export const TAB_TITLES: Record<TabId, string> = {
   overview: "Charts & Reports",
   transactions: "Income & Expenses",
   recurring: "Recurring Expenses",
-  cards: "Cards",
+  cards: "Cards & Wallet",
   loans: "Loans",
   bank: "Bank Matching",
   receipts: "Receipts & Items",

@@ -40,9 +40,14 @@ export function computeTotalRon(
     : round2(Math.max(0, safeAmount - safeCommission));
 }
 
+export interface FxRateLookup {
+  lookupForDate(currency: string, date?: string): RateLookupResult;
+}
+
 /**
  * Looks up the reference rate to RON for a currency code and optional date (`YYYY-MM-DD`).
- * Prefers historical BNR rates on or before `date`, falling back to current `fx_rates`.
+ * Prefers historical BNR rates on or before `date`, then closest future BNR rate after `date`,
+ * falling back to current `fx_rates`.
  */
 export async function getRateInfoForDate(
   db: DbClient,
@@ -76,6 +81,27 @@ export async function getRateInfoForDate(
         source: historyRow.source === "bnr" ? "bnr" : "manual",
       };
     }
+
+    const futureHistoryRow = await db.queryOne<{
+      rate_to_ron: number;
+      rate_date: string;
+      source: string;
+    }>(
+      `SELECT rate_to_ron, rate_date, source
+       FROM fx_rate_history
+       WHERE currency = $1 AND rate_date > $2
+       ORDER BY rate_date ASC
+       LIMIT 1`,
+      [code, normalizedDate]
+    );
+    if (futureHistoryRow) {
+      return {
+        currency: code,
+        rateToRon: Number(futureHistoryRow.rate_to_ron),
+        rateDate: futureHistoryRow.rate_date,
+        source: futureHistoryRow.source === "bnr" ? "bnr" : "manual",
+      };
+    }
   }
 
   const row = await db.queryOne<{
@@ -96,6 +122,117 @@ export async function getRateInfoForDate(
   }
 
   return { currency: code, rateToRon: 1, rateDate: null, source: "manual" };
+}
+
+/**
+ * Loads `fx_rates` and `fx_rate_history` into memory once for fast synchronous
+ * closest-date lookups across timelines and reports.
+ */
+export async function buildFxRateLookup(db: DbClient): Promise<FxRateLookup> {
+  const [rateRows, historyRows] = await Promise.all([
+    db.queryAll<{
+      currency: string;
+      rate_to_ron: number;
+      rate_date: string | null;
+      source: string | null;
+    }>("SELECT currency, rate_to_ron, rate_date, source FROM fx_rates"),
+    db.queryAll<{
+      currency: string;
+      rate_date: string;
+      rate_to_ron: number;
+      source: string;
+    }>(
+      "SELECT currency, rate_date, rate_to_ron, source FROM fx_rate_history ORDER BY currency ASC, rate_date ASC"
+    ),
+  ]);
+
+  const currentMap = new Map<
+    string,
+    { rateToRon: number; rateDate: string | null; source: "bnr" | "manual" | "seed" }
+  >();
+  for (const r of rateRows) {
+    const code = r.currency.trim().toUpperCase();
+    const src = r.source === "bnr" ? "bnr" : r.source === "seed" ? "seed" : "manual";
+    currentMap.set(code, {
+      rateToRon: Number(r.rate_to_ron),
+      rateDate: r.rate_date ?? null,
+      source: src,
+    });
+  }
+
+  const historyByCurrency = new Map<
+    string,
+    Array<{ rateDate: string; rateToRon: number; source: "bnr" | "manual" }>
+  >();
+  for (const h of historyRows) {
+    const code = h.currency.trim().toUpperCase();
+    let list = historyByCurrency.get(code);
+    if (!list) {
+      list = [];
+      historyByCurrency.set(code, list);
+    }
+    list.push({
+      rateDate: h.rate_date,
+      rateToRon: Number(h.rate_to_ron),
+      source: h.source === "bnr" ? "bnr" : "manual",
+    });
+  }
+
+  return {
+    lookupForDate(currency: string, date?: string): RateLookupResult {
+      const code = currency.trim().toUpperCase() || "RON";
+      if (code === "RON") {
+        return { currency: "RON", rateToRon: 1, rateDate: null, source: "ron" };
+      }
+
+      const normalizedDate = date?.trim().slice(0, 10);
+      const history = historyByCurrency.get(code);
+      if (history && history.length > 0 && normalizedDate && /^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) {
+        // Binary search for latest entry with rateDate <= normalizedDate
+        let lo = 0;
+        let hi = history.length - 1;
+        let bestBeforeIdx = -1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (history[mid].rateDate <= normalizedDate) {
+            bestBeforeIdx = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (bestBeforeIdx >= 0) {
+          const hit = history[bestBeforeIdx];
+          return {
+            currency: code,
+            rateToRon: hit.rateToRon,
+            rateDate: hit.rateDate,
+            source: hit.source,
+          };
+        }
+        // Fallback to earliest historical rate after normalizedDate
+        const firstAfter = history[0];
+        return {
+          currency: code,
+          rateToRon: firstAfter.rateToRon,
+          rateDate: firstAfter.rateDate,
+          source: firstAfter.source,
+        };
+      }
+
+      const cur = currentMap.get(code);
+      if (cur) {
+        return {
+          currency: code,
+          rateToRon: cur.rateToRon,
+          rateDate: cur.rateDate,
+          source: cur.source,
+        };
+      }
+
+      return { currency: code, rateToRon: 1, rateDate: null, source: "manual" };
+    },
+  };
 }
 
 /** Looks up the reference rate to RON for a currency code (and optional date). */

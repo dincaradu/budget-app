@@ -189,6 +189,33 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS wallet_balances (
+      currency TEXT PRIMARY KEY,
+      initial_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
+      notes TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS currency_exchanges (
+      id TEXT PRIMARY KEY,
+      date TEXT NOT NULL,
+      from_source_type TEXT NOT NULL CHECK (from_source_type IN ('wallet', 'card')),
+      from_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      from_card_name TEXT NOT NULL DEFAULT '',
+      from_currency TEXT NOT NULL DEFAULT 'RON',
+      from_amount DOUBLE PRECISION NOT NULL,
+      from_amount_ron DOUBLE PRECISION NOT NULL,
+      to_source_type TEXT NOT NULL CHECK (to_source_type IN ('wallet', 'card')),
+      to_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      to_card_name TEXT NOT NULL DEFAULT '',
+      to_currency TEXT NOT NULL DEFAULT 'EUR',
+      to_amount DOUBLE PRECISION NOT NULL,
+      to_amount_ron DOUBLE PRECISION NOT NULL,
+      exchange_rate DOUBLE PRECISION NOT NULL,
+      fee_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
+      description TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    )`,
     `CREATE TABLE IF NOT EXISTS receipts (
       id TEXT PRIMARY KEY,
       merchant TEXT NOT NULL DEFAULT '',
@@ -453,6 +480,9 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     "CREATE INDEX IF NOT EXISTS idx_bank_entries_status ON bank_entries(status)",
     "CREATE INDEX IF NOT EXISTS idx_receipt_items_receipt ON receipt_items(receipt_id)",
     "CREATE INDEX IF NOT EXISTS idx_card_transfers_date ON card_transfers(date)",
+    "CREATE INDEX IF NOT EXISTS idx_currency_exchanges_date ON currency_exchanges(date)",
+    "CREATE INDEX IF NOT EXISTS idx_currency_exchanges_from_card ON currency_exchanges(from_card_id)",
+    "CREATE INDEX IF NOT EXISTS idx_currency_exchanges_to_card ON currency_exchanges(to_card_id)",
     "CREATE INDEX IF NOT EXISTS idx_loan_installments_loan ON loan_installments(loan_id)",
     "CREATE INDEX IF NOT EXISTS idx_loan_installments_due ON loan_installments(effective_due_date)",
     "CREATE INDEX IF NOT EXISTS idx_loan_installments_status ON loan_installments(status)",

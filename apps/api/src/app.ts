@@ -5,14 +5,24 @@ import { basename, join, resolve } from "node:path";
 import { newId, type DbClient } from "./db";
 import { getBnrSyncStatus, syncBnrRates } from "./services/bnr";
 import {
+  buildFxRateLookup,
   computeTotalRon,
   getRateInfoForDate,
   getRateToRon,
   normalizeToRon,
   round2,
   round4,
+  round6,
   type ExchangeRateSource,
+  type FxRateLookup,
 } from "./services/currency";
+import {
+  applyDynamicSimulationToTimeline,
+  getWalletSummary,
+  type DynamicTimelineRow,
+  type TimelineRowInput,
+  type WalletSummary,
+} from "./services/wallet";
 import {
   inferColumnMapping,
   normalizeBankRows,
@@ -280,6 +290,8 @@ const CARDS_ENRICHED_SELECT = `
          COALESCE(tx.tx_count, 0) as tx_count,
          COALESCE(tin.transfers_in_ron, 0) as transfers_in_ron,
          COALESCE(tout.transfers_out_ron, 0) as transfers_out_ron,
+         COALESCE(ein.exchanges_in_ron, 0) as exchanges_in_ron,
+         COALESCE(eout.exchanges_out_ron, 0) as exchanges_out_ron,
          COALESCE(bi.statement_count, 0) as statement_count,
          CAST(
            ROUND(
@@ -289,6 +301,8 @@ const CARDS_ENRICHED_SELECT = `
                - COALESCE(tx.expenses_ron, 0)
                + COALESCE(tin.transfers_in_ron, 0)
                - COALESCE(tout.transfers_out_ron, 0)
+               + COALESCE(ein.exchanges_in_ron, 0)
+               - COALESCE(eout.exchanges_out_ron, 0)
                AS NUMERIC
              ),
              2
@@ -318,6 +332,20 @@ const CARDS_ENRICHED_SELECT = `
     WHERE from_card_id IS NOT NULL
     GROUP BY from_card_id
   ) tout ON tout.card_id = c.id
+  LEFT JOIN (
+    SELECT to_card_id as card_id,
+           CAST(ROUND(CAST(SUM(to_amount_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as exchanges_in_ron
+    FROM currency_exchanges
+    WHERE to_source_type = 'card' AND to_card_id IS NOT NULL
+    GROUP BY to_card_id
+  ) ein ON ein.card_id = c.id
+  LEFT JOIN (
+    SELECT from_card_id as card_id,
+           CAST(ROUND(CAST(SUM(from_amount_ron + fee_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as exchanges_out_ron
+    FROM currency_exchanges
+    WHERE from_source_type = 'card' AND from_card_id IS NOT NULL
+    GROUP BY from_card_id
+  ) eout ON eout.card_id = c.id
   LEFT JOIN (
     SELECT card_id, CAST(COUNT(*) AS INTEGER) as statement_count
     FROM bank_imports
@@ -824,23 +852,234 @@ export function createApp(db: DbClient, options?: AppOptions) {
     }
   }
 
+  async function loadDynamicTimeline(
+    includePlanned: boolean,
+    providedFxLookup?: FxRateLookup,
+    providedWalletSummary?: WalletSummary
+  ): Promise<{
+    rows: DynamicTimelineRow[];
+    fxLookup: FxRateLookup;
+    walletSummary: WalletSummary;
+  }> {
+    const fxLookup = providedFxLookup ?? (await buildFxRateLookup(db));
+    const walletSummary =
+      providedWalletSummary ?? (await getWalletSummary(db, fxLookup));
+
+    const realRows = await db.queryAll<TimelineRowInput>(
+      `SELECT t.id,
+              t.type,
+              t.date,
+              t.description,
+              t.merchant,
+              t.category_id,
+              t.card_id,
+              t.original_amount,
+              t.original_currency,
+              t.amount_ron,
+              t.exchange_rate,
+              t.exchange_rate_source,
+              t.exchange_rate_date,
+              t.commission_ron,
+              t.total_ron,
+              t.source,
+              t.reconciliation_status,
+              t.receipt_id,
+              t.bank_entry_id,
+              t.loan_id,
+              t.loan_installment_id,
+              t.loan_prepayment_id,
+              t.recurring_expense_id,
+              t.recurring_occurrence_id,
+              t.notes,
+              t.created_at,
+              t.updated_at,
+              0 as is_planned,
+              li_paid.status as loan_installment_status,
+              li_paid.scheduled_due_date as loan_scheduled_due_date,
+              li_paid.installment_number as loan_installment_number,
+              ro_billed.status as recurring_occurrence_status,
+              re_billed.is_variable as recurring_is_variable,
+              re_billed.expense_type as recurring_expense_type,
+              ro_billed.period_month as recurring_period_month,
+              c.name as category_name,
+              c.color as category_color,
+              card.name as card_name,
+              card.card_type as card_type,
+              card.color as card_color,
+              card.last4 as card_last4,
+              (SELECT CAST(COUNT(*) AS INTEGER) FROM receipt_items ri WHERE ri.receipt_id = t.receipt_id) as receipt_item_count
+       FROM transactions t
+       LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
+       LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
+       LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
+       LEFT JOIN categories c ON c.id = t.category_id
+       LEFT JOIN cards card ON card.id = t.card_id`
+    );
+
+    if (!includePlanned) {
+      return {
+        rows: applyDynamicSimulationToTimeline(realRows, walletSummary, fxLookup),
+        fxLookup,
+        walletSummary,
+      };
+    }
+
+    const [loanRows, recurringRows] = await Promise.all([
+      db.queryAll<TimelineRowInput>(
+        `SELECT ('plan_' || li.id) as id,
+                'expense' as type,
+                li.effective_due_date as date,
+                (l.name || ' — Installment #' || CAST(li.installment_number AS TEXT)) as description,
+                l.lender as merchant,
+                COALESCE(l.default_category_id, 'cat_loans') as category_id,
+                l.default_card_id as card_id,
+                CAST(ROUND(CAST(li.principal_amount + li.interest_amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
+                l.currency as original_currency,
+                CAST(0 AS DOUBLE PRECISION) as amount_ron,
+                CAST(1 AS DOUBLE PRECISION) as exchange_rate,
+                'manual' as exchange_rate_source,
+                CAST(NULL AS TEXT) as exchange_rate_date,
+                CAST(0 AS DOUBLE PRECISION) as commission_ron,
+                CAST(0 AS DOUBLE PRECISION) as total_ron,
+                li.fee_amount as raw_fee_amount,
+                'manual' as source,
+                'unmatched' as reconciliation_status,
+                CAST(NULL AS TEXT) as receipt_id,
+                CAST(NULL AS TEXT) as bank_entry_id,
+                l.id as loan_id,
+                li.id as loan_installment_id,
+                CAST(NULL AS TEXT) as loan_prepayment_id,
+                CAST(NULL AS TEXT) as recurring_expense_id,
+                CAST(NULL AS TEXT) as recurring_occurrence_id,
+                li.notes as notes,
+                li.created_at as created_at,
+                li.updated_at as updated_at,
+                1 as is_planned,
+                li.status as loan_installment_status,
+                li.scheduled_due_date as loan_scheduled_due_date,
+                li.installment_number as loan_installment_number,
+                CAST(NULL AS TEXT) as recurring_occurrence_status,
+                CAST(NULL AS INTEGER) as recurring_is_variable,
+                CAST(NULL AS TEXT) as recurring_expense_type,
+                CAST(NULL AS TEXT) as recurring_period_month,
+                c.name as category_name,
+                c.color as category_color,
+                card.name as card_name,
+                card.card_type as card_type,
+                card.color as card_color,
+                card.last4 as card_last4,
+                0 as receipt_item_count
+         FROM loan_installments li
+         JOIN loans l ON l.id = li.loan_id
+         LEFT JOIN categories c ON c.id = COALESCE(l.default_category_id, 'cat_loans')
+         LEFT JOIN cards card ON card.id = l.default_card_id
+         WHERE li.status IN ('scheduled', 'delayed')`
+      ),
+      db.queryAll<TimelineRowInput>(
+        `SELECT ('rec_' || ro.id) as id,
+                'expense' as type,
+                ro.due_date as date,
+                re.name as description,
+                re.merchant as merchant,
+                COALESCE(re.default_category_id, 'cat_other') as category_id,
+                re.default_card_id as card_id,
+                CAST(ROUND(CAST(re.amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
+                re.currency as original_currency,
+                CAST(0 AS DOUBLE PRECISION) as amount_ron,
+                CAST(1 AS DOUBLE PRECISION) as exchange_rate,
+                'manual' as exchange_rate_source,
+                CAST(NULL AS TEXT) as exchange_rate_date,
+                CAST(0 AS DOUBLE PRECISION) as commission_ron,
+                CAST(0 AS DOUBLE PRECISION) as total_ron,
+                CAST(0 AS DOUBLE PRECISION) as raw_fee_amount,
+                'manual' as source,
+                'unmatched' as reconciliation_status,
+                CAST(NULL AS TEXT) as receipt_id,
+                CAST(NULL AS TEXT) as bank_entry_id,
+                CAST(NULL AS TEXT) as loan_id,
+                CAST(NULL AS TEXT) as loan_installment_id,
+                CAST(NULL AS TEXT) as loan_prepayment_id,
+                re.id as recurring_expense_id,
+                ro.id as recurring_occurrence_id,
+                ro.notes as notes,
+                ro.created_at as created_at,
+                ro.updated_at as updated_at,
+                1 as is_planned,
+                CAST(NULL AS TEXT) as loan_installment_status,
+                CAST(NULL AS TEXT) as loan_scheduled_due_date,
+                CAST(NULL AS INTEGER) as loan_installment_number,
+                ro.status as recurring_occurrence_status,
+                re.is_variable as recurring_is_variable,
+                re.expense_type as recurring_expense_type,
+                ro.period_month as recurring_period_month,
+                c.name as category_name,
+                c.color as category_color,
+                card.name as card_name,
+                card.card_type as card_type,
+                card.color as card_color,
+                card.last4 as card_last4,
+                0 as receipt_item_count
+         FROM recurring_occurrences ro
+         JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
+         LEFT JOIN categories c ON c.id = COALESCE(re.default_category_id, 'cat_other')
+         LEFT JOIN cards card ON card.id = re.default_card_id
+         WHERE ro.status = 'simulated' AND re.is_active = 1`
+      ),
+    ]);
+
+    const rows = applyDynamicSimulationToTimeline(
+      [...realRows, ...loanRows, ...recurringRows],
+      walletSummary,
+      fxLookup
+    );
+    return { rows, fxLookup, walletSummary };
+  }
+
   function formatOccurrenceWithRule(
     occ: RecurringOccurrenceRow,
     rule: RecurringExpenseRow,
-    fxRateToRon: number
+    fxLookup: FxRateLookup,
+    simulatedMap: Map<string, DynamicTimelineRow>,
+    billedTxMap: Map<string, { amount_ron: number; exchange_rate: number; exchange_rate_date: string | null; exchange_rate_source: string }>
   ) {
+    const sim = simulatedMap.get(occ.id);
+    if (occ.status === "simulated" && sim) {
+      return {
+        ...occ,
+        effective_amount: sim.original_amount,
+        effective_date: sim.date,
+        currency: rule.currency,
+        fx_rate_to_ron: sim.exchange_rate,
+        fx_rate_date: sim.exchange_rate_date,
+        fx_rate_source: sim.exchange_rate_source,
+        amount_ron: sim.amount_ron,
+        wallet_coverage_status: sim.wallet_coverage_status,
+        wallet_covered_amount: sim.wallet_covered_amount,
+        wallet_uncovered_amount: sim.wallet_uncovered_amount,
+      };
+    }
+
     const effectiveAmount =
       occ.status === "billed" && occ.billed_amount !== null
         ? round2(Number(occ.billed_amount))
         : round2(Number(rule.amount));
     const effectiveDate = occ.status === "billed" && occ.billed_date ? occ.billed_date : occ.due_date;
+    const billedTx = occ.transaction_id ? billedTxMap.get(occ.transaction_id) : undefined;
+    const rateInfo = fxLookup.lookupForDate(rule.currency, effectiveDate);
+    const fxRateToRon = billedTx ? Number(billedTx.exchange_rate) : rateInfo.rateToRon;
+    const amountRon = billedTx ? round2(Number(billedTx.amount_ron)) : round2(effectiveAmount * fxRateToRon);
     return {
       ...occ,
       effective_amount: effectiveAmount,
       effective_date: effectiveDate,
       currency: rule.currency,
       fx_rate_to_ron: fxRateToRon,
-      amount_ron: round2(effectiveAmount * fxRateToRon),
+      fx_rate_date: billedTx ? billedTx.exchange_rate_date : rateInfo.rateDate,
+      fx_rate_source: billedTx ? billedTx.exchange_rate_source : rateInfo.source,
+      amount_ron: amountRon,
+      wallet_coverage_status: null,
+      wallet_covered_amount: null,
+      wallet_uncovered_amount: null,
     };
   }
 
@@ -851,18 +1090,19 @@ export function createApp(db: DbClient, options?: AppOptions) {
       default_category_name?: string | null;
       default_category_color?: string | null;
     },
-    targetMonth: string
+    targetMonth: string,
+    fxLookup: FxRateLookup,
+    simulatedMap: Map<string, DynamicTimelineRow>,
+    billedTxMap: Map<string, { amount_ron: number; exchange_rate: number; exchange_rate_date: string | null; exchange_rate_source: string }>
   ) {
-    const [occurrences, fxRateToRon] = await Promise.all([
-      db.queryAll<RecurringOccurrenceRow>(
-        "SELECT * FROM recurring_occurrences WHERE recurring_expense_id = $1 ORDER BY period_month ASC",
-        [rule.id]
-      ),
-      getRateToRon(db, rule.currency),
-    ]);
+    const occurrences = await db.queryAll<RecurringOccurrenceRow>(
+      "SELECT * FROM recurring_occurrences WHERE recurring_expense_id = $1 ORDER BY period_month ASC",
+      [rule.id]
+    );
+    const fxRateToRon = fxLookup.lookupForDate(rule.currency).rateToRon;
 
     const enrichedOccurrences = occurrences.map((occ) =>
-      formatOccurrenceWithRule(occ, rule, fxRateToRon)
+      formatOccurrenceWithRule(occ, rule, fxLookup, simulatedMap, billedTxMap)
     );
     const billedCount = enrichedOccurrences.filter((o) => o.status === "billed").length;
     const simulatedCount = enrichedOccurrences.filter((o) => o.status === "simulated").length;
@@ -898,32 +1138,66 @@ export function createApp(db: DbClient, options?: AppOptions) {
     };
   }
 
+  async function buildRecurringSimulationContext() {
+    const { rows, fxLookup } = await loadDynamicTimeline(true);
+    const simulatedMap = new Map<string, DynamicTimelineRow>();
+    const billedTxMap = new Map<
+      string,
+      {
+        amount_ron: number;
+        exchange_rate: number;
+        exchange_rate_date: string | null;
+        exchange_rate_source: string;
+      }
+    >();
+    for (const r of rows) {
+      if (r.is_planned && r.recurring_occurrence_id) {
+        simulatedMap.set(r.recurring_occurrence_id, r);
+      } else if (!r.is_planned && r.recurring_occurrence_id) {
+        billedTxMap.set(r.id, {
+          amount_ron: r.amount_ron,
+          exchange_rate: r.exchange_rate,
+          exchange_rate_date: r.exchange_rate_date,
+          exchange_rate_source: r.exchange_rate_source,
+        });
+      }
+    }
+    return { fxLookup, simulatedMap, billedTxMap };
+  }
+
   async function listRecurringEnriched(targetMonth: string) {
     const currentMonth = new Date().toISOString().slice(0, 7);
     const defaultHorizon = addMonthsYm(currentMonth, 6);
     const horizon = targetMonth > defaultHorizon ? targetMonth : defaultHorizon;
     await ensureRecurringOccurrencesUpTo(horizon);
 
-    const rules = await db.queryAll<
-      RecurringExpenseRow & {
-        default_card_name: string | null;
-        default_card_color: string | null;
-        default_category_name: string | null;
-        default_category_color: string | null;
-      }
-    >(
-      `SELECT re.*,
-              c.name as default_card_name,
-              c.color as default_card_color,
-              cat.name as default_category_name,
-              cat.color as default_category_color
-       FROM recurring_expenses re
-       LEFT JOIN cards c ON c.id = re.default_card_id
-       LEFT JOIN categories cat ON cat.id = re.default_category_id
-       ORDER BY re.is_active DESC, re.billing_day ASC, re.name ASC`
-    );
+    const [rules, ctx] = await Promise.all([
+      db.queryAll<
+        RecurringExpenseRow & {
+          default_card_name: string | null;
+          default_card_color: string | null;
+          default_category_name: string | null;
+          default_category_color: string | null;
+        }
+      >(
+        `SELECT re.*,
+                c.name as default_card_name,
+                c.color as default_card_color,
+                cat.name as default_category_name,
+                cat.color as default_category_color
+         FROM recurring_expenses re
+         LEFT JOIN cards c ON c.id = re.default_card_id
+         LEFT JOIN categories cat ON cat.id = re.default_category_id
+         ORDER BY re.is_active DESC, re.billing_day ASC, re.name ASC`
+      ),
+      buildRecurringSimulationContext(),
+    ]);
 
-    return Promise.all(rules.map((r) => buildRecurringSummary(r, targetMonth)));
+    return Promise.all(
+      rules.map((r) =>
+        buildRecurringSummary(r, targetMonth, ctx.fxLookup, ctx.simulatedMap, ctx.billedTxMap)
+      )
+    );
   }
 
   async function getRecurringDetail(id: string, targetMonth?: string) {
@@ -954,17 +1228,24 @@ export function createApp(db: DbClient, options?: AppOptions) {
     );
     if (!ruleRow) return null;
 
-    const [recurring, rawOccurrences, fxRateToRon] = await Promise.all([
-      buildRecurringSummary(ruleRow, effectiveTarget),
+    const [ctx, rawOccurrences] = await Promise.all([
+      buildRecurringSimulationContext(),
       db.queryAll<RecurringOccurrenceRow>(
         "SELECT * FROM recurring_occurrences WHERE recurring_expense_id = $1 ORDER BY period_month DESC",
         [id]
       ),
-      getRateToRon(db, ruleRow.currency),
     ]);
 
+    const recurring = await buildRecurringSummary(
+      ruleRow,
+      effectiveTarget,
+      ctx.fxLookup,
+      ctx.simulatedMap,
+      ctx.billedTxMap
+    );
+
     const occurrences = rawOccurrences.map((occ) =>
-      formatOccurrenceWithRule(occ, ruleRow, fxRateToRon)
+      formatOccurrenceWithRule(occ, ruleRow, ctx.fxLookup, ctx.simulatedMap, ctx.billedTxMap)
     );
 
     return { recurring, occurrences };
@@ -1536,6 +1817,258 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .delete("/api/card-transfers/:id", async ({ params }) => {
       await db.execute("DELETE FROM card_transfers WHERE id = $1", [params.id]);
+      return { deleted: true };
+    })
+
+    // ---------------- Cash Wallet & Currency Exchanges ----------------
+    .get("/api/wallet", async () => {
+      return getWalletSummary(db);
+    })
+    .put(
+      "/api/wallet/balances/:currency",
+      async ({ params, body, set }) => {
+        const currency = params.currency.trim().toUpperCase();
+        if (!currency || currency.length > 10) {
+          set.status = 400;
+          return { error: "Invalid currency code" };
+        }
+        const now = new Date().toISOString();
+        const initialBalance = round2(body.initialBalance);
+        const notes = (body.notes ?? "").trim();
+
+        await db.execute(
+          `INSERT INTO wallet_balances (currency, initial_balance, notes, updated_at)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (currency) DO UPDATE SET
+             initial_balance = excluded.initial_balance,
+             notes = excluded.notes,
+             updated_at = excluded.updated_at`,
+          [currency, initialBalance, notes, now]
+        );
+
+        return getWalletSummary(db);
+      },
+      {
+        body: t.Object({
+          initialBalance: t.Number(),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .delete("/api/wallet/balances/:currency", async ({ params }) => {
+      const currency = params.currency.trim().toUpperCase();
+      await db.execute("DELETE FROM wallet_balances WHERE currency = $1", [currency]);
+      return getWalletSummary(db);
+    })
+    .get("/api/exchanges", async ({ query }) => {
+      const clauses: string[] = [];
+      const params: string[] = [];
+      if (query.currency) {
+        const cur = query.currency.trim().toUpperCase();
+        params.push(cur);
+        const p1 = `$${params.length}`;
+        params.push(cur);
+        const p2 = `$${params.length}`;
+        clauses.push(`(ce.from_currency = ${p1} OR ce.to_currency = ${p2})`);
+      }
+      if (query.month) {
+        params.push(`${query.month}%`);
+        clauses.push(`ce.date LIKE $${params.length}`);
+      }
+      if (query.cardId) {
+        params.push(query.cardId);
+        const p1 = `$${params.length}`;
+        params.push(query.cardId);
+        const p2 = `$${params.length}`;
+        clauses.push(`(ce.from_card_id = ${p1} OR ce.to_card_id = ${p2})`);
+      }
+      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      return db.queryAll(
+        `SELECT ce.*,
+                COALESCE(fc.name, ce.from_card_name) as from_card_name,
+                fc.card_type as from_card_type,
+                fc.color as from_card_color,
+                COALESCE(tc.name, ce.to_card_name) as to_card_name,
+                tc.card_type as to_card_type,
+                tc.color as to_card_color
+         FROM currency_exchanges ce
+         LEFT JOIN cards fc ON fc.id = ce.from_card_id
+         LEFT JOIN cards tc ON tc.id = ce.to_card_id
+         ${where}
+         ORDER BY ce.date DESC, ce.created_at DESC, ce.id DESC`,
+        params
+      );
+    })
+    .post(
+      "/api/exchanges",
+      async ({ body, set }) => {
+        let fromCardId: string | null = null;
+        let fromCardName = "";
+        let fromCurrency = (body.fromCurrency ?? "RON").trim().toUpperCase() || "RON";
+
+        if (body.fromSourceType === "card") {
+          fromCardId = normalizeCardId(body.fromCardId);
+          if (!fromCardId) {
+            set.status = 400;
+            return { error: "Source card is required" };
+          }
+          const card = await db.queryOne<{ id: string; name: string; currency: string }>(
+            "SELECT id, name, currency FROM cards WHERE id = $1",
+            [fromCardId]
+          );
+          if (!card) {
+            set.status = 404;
+            return { error: "Source card not found" };
+          }
+          fromCardName = card.name;
+          if (!body.fromCurrency) {
+            fromCurrency = (card.currency || "RON").trim().toUpperCase();
+          }
+        }
+
+        let toCardId: string | null = null;
+        let toCardName = "";
+        let toCurrency = (body.toCurrency ?? "RON").trim().toUpperCase() || "RON";
+
+        if (body.toSourceType === "card") {
+          toCardId = normalizeCardId(body.toCardId);
+          if (!toCardId) {
+            set.status = 400;
+            return { error: "Destination card is required" };
+          }
+          const card = await db.queryOne<{ id: string; name: string; currency: string }>(
+            "SELECT id, name, currency FROM cards WHERE id = $1",
+            [toCardId]
+          );
+          if (!card) {
+            set.status = 404;
+            return { error: "Destination card not found" };
+          }
+          toCardName = card.name;
+          if (!body.toCurrency) {
+            toCurrency = (card.currency || "RON").trim().toUpperCase();
+          }
+        }
+
+        if (
+          body.fromSourceType === "wallet" &&
+          body.toSourceType === "wallet" &&
+          fromCurrency === toCurrency
+        ) {
+          set.status = 400;
+          return { error: "Source and destination currencies must be different for wallet exchanges" };
+        }
+        if (
+          body.fromSourceType === "card" &&
+          body.toSourceType === "card" &&
+          fromCardId === toCardId &&
+          fromCurrency === toCurrency
+        ) {
+          set.status = 400;
+          return { error: "Source and destination must be different" };
+        }
+
+        const fromAmount = round2(body.fromAmount);
+        const toAmount = round2(body.toAmount);
+        const feeRon = round2(body.feeRon ?? 0);
+        const date = body.date.trim();
+
+        const fromAmountRon =
+          fromCurrency === "RON"
+            ? fromAmount
+            : round2(fromAmount * (await getRateToRon(db, fromCurrency, date)));
+
+        const toAmountRon =
+          toCurrency === "RON"
+            ? toAmount
+            : fromCurrency === "RON"
+              ? fromAmountRon
+              : round2(toAmount * (await getRateToRon(db, toCurrency, date)));
+
+        const exchangeRate = round6(toAmount / fromAmount);
+
+        const fromLabel =
+          body.fromSourceType === "wallet" ? `${fromCurrency} Wallet` : fromCardName;
+        const toLabel =
+          body.toSourceType === "wallet" ? `${toCurrency} Wallet` : toCardName;
+        const defaultDesc =
+          fromCurrency === toCurrency
+            ? `Move ${fromAmount.toFixed(2)} ${fromCurrency}: ${fromLabel} -> ${toLabel}`
+            : `Exchange ${fromAmount.toFixed(2)} ${fromCurrency} -> ${toAmount.toFixed(2)} ${toCurrency}`;
+        const description = (body.description ?? "").trim() || defaultDesc;
+
+        const id = newId("ex");
+        const now = new Date().toISOString();
+
+        await db.execute(
+          `INSERT INTO currency_exchanges (
+            id, date, from_source_type, from_card_id, from_card_name, from_currency,
+            from_amount, from_amount_ron, to_source_type, to_card_id, to_card_name,
+            to_currency, to_amount, to_amount_ron, exchange_rate, fee_ron,
+            description, notes, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+          [
+            id,
+            date,
+            body.fromSourceType,
+            fromCardId,
+            fromCardName,
+            fromCurrency,
+            fromAmount,
+            fromAmountRon,
+            body.toSourceType,
+            toCardId,
+            toCardName,
+            toCurrency,
+            toAmount,
+            toAmountRon,
+            exchangeRate,
+            feeRon,
+            description,
+            (body.notes ?? "").trim(),
+            now,
+          ]
+        );
+
+        const exchange = await db.queryOne(
+          `SELECT ce.*,
+                  COALESCE(fc.name, ce.from_card_name) as from_card_name,
+                  fc.card_type as from_card_type,
+                  fc.color as from_card_color,
+                  COALESCE(tc.name, ce.to_card_name) as to_card_name,
+                  tc.card_type as to_card_type,
+                  tc.color as to_card_color
+           FROM currency_exchanges ce
+           LEFT JOIN cards fc ON fc.id = ce.from_card_id
+           LEFT JOIN cards tc ON tc.id = ce.to_card_id
+           WHERE ce.id = $1`,
+          [id]
+        );
+
+        return {
+          exchange,
+          wallet: await getWalletSummary(db),
+        };
+      },
+      {
+        body: t.Object({
+          date: t.String({ minLength: 8 }),
+          fromSourceType: t.Union([t.Literal("wallet"), t.Literal("card")]),
+          fromCardId: t.Optional(t.Nullable(t.String())),
+          fromCurrency: t.Optional(t.String()),
+          fromAmount: t.Number({ minimum: 0.01 }),
+          toSourceType: t.Union([t.Literal("wallet"), t.Literal("card")]),
+          toCardId: t.Optional(t.Nullable(t.String())),
+          toCurrency: t.Optional(t.String()),
+          toAmount: t.Number({ minimum: 0.01 }),
+          feeRon: t.Optional(t.Number({ minimum: 0 })),
+          description: t.Optional(t.String()),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .delete("/api/exchanges/:id", async ({ params }) => {
+      await db.execute("DELETE FROM currency_exchanges WHERE id = $1", [params.id]);
       return { deleted: true };
     })
 
@@ -2770,49 +3303,6 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
     // ---------------- Transactions ----------------
     .get("/api/transactions", async ({ query }) => {
-      const clauses: string[] = [];
-      const params: (string | number)[] = [];
-
-      if (query.month) {
-        params.push(`${query.month}%`);
-        clauses.push(`t.date LIKE $${params.length}`);
-      }
-      if (query.type && (query.type === "income" || query.type === "expense")) {
-        params.push(query.type);
-        clauses.push(`t.type = $${params.length}`);
-      }
-      if (query.categoryId) {
-        params.push(query.categoryId);
-        clauses.push(`t.category_id = $${params.length}`);
-      }
-      if (query.cardId) {
-        if (query.cardId === "unassigned") {
-          clauses.push("t.card_id IS NULL");
-        } else {
-          params.push(query.cardId);
-          clauses.push(`t.card_id = $${params.length}`);
-        }
-      }
-      if (query.status && (query.status === "matched" || query.status === "unmatched")) {
-        params.push(query.status);
-        clauses.push(`t.reconciliation_status = $${params.length}`);
-      }
-      if (query.search) {
-        const needle = `%${query.search.toLowerCase()}%`;
-        params.push(needle);
-        const p1 = `$${params.length}`;
-        params.push(needle);
-        const p2 = `$${params.length}`;
-        params.push(needle);
-        const p3 = `$${params.length}`;
-        params.push(needle);
-        const p4 = `$${params.length}`;
-        clauses.push(
-          `(LOWER(t.description) LIKE ${p1} OR LOWER(t.merchant) LIKE ${p2} OR LOWER(t.notes) LIKE ${p3} OR LOWER(COALESCE(card.name, '')) LIKE ${p4})`
-        );
-      }
-
-      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
       const includePlanned = query.includePlanned !== "false" && query.status !== "matched";
       if (includePlanned) {
         const targetMonth =
@@ -2821,24 +3311,49 @@ export function createApp(db: DbClient, options?: AppOptions) {
             : new Date().toISOString().slice(0, 7);
         await ensureRecurringOccurrencesUpTo(targetMonth);
       }
-      const cte = includePlanned ? TIMELINE_LEDGER_CTE : TRANSACTION_LEDGER_CTE;
-      return db.queryAll(
-        `${cte}
-         SELECT t.*,
-                c.name as category_name,
-                c.color as category_color,
-                card.name as card_name,
-                card.card_type as card_type,
-                card.color as card_color,
-                card.last4 as card_last4,
-                (SELECT CAST(COUNT(*) AS INTEGER) FROM receipt_items ri WHERE ri.receipt_id = t.receipt_id) as receipt_item_count
-         FROM ledger t
-         LEFT JOIN categories c ON c.id = t.category_id
-         LEFT JOIN cards card ON card.id = t.card_id
-         ${where}
-         ORDER BY t.date DESC, t.created_at DESC, t.id DESC`,
-        params
-      );
+
+      const { rows } = await loadDynamicTimeline(includePlanned);
+
+      const filtered = rows.filter((t) => {
+        if (query.month && !t.date.startsWith(query.month)) return false;
+        if (query.type && (query.type === "income" || query.type === "expense") && t.type !== query.type) {
+          return false;
+        }
+        if (query.categoryId && t.category_id !== query.categoryId) return false;
+        if (query.cardId) {
+          if (query.cardId === "unassigned") {
+            if (t.card_id !== null) return false;
+          } else if (t.card_id !== query.cardId) {
+            return false;
+          }
+        }
+        if (
+          query.status &&
+          (query.status === "matched" || query.status === "unmatched") &&
+          t.reconciliation_status !== query.status
+        ) {
+          return false;
+        }
+        if (query.search) {
+          const needle = query.search.toLowerCase();
+          const hit =
+            t.description.toLowerCase().includes(needle) ||
+            t.merchant.toLowerCase().includes(needle) ||
+            t.notes.toLowerCase().includes(needle) ||
+            (t.card_name ?? "").toLowerCase().includes(needle);
+          if (!hit) return false;
+        }
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (a.date !== b.date) return a.date > b.date ? -1 : 1;
+        if (a.created_at !== b.created_at) return a.created_at > b.created_at ? -1 : 1;
+        if (a.id !== b.id) return a.id > b.id ? -1 : 1;
+        return 0;
+      });
+
+      return filtered;
     })
     .post(
       "/api/transactions",
@@ -3932,26 +4447,32 @@ export function createApp(db: DbClient, options?: AppOptions) {
         await ensureRecurringOccurrencesUpTo(month);
       }
 
-      const summaryRow = (await db.queryOne<{
-        income_ron: number;
-        expense_principal_ron: number;
-        commissions_ron: number;
-        expenses_total_ron: number;
-        tx_count: number;
-        unmatched_tx_count: number;
-      }>(
-        `${OVERVIEW_FLOWS_CTE}
-         SELECT
-          COALESCE(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END), 0) as income_ron,
-          COALESCE(SUM(CASE WHEN type = 'expense' THEN amount_ron ELSE 0 END), 0) as expense_principal_ron,
-          COALESCE(SUM(commission_ron), 0) as commissions_ron,
-          COALESCE(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END), 0) as expenses_total_ron,
-          CAST(COUNT(*) AS INTEGER) as tx_count,
-          CAST(COALESCE(SUM(CASE WHEN is_planned = 0 AND reconciliation_status = 'unmatched' THEN 1 ELSE 0 END), 0) AS INTEGER) as unmatched_tx_count
-         FROM timeline_flows
-         WHERE date LIKE $1`,
-        [monthLike]
-      ))!;
+      const fxLookup = await buildFxRateLookup(db);
+      const walletSummary = await getWalletSummary(db, fxLookup);
+      const { rows: timeline } = await loadDynamicTimeline(true, fxLookup, walletSummary);
+      const monthFlows = timeline.filter((t) => t.date.startsWith(month));
+
+      let incomeRonRaw = 0;
+      let expensePrincipalRonRaw = 0;
+      let commissionsRonRaw = 0;
+      let expensesTotalRonRaw = 0;
+      let unmatchedTxCount = 0;
+
+      for (const t of monthFlows) {
+        if (t.type === "income") {
+          incomeRonRaw += t.total_ron;
+        } else {
+          expensePrincipalRonRaw += t.amount_ron;
+          expensesTotalRonRaw += t.total_ron;
+        }
+        commissionsRonRaw += t.commission_ron;
+        if (!t.is_planned && t.reconciliation_status === "unmatched") {
+          unmatchedTxCount++;
+        }
+      }
+
+      const incomeRonSummary = round2(incomeRonRaw);
+      const expensesTotalSummary = round2(expensesTotalRonRaw);
 
       const bankStats = (await db.queryOne<{ unmatched_bank_count: number }>(
         "SELECT CAST(COUNT(*) AS INTEGER) as unmatched_bank_count FROM bank_entries WHERE status = 'unmatched'"
@@ -3966,38 +4487,50 @@ export function createApp(db: DbClient, options?: AppOptions) {
         [monthLike]
       ))!;
 
-      const categoryBreakdown = await db.queryAll(
-        `${OVERVIEW_FLOWS_CTE}
-         SELECT c.id, c.name, c.color, c.monthly_limit_ron as "limitRon",
-                COALESCE(SUM(t.total_ron), 0) as "spentRon",
-                COALESCE(SUM(t.commission_ron), 0) as "commissionsRon",
-                CAST(COUNT(t.id) AS INTEGER) as "txCount"
-         FROM categories c
-         LEFT JOIN timeline_flows t ON t.category_id = c.id AND t.type = 'expense' AND t.date LIKE $1
-         WHERE c.type = 'expense'
-         GROUP BY c.id, c.name, c.color, c.monthly_limit_ron
-         ORDER BY "spentRon" DESC, c.name ASC`,
-        [monthLike]
-      );
+      const expenseCategories = await db.queryAll<{
+        id: string;
+        name: string;
+        color: string;
+        monthly_limit_ron: number;
+      }>("SELECT id, name, color, monthly_limit_ron FROM categories WHERE type = 'expense'");
 
-      const dailyRows = await db.queryAll<{
-        date: string;
-        income_ron: number;
-        expense_ron: number;
-        commission_ron: number;
-      }>(
-        `${OVERVIEW_FLOWS_CTE}
-         SELECT date,
-                COALESCE(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END), 0) as income_ron,
-                COALESCE(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END), 0) as expense_ron,
-                COALESCE(SUM(commission_ron), 0) as commission_ron
-         FROM timeline_flows
-         WHERE date LIKE $1
-         GROUP BY date`,
-        [monthLike]
-      );
+      const catAgg = new Map<string, { spentRon: number; commissionsRon: number; txCount: number }>();
+      for (const t of monthFlows) {
+        if (t.type !== "expense" || !t.category_id) continue;
+        const cur = catAgg.get(t.category_id) ?? { spentRon: 0, commissionsRon: 0, txCount: 0 };
+        cur.spentRon += t.total_ron;
+        cur.commissionsRon += t.commission_ron;
+        cur.txCount += 1;
+        catAgg.set(t.category_id, cur);
+      }
 
-      const dailyMap = new Map(dailyRows.map((d) => [d.date, d]));
+      const categoryBreakdown = expenseCategories
+        .map((c) => {
+          const hit = catAgg.get(c.id);
+          return {
+            id: c.id,
+            name: c.name,
+            color: c.color,
+            limitRon: Number(c.monthly_limit_ron) || 0,
+            spentRon: round2(hit?.spentRon ?? 0),
+            commissionsRon: round2(hit?.commissionsRon ?? 0),
+            txCount: hit?.txCount ?? 0,
+          };
+        })
+        .sort((a, b) => b.spentRon - a.spentRon || a.name.localeCompare(b.name));
+
+      const dailyMap = new Map<
+        string,
+        { income_ron: number; expense_ron: number; commission_ron: number }
+      >();
+      for (const t of monthFlows) {
+        const cur = dailyMap.get(t.date) ?? { income_ron: 0, expense_ron: 0, commission_ron: 0 };
+        if (t.type === "income") cur.income_ron += t.total_ron;
+        else cur.expense_ron += t.total_ron;
+        cur.commission_ron += t.commission_ron;
+        dailyMap.set(t.date, cur);
+      }
+
       let cumulativeExpense = 0;
       const dailySeries = getAllDaysInMonth(month).map((date) => {
         const hit = dailyMap.get(date);
@@ -4009,48 +4542,57 @@ export function createApp(db: DbClient, options?: AppOptions) {
       });
 
       const recentMonths = getRecentMonths(month, 6);
-      const monthlySeries = await Promise.all(
-        recentMonths.map(async (m) => {
-          const row = (await db.queryOne<{
-            income_ron: number;
-            expense_ron: number;
-            commission_ron: number;
-          }>(
-            `${OVERVIEW_FLOWS_CTE}
-             SELECT
-              COALESCE(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END), 0) as income_ron,
-              COALESCE(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END), 0) as expense_ron,
-              COALESCE(SUM(commission_ron), 0) as commission_ron
-             FROM timeline_flows
-             WHERE date LIKE $1`,
-            [`${m}%`]
-          ))!;
-          const incomeRon = round2(row.income_ron);
-          const expenseRon = round2(row.expense_ron);
-          return {
-            month: m,
-            incomeRon,
-            expenseRon,
-            commissionRon: round2(row.commission_ron),
-            netRon: round2(incomeRon - expenseRon),
-          };
-        })
-      );
+      const monthlySeries = recentMonths.map((m) => {
+        let mIncome = 0;
+        let mExpense = 0;
+        let mCommission = 0;
+        for (const t of timeline) {
+          if (!t.date.startsWith(m)) continue;
+          if (t.type === "income") mIncome += t.total_ron;
+          else mExpense += t.total_ron;
+          mCommission += t.commission_ron;
+        }
+        const incomeRon = round2(mIncome);
+        const expenseRon = round2(mExpense);
+        return {
+          month: m,
+          incomeRon,
+          expenseRon,
+          commissionRon: round2(mCommission),
+          netRon: round2(incomeRon - expenseRon),
+        };
+      });
 
-      const currencyBreakdown = await db.queryAll(
-        `${OVERVIEW_FLOWS_CTE}
-         SELECT original_currency as currency,
-                CAST(ROUND(CAST(SUM(original_amount) AS NUMERIC), 2) AS DOUBLE PRECISION) as "originalTotal",
-                CAST(ROUND(CAST(SUM(amount_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as "amountRon",
-                CAST(ROUND(CAST(SUM(commission_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as "commissionRon",
-                CAST(ROUND(CAST(SUM(total_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as "totalRon",
-                CAST(COUNT(*) AS INTEGER) as "txCount"
-         FROM timeline_flows
-         WHERE type = 'expense' AND date LIKE $1
-         GROUP BY original_currency
-         ORDER BY "totalRon" DESC`,
-        [monthLike]
-      );
+      const currencyAgg = new Map<
+        string,
+        { originalTotal: number; amountRon: number; commissionRon: number; totalRon: number; txCount: number }
+      >();
+      for (const t of monthFlows) {
+        if (t.type !== "expense") continue;
+        const cur = currencyAgg.get(t.original_currency) ?? {
+          originalTotal: 0,
+          amountRon: 0,
+          commissionRon: 0,
+          totalRon: 0,
+          txCount: 0,
+        };
+        cur.originalTotal += t.original_amount;
+        cur.amountRon += t.amount_ron;
+        cur.commissionRon += t.commission_ron;
+        cur.totalRon += t.total_ron;
+        cur.txCount += 1;
+        currencyAgg.set(t.original_currency, cur);
+      }
+      const currencyBreakdown = Array.from(currencyAgg.entries())
+        .map(([currency, agg]) => ({
+          currency,
+          originalTotal: round2(agg.originalTotal),
+          amountRon: round2(agg.amountRon),
+          commissionRon: round2(agg.commissionRon),
+          totalRon: round2(agg.totalRon),
+          txCount: agg.txCount,
+        }))
+        .sort((a, b) => b.totalRon - a.totalRon);
 
       const topReceiptItems = await db.queryAll(
         `SELECT MIN(ri.name) as name,
@@ -4067,59 +4609,67 @@ export function createApp(db: DbClient, options?: AppOptions) {
         [monthLike]
       );
 
-      const topMerchants = await db.queryAll(
-        `${OVERVIEW_FLOWS_CTE}
-         SELECT MIN(CASE WHEN TRIM(merchant) != '' THEN merchant ELSE description END) as name,
-                CAST(ROUND(CAST(SUM(total_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as "totalRon",
-                CAST(COUNT(*) AS INTEGER) as "txCount"
-         FROM timeline_flows
-         WHERE type = 'expense' AND date LIKE $1
-         GROUP BY LOWER(CASE WHEN TRIM(merchant) != '' THEN merchant ELSE description END)
-         ORDER BY "totalRon" DESC
-         LIMIT 8`,
-        [monthLike]
-      );
+      const merchantAgg = new Map<string, { name: string; totalRon: number; txCount: number }>();
+      for (const t of monthFlows) {
+        if (t.type !== "expense") continue;
+        const rawName = t.merchant.trim() ? t.merchant : t.description;
+        const key = rawName.toLowerCase();
+        const cur = merchantAgg.get(key);
+        if (!cur) {
+          merchantAgg.set(key, { name: rawName, totalRon: t.total_ron, txCount: 1 });
+        } else {
+          if (rawName < cur.name) cur.name = rawName;
+          cur.totalRon += t.total_ron;
+          cur.txCount += 1;
+        }
+      }
+      const topMerchants = Array.from(merchantAgg.values())
+        .map((m) => ({
+          name: m.name,
+          totalRon: round2(m.totalRon),
+          txCount: m.txCount,
+        }))
+        .sort((a, b) => b.totalRon - a.totalRon)
+        .slice(0, 8);
 
-      const loansOverview = (await db.queryOne<{
-        loan_count: number;
-        total_remaining_ron: number;
-        monthly_due_ron: number;
-        delayed_count: number;
+      const unpaidLoanRows = await db.queryAll<{
+        principal_amount: number;
+        total_amount: number;
+        effective_due_date: string;
+        status: string;
+        currency: string;
       }>(
-        `SELECT
-          (SELECT CAST(COUNT(*) AS INTEGER) FROM loans) as loan_count,
-          COALESCE((
-            SELECT CAST(ROUND(CAST(SUM(li.principal_amount * COALESCE(fx.rate_to_ron, 1)) AS NUMERIC), 2) AS DOUBLE PRECISION)
-            FROM loan_installments li
-            JOIN loans l ON l.id = li.loan_id
-            LEFT JOIN fx_rates fx ON fx.currency = l.currency
-            WHERE li.status != 'paid'
-          ), 0) as total_remaining_ron,
-          COALESCE((
-            SELECT CAST(ROUND(CAST(SUM(li.total_amount * COALESCE(fx.rate_to_ron, 1)) AS NUMERIC), 2) AS DOUBLE PRECISION)
-            FROM loan_installments li
-            JOIN loans l ON l.id = li.loan_id
-            LEFT JOIN fx_rates fx ON fx.currency = l.currency
-            WHERE li.status != 'paid' AND li.effective_due_date LIKE $1
-          ), 0) as monthly_due_ron,
-          COALESCE((
-            SELECT CAST(COUNT(*) AS INTEGER) FROM loan_installments WHERE status = 'delayed'
-          ), 0) as delayed_count`,
-        [monthLike]
+        `SELECT li.principal_amount, li.total_amount, li.effective_due_date, li.status, l.currency
+         FROM loan_installments li
+         JOIN loans l ON l.id = li.loan_id
+         WHERE li.status != 'paid'`
+      );
+      const loanCountRow = (await db.queryOne<{ count: number }>(
+        "SELECT CAST(COUNT(*) AS INTEGER) as count FROM loans"
       ))!;
+      let totalRemainingRon = 0;
+      let monthlyDueRon = 0;
+      let delayedCount = 0;
+      for (const li of unpaidLoanRows) {
+        const rate = fxLookup.lookupForDate(li.currency, li.effective_due_date).rateToRon;
+        totalRemainingRon += Number(li.principal_amount) * rate;
+        if (li.effective_due_date.startsWith(month)) {
+          monthlyDueRon += Number(li.total_amount) * rate;
+        }
+        if (li.status === "delayed") delayedCount++;
+      }
 
       const loansSummary = {
-        loanCount: Number(loansOverview.loan_count) || 0,
-        totalRemainingRon: round2(Number(loansOverview.total_remaining_ron) || 0),
-        monthlyInstallmentsDueRon: round2(Number(loansOverview.monthly_due_ron) || 0),
-        delayedCount: Number(loansOverview.delayed_count) || 0,
+        loanCount: Number(loanCountRow.count) || 0,
+        totalRemainingRon: round2(totalRemainingRon),
+        monthlyInstallmentsDueRon: round2(monthlyDueRon),
+        delayedCount,
       };
 
-      const recurringOverview = (await db.queryOne<{
+      const recurringCountsRow = (await db.queryOne<{
         active_count: number;
         simulated_count: number;
         billed_count: number;
-        monthly_total_ron: number;
       }>(
         `SELECT
           (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE is_active = 1) as active_count,
@@ -4133,35 +4683,27 @@ export function createApp(db: DbClient, options?: AppOptions) {
             SELECT CAST(COUNT(*) AS INTEGER)
             FROM recurring_occurrences ro
             WHERE ro.period_month = $1 AND ro.status = 'billed'
-          ), 0) as billed_count,
-          COALESCE((
-            SELECT CAST(ROUND(CAST(SUM(
-              CASE
-                WHEN ro.status = 'billed' THEN COALESCE(tx.total_ron, COALESCE(ro.billed_amount, re.amount) * COALESCE(fx.rate_to_ron, 1))
-                ELSE re.amount * COALESCE(fx.rate_to_ron, 1)
-              END
-            ) AS NUMERIC), 2) AS DOUBLE PRECISION)
-            FROM recurring_occurrences ro
-            JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
-            LEFT JOIN fx_rates fx ON fx.currency = re.currency
-            LEFT JOIN transactions tx ON tx.id = ro.transaction_id
-            WHERE ro.period_month = $1
-              AND ((ro.status = 'simulated' AND re.is_active = 1) OR ro.status = 'billed')
-          ), 0) as monthly_total_ron`,
+          ), 0) as billed_count`,
         [month]
       ))!;
+      let recurringMonthlyTotalRon = 0;
+      for (const t of timeline) {
+        if (t.recurring_expense_id && t.recurring_period_month === month) {
+          recurringMonthlyTotalRon += t.total_ron;
+        }
+      }
 
       const recurringSummary = {
-        activeCount: Number(recurringOverview.active_count) || 0,
-        monthlyTotalRon: round2(Number(recurringOverview.monthly_total_ron) || 0),
-        simulatedCount: Number(recurringOverview.simulated_count) || 0,
-        billedCount: Number(recurringOverview.billed_count) || 0,
+        activeCount: Number(recurringCountsRow.active_count) || 0,
+        monthlyTotalRon: round2(recurringMonthlyTotalRon),
+        simulatedCount: Number(recurringCountsRow.simulated_count) || 0,
+        billedCount: Number(recurringCountsRow.billed_count) || 0,
       };
 
-      const netRon = round2(summaryRow.income_ron - summaryRow.expenses_total_ron);
+      const netRon = round2(incomeRonSummary - expensesTotalSummary);
       const savingsRate =
-        summaryRow.income_ron > 0
-          ? round2((netRon / summaryRow.income_ron) * 100)
+        incomeRonSummary > 0
+          ? round2((netRon / incomeRonSummary) * 100)
           : 0;
 
       const cardBalances = await db.queryAll<{
@@ -4177,6 +4719,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
                       - COALESCE(tx.expenses_ron, 0)
                       + COALESCE(tin.transfers_in_ron, 0)
                       - COALESCE(tout.transfers_out_ron, 0)
+                      + COALESCE(ein.exchanges_in_ron, 0)
+                      - COALESCE(eout.exchanges_out_ron, 0)
                       AS NUMERIC
                     ),
                     2
@@ -4198,7 +4742,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
          LEFT JOIN (
            SELECT from_card_id as card_id, CAST(ROUND(CAST(SUM(amount_ron + fee_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as transfers_out_ron
            FROM card_transfers WHERE from_card_id IS NOT NULL GROUP BY from_card_id
-         ) tout ON tout.card_id = c.id`
+         ) tout ON tout.card_id = c.id
+         LEFT JOIN (
+           SELECT to_card_id as card_id, CAST(ROUND(CAST(SUM(to_amount_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as exchanges_in_ron
+           FROM currency_exchanges WHERE to_source_type = 'card' AND to_card_id IS NOT NULL GROUP BY to_card_id
+         ) ein ON ein.card_id = c.id
+         LEFT JOIN (
+           SELECT from_card_id as card_id, CAST(ROUND(CAST(SUM(from_amount_ron + fee_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as exchanges_out_ron
+           FROM currency_exchanges WHERE from_source_type = 'card' AND from_card_id IS NOT NULL GROUP BY from_card_id
+         ) eout ON eout.card_id = c.id`
       );
 
       const cardsSummary = {
@@ -4221,19 +4773,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
       return {
         month,
         summary: {
-          incomeRon: round2(summaryRow.income_ron),
-          expensesRon: round2(summaryRow.expenses_total_ron),
-          expensePrincipalRon: round2(summaryRow.expense_principal_ron),
-          commissionsRon: round2(summaryRow.commissions_ron),
+          incomeRon: incomeRonSummary,
+          expensesRon: expensesTotalSummary,
+          expensePrincipalRon: round2(expensePrincipalRonRaw),
+          commissionsRon: round2(commissionsRonRaw),
           netRon,
           savingsRate,
-          txCount: summaryRow.tx_count,
-          unmatchedTxCount: summaryRow.unmatched_tx_count,
+          txCount: monthFlows.length,
+          unmatchedTxCount,
           unmatchedBankCount: bankStats.unmatched_bank_count,
           receiptsCount: receiptStats.receipts_count,
           receiptItemsCount: receiptStats.items_count,
         },
         cardsSummary,
+        walletSummary,
         loansSummary,
         recurringSummary,
         categoryBreakdown,

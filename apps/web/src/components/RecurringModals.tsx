@@ -422,7 +422,7 @@ export function RecurringFormModal({
                 onChange={(e) => setDefaultCardId(e.target.value)}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
               >
-                <option value="">No card / Cash</option>
+                <option value="">Cash Wallet</option>
                 {cards.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
@@ -561,10 +561,40 @@ export function ConfirmRecurringDialog({
     defaultCategoryId ?? expenseCategories.find((c) => c.id === "cat_other")?.id ?? ""
   );
   const [exchangeRate, setExchangeRate] = useState(String(defaultRate));
+  const [rateTouched, setRateTouched] = useState(false);
+  const [rateLookupInfo, setRateLookupInfo] = useState<{
+    rateToRon: number;
+    rateDate: string | null;
+    source: string;
+  } | null>(null);
   const [commissionRon, setCommissionRon] = useState("0");
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (currency === "RON" || !billedDate) return;
+    let cancelled = false;
+    api
+      .lookupFxRate(currency, billedDate)
+      .then((res) => {
+        if (cancelled) return;
+        setRateLookupInfo({
+          rateToRon: res.rateToRon,
+          rateDate: res.rateDate,
+          source: res.source,
+        });
+        if (!rateTouched && res.rateToRon > 0) {
+          setExchangeRate(String(res.rateToRon));
+        }
+      })
+      .catch(() => {
+        // Fallback to stored rate
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currency, billedDate, rateTouched]);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -711,7 +741,7 @@ export function ConfirmRecurringDialog({
                 onChange={(e) => setCardId(e.target.value)}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
               >
-                <option value="">No card / Cash</option>
+                <option value="">Cash Wallet</option>
                 {cards.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
@@ -761,9 +791,19 @@ export function ConfirmRecurringDialog({
                   step="0.0001"
                   min="0.0001"
                   value={exchangeRate}
-                  onChange={(e) => setExchangeRate(e.target.value)}
+                  onChange={(e) => {
+                    setRateTouched(true);
+                    setExchangeRate(e.target.value);
+                  }}
                   className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
                 />
+                {rateLookupInfo && (
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    Closest {rateLookupInfo.source === "bnr" ? "BNR" : "ref"} rate
+                    {rateLookupInfo.rateDate ? ` (${rateLookupInfo.rateDate})` : ""}:{" "}
+                    {rateLookupInfo.rateToRon}
+                  </div>
+                )}
               </div>
             )}
           </div>

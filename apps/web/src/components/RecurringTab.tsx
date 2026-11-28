@@ -463,7 +463,26 @@ export function RecurringTab({
                           )}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap font-semibold text-slate-900 dark:text-slate-100">
-                          {occ.effective_amount.toFixed(2)} {occ.currency}
+                          <div>
+                            {occ.effective_amount.toFixed(2)} {occ.currency}
+                          </div>
+                          {isSimulated && occ.currency !== "RON" && occ.wallet_coverage_status && (
+                            <div className="mt-0.5 flex items-center justify-end gap-1">
+                              {occ.wallet_coverage_status === "covered" ? (
+                                <span className="rounded bg-emerald-100 dark:bg-emerald-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                  {occ.currency} Wallet
+                                </span>
+                              ) : occ.wallet_coverage_status === "partial" ? (
+                                <span className="rounded bg-amber-100 dark:bg-amber-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                                  Partial ({occ.wallet_covered_amount?.toFixed(2)} wallet)
+                                </span>
+                              ) : (
+                                <span className="rounded bg-indigo-100 dark:bg-indigo-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                  Auto FX{occ.fx_rate_date ? ` (${occ.fx_rate_date})` : ""}
+                                </span>
+                              )}
+                            </div>
+                          )}
                           {diffFromRule !== 0 && (
                             <div
                               className={`text-[10px] font-medium ${
@@ -478,7 +497,12 @@ export function RecurringTab({
                           )}
                         </td>
                         <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-slate-600 dark:text-slate-300">
-                          {formatRon(occ.amount_ron)}
+                          <div>{formatRon(occ.amount_ron)}</div>
+                          {occ.currency !== "RON" && (
+                            <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                              @{occ.fx_rate_to_ron}
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 max-w-xs truncate">
                           {occ.notes || "—"}
@@ -820,9 +844,27 @@ export function RecurringTab({
                             Skipped
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 font-semibold text-indigo-700 dark:text-indigo-300">
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300">
                             <CalendarClock className="h-3 w-3" />
                             Simulated {monthOcc.effective_amount.toFixed(2)} {monthOcc.currency}
+                            {monthOcc.currency !== "RON" &&
+                              monthOcc.wallet_coverage_status === "covered" && (
+                                <span className="rounded bg-emerald-100 dark:bg-emerald-950/60 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                  {monthOcc.currency} Wallet
+                                </span>
+                              )}
+                            {monthOcc.currency !== "RON" &&
+                              monthOcc.wallet_coverage_status === "partial" && (
+                                <span className="rounded bg-amber-100 dark:bg-amber-950/60 px-1.5 py-0.5 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                                  Partial Wallet
+                                </span>
+                              )}
+                            {monthOcc.currency !== "RON" &&
+                              monthOcc.wallet_coverage_status === "none" && (
+                                <span className="rounded bg-indigo-100 dark:bg-indigo-950/60 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                  Auto FX
+                                </span>
+                              )}
                           </span>
                         )}
                       </div>
