@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  getDefaultTimelineRange,
   getMonthsDescending,
   groupTransactionsByMonth,
 } from "../src/components/TransactionsTab";
@@ -30,6 +31,32 @@ function makeTx(overrides: Partial<Transaction>): Transaction {
 }
 
 describe("TransactionsTab timeline helpers", () => {
+  test("getDefaultTimelineRange returns previous through following month across year boundaries", () => {
+    const novRange = getDefaultTimelineRange("2026-11");
+    expect(novRange).toEqual({ fromMonth: "2026-10", toMonth: "2026-12" });
+    expect(getMonthsDescending(novRange.fromMonth, novRange.toMonth)).toEqual([
+      "2026-12",
+      "2026-11",
+      "2026-10",
+    ]);
+
+    const janRange = getDefaultTimelineRange("2026-01");
+    expect(janRange).toEqual({ fromMonth: "2025-12", toMonth: "2026-02" });
+    expect(getMonthsDescending(janRange.fromMonth, janRange.toMonth)).toEqual([
+      "2026-02",
+      "2026-01",
+      "2025-12",
+    ]);
+
+    const decRange = getDefaultTimelineRange("2026-12");
+    expect(decRange).toEqual({ fromMonth: "2026-11", toMonth: "2027-01" });
+    expect(getMonthsDescending(decRange.fromMonth, decRange.toMonth)).toEqual([
+      "2027-01",
+      "2026-12",
+      "2026-11",
+    ]);
+  });
+
   test("getMonthsDescending returns single month, multi-month across year boundaries, and inverted fallback", () => {
     expect(getMonthsDescending("2026-11", "2026-11")).toEqual(["2026-11"]);
     expect(getMonthsDescending("2026-10", "2027-02")).toEqual([

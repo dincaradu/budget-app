@@ -30,6 +30,14 @@ export interface MonthlyTransactionGroup {
   expenseRon: number;
 }
 
+/** Returns the default 3-month timeline window (previous, selected, and following month). */
+export function getDefaultTimelineRange(month: string): { fromMonth: string; toMonth: string } {
+  return {
+    fromMonth: shiftMonth(month, -1),
+    toMonth: shiftMonth(month, 1),
+  };
+}
+
 /** Returns every YYYY-MM month from `toMonth` down to `fromMonth` inclusive in descending order. */
 export function getMonthsDescending(fromMonth: string, toMonth: string): string[] {
   if (fromMonth > toMonth) {
@@ -128,23 +136,26 @@ export function TransactionsTab({
   const [payTx, setPayTx] = useState<Transaction | null>(null);
   const [confirmRecurringTx, setConfirmRecurringTx] = useState<Transaction | null>(null);
 
-  const [fromMonth, setFromMonth] = useState(month);
-  const [toMonth, setToMonth] = useState(month);
+  const defaultRange = getDefaultTimelineRange(month);
+  const [fromMonth, setFromMonth] = useState(defaultRange.fromMonth);
+  const [toMonth, setToMonth] = useState(defaultRange.toMonth);
   const [rangeTransactions, setRangeTransactions] = useState<Transaction[] | null>(null);
   const [loadingDirection, setLoadingDirection] = useState<"next" | "prev" | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const requestIdRef = useRef(0);
 
   useEffect(() => {
+    const nextDefault = getDefaultTimelineRange(month);
     requestIdRef.current += 1;
-    setFromMonth(month);
-    setToMonth(month);
+    setFromMonth(nextDefault.fromMonth);
+    setToMonth(nextDefault.toMonth);
     setRangeTransactions(null);
     setLoadingDirection(null);
     setLoadError(null);
   }, [month]);
 
-  const isExpanded = fromMonth !== month || toMonth !== month;
+  const isExpanded =
+    fromMonth !== defaultRange.fromMonth || toMonth !== defaultRange.toMonth;
 
   async function fetchRange(
     nextFrom: string,
@@ -181,9 +192,10 @@ export function TransactionsTab({
   }
 
   function handleResetRange() {
+    const nextDefault = getDefaultTimelineRange(month);
     requestIdRef.current += 1;
-    setFromMonth(month);
-    setToMonth(month);
+    setFromMonth(nextDefault.fromMonth);
+    setToMonth(nextDefault.toMonth);
     setRangeTransactions(null);
     setLoadingDirection(null);
     setLoadError(null);
@@ -330,21 +342,19 @@ export function TransactionsTab({
           </div>
 
           <div className="flex flex-wrap items-center justify-center sm:justify-end gap-2.5 text-xs text-slate-500 dark:text-slate-400">
+            <span>
+              {formatMonthLabel(fromMonth)} – {formatMonthLabel(toMonth)} ·{" "}
+              {monthsDescending.length} months
+            </span>
             {isExpanded && (
-              <>
-                <span>
-                  {formatMonthLabel(fromMonth)} – {formatMonthLabel(toMonth)} ·{" "}
-                  {monthsDescending.length} months
-                </span>
-                <button
-                  type="button"
-                  onClick={handleResetRange}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  Reset to {formatMonthLabel(month)}
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={handleResetRange}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset range
+              </button>
             )}
           </div>
         </div>
@@ -377,7 +387,7 @@ export function TransactionsTab({
                           <span className="text-xs font-bold tracking-wide text-slate-700 dark:text-slate-200">
                             {formatMonthLabel(group.month)}
                           </span>
-                          {isExpanded && group.month === month && (
+                          {monthsDescending.length > 1 && group.month === month && (
                             <span className="rounded-full bg-indigo-100 dark:bg-indigo-950/70 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
                               Selected
                             </span>

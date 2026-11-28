@@ -22,7 +22,7 @@ import { OverviewTab } from "./components/OverviewTab";
 import { ReceiptsTab } from "./components/ReceiptsTab";
 import { RecurringTab } from "./components/RecurringTab";
 import { ThemeSelector } from "./components/ThemeSelector";
-import { TransactionsTab } from "./components/TransactionsTab";
+import { getDefaultTimelineRange, TransactionsTab } from "./components/TransactionsTab";
 import {
   createDefaultRoute,
   isPlainLeftClick,
@@ -85,6 +85,7 @@ export function App() {
   const [settings, setSettings] = useState<SettingsStatus | null>(null);
 
   const refreshAll = useCallback(async () => {
+    const { fromMonth, toMonth } = getDefaultTimelineRange(month);
     const [
       ov,
       cats,
@@ -111,7 +112,7 @@ export function App() {
       api.getLoans(),
       api.getRecurringExpenses(month),
       api.getFxRates(),
-      api.getTransactions({ month }),
+      api.getTransactions({ fromMonth, toMonth }),
       api.getTransactions({ status: "unmatched", includePlanned: "false" }),
       api.getBankEntries("all"),
       api.getBankImports(),
