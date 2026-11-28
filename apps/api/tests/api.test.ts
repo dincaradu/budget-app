@@ -2312,4 +2312,271 @@ describe("Budget API end-to-end flows", () => {
     );
     expect(backfilled?.settled_date).toBe("2026-11-05");
   });
+
+  test("supports unsettling and settling any non-recurring expense (e.g. Dentist), unlinking matched bank entries, and legacy transactions migration", async () => {
+    const db = await createDatabase(":memory:");
+    openDbs.push(db);
+    const app = createApp(db);
+
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "BCR Debit",
+        cardType: "debit",
+        initialBalanceRon: 1000,
+      }),
+    });
+    const cardId = cardRes.data.id as string;
+
+    await req(app, "/api/wallet/balances/RON", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initialBalance: 500 }),
+    });
+
+    // Salary on Nov 25
+    await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-11-25",
+        description: "Salary",
+        cardId,
+        originalAmount: 2000,
+        originalCurrency: "RON",
+      }),
+    });
+
+    // Regular expense "Dentist" on Nov 12 on BCR Debit
+    const dentistRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-12",
+        description: "Dentist",
+        merchant: "Dentist Clinic",
+        categoryId: "cat_other",
+        cardId,
+        originalAmount: 450,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(dentistRes.status).toBe(200);
+    const dentistId = dentistRes.data.id as string;
+
+    // Import & match a bank entry with Dentist first to test automatic unmatch on unsettle
+    const importRes = await req(app, "/api/bank/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: "nov.csv",
+        bankName: "BCR",
+        cardId,
+        csvText: "Date,Description,Amount\n2026-11-12,Dentist Clinic,-450.00\n",
+      }),
+    });
+    expect(importRes.status).toBe(200);
+    const entriesRes = await req(app, "/api/bank/entries");
+    const bankEntryId = entriesRes.data[0].id as string;
+
+    const matchRes = await req(app, `/api/bank/entries/${bankEntryId}/match`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ transactionId: dentistId }),
+    });
+    expect(matchRes.status).toBe(200);
+    expect(matchRes.data.transaction.reconciliation_status).toBe("matched");
+
+    // 1. Unsettle Dentist
+    const unsettleRes = await req(app, `/api/transactions/${dentistId}/unsettle`, {
+      method: "POST",
+    });
+    expect(unsettleRes.status).toBe(200);
+    expect(unsettleRes.data.is_unsettled).toBe(1);
+    expect(unsettleRes.data.billed_date).toBe("2026-11-12");
+    expect(unsettleRes.data.balance_after_ron).toBeNull();
+    expect(unsettleRes.data.reconciliation_status).toBe("unmatched");
+    expect(unsettleRes.data.bank_entry_id).toBeNull();
+
+    // Bank entry is unmatched again, and unsettled tx is NOT suggested
+    const entriesAfterUnsettle = await req(app, "/api/bank/entries");
+    expect(entriesAfterUnsettle.data[0].status).toBe("unmatched");
+    expect(entriesAfterUnsettle.data[0].matched_transaction_id).toBeNull();
+    expect(entriesAfterUnsettle.data[0].suggestions.length).toBe(0);
+
+    // Card balance (1000 + 2000 = 3000), timeline running balance, and overview exclude Dentist
+    const cards1 = await req(app, "/api/cards");
+    expect(cards1.data[0].current_balance_ron).toBe(3000);
+
+    const tl1 = await req(app, "/api/transactions?month=2026-11");
+    const salary1 = tl1.data.find((t: { description: string }) => t.description === "Salary");
+    const dentist1 = tl1.data.find((t: { id: string }) => t.id === dentistId);
+    expect(salary1.balance_after_ron).toBe(2000); // 2000 salary (unsettled Dentist 450 NOT deducted)
+    expect(dentist1.is_unsettled).toBe(1);
+    expect(dentist1.balance_after_ron).toBeNull();
+
+    const unsettledFilter = await req(app, "/api/transactions?month=2026-11&status=unsettled");
+    expect(unsettledFilter.data.length).toBe(1);
+    expect(unsettledFilter.data[0].id).toBe(dentistId);
+
+    const ov1 = await req(app, "/api/reports/overview?month=2026-11");
+    expect(ov1.data.summary.expensesRon).toBe(0);
+
+    // 2. Settle Dentist on 2026-12-03 (next month) for 460 RON via Cash Wallet
+    const settleRes = await req(app, `/api/transactions/${dentistId}/settle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        settledDate: "2026-12-03",
+        amount: 460,
+        cardId: null,
+        notes: "Paid in December",
+      }),
+    });
+    expect(settleRes.status).toBe(200);
+    expect(settleRes.data.is_unsettled).toBe(0);
+    expect(settleRes.data.date).toBe("2026-12-03");
+    expect(settleRes.data.billed_date).toBe("2026-11-12");
+    expect(settleRes.data.total_ron).toBe(460);
+    expect(settleRes.data.card_id).toBeNull();
+
+    const walletAfter = await req(app, "/api/wallet");
+    expect(walletAfter.data.holdings[0].current_balance).toBe(40); // 500 - 460
+
+    const ovNov = await req(app, "/api/reports/overview?month=2026-11");
+    expect(ovNov.data.summary.expensesRon).toBe(0);
+    const ovDec = await req(app, "/api/reports/overview?month=2026-12");
+    expect(ovDec.data.summary.expensesRon).toBe(460);
+
+    // 3. Create cash expense directly as unsettled, verify excluded from wallet, then settle via PATCH isUnsettled: false
+    const directUnsettledRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-18",
+        description: "Lab Tests",
+        cardId: null,
+        originalAmount: 100,
+        originalCurrency: "RON",
+        isUnsettled: true,
+      }),
+    });
+    expect(directUnsettledRes.status).toBe(200);
+    expect(directUnsettledRes.data.is_unsettled).toBe(1);
+    expect(directUnsettledRes.data.billed_date).toBe("2026-11-18");
+
+    const walletStill40 = await req(app, "/api/wallet");
+    expect(walletStill40.data.holdings[0].current_balance).toBe(40);
+
+    const toggleSettledRes = await req(app, `/api/transactions/${directUnsettledRes.data.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        date: "2026-11-28",
+        isUnsettled: false,
+      }),
+    });
+    expect(toggleSettledRes.status).toBe(200);
+    expect(toggleSettledRes.data.is_unsettled).toBe(0);
+    expect(toggleSettledRes.data.billed_date).toBe("2026-11-18");
+
+    const walletNegative60 = await req(app, "/api/wallet");
+    expect(walletNegative60.data.holdings[0].current_balance).toBe(-60);
+
+    // 4. Reject unsettling income or recurring-linked transactions
+    const salaryUnsettleRes = await req(app, `/api/transactions/${salary1.id}/unsettle`, {
+      method: "POST",
+    });
+    expect(salaryUnsettleRes.status).toBe(400);
+
+    const incomeUnsettledCreate = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-11-18",
+        description: "Bonus",
+        originalAmount: 100,
+        isUnsettled: true,
+      }),
+    });
+    expect(incomeUnsettledCreate.status).toBe(400);
+
+    const recRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Internet",
+        amount: 50,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 5,
+        startDate: "2026-11-01",
+      }),
+    });
+    const recOccId = recRes.data.occurrences.find(
+      (o: { period_month: string }) => o.period_month === "2026-11"
+    ).id as string;
+    const recConfirm = await req(
+      app,
+      `/api/recurring-expenses/${recRes.data.recurring.id}/occurrences/${recOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: 50, billedDate: "2026-11-05", settle: true }),
+      }
+    );
+    const recTxId = recConfirm.data.transaction.id as string;
+    const recTxUnsettleRes = await req(app, `/api/transactions/${recTxId}/unsettle`, {
+      method: "POST",
+    });
+    expect(recTxUnsettleRes.status).toBe(400);
+
+    // 5. Legacy transactions table migration adds is_unsettled and billed_date cleanly
+    const dir = mkdtempSync(join(tmpdir(), "budget-migrate-tx-"));
+    const dbPath = join(dir, "legacy-tx.db");
+    const legacySql = new SQL(`sqlite://${dbPath}`);
+    await legacySql.unsafe(`
+      CREATE TABLE transactions (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        date TEXT NOT NULL,
+        description TEXT NOT NULL,
+        merchant TEXT NOT NULL DEFAULT '',
+        category_id TEXT,
+        card_id TEXT,
+        original_amount DOUBLE PRECISION NOT NULL,
+        original_currency TEXT NOT NULL DEFAULT 'RON',
+        amount_ron DOUBLE PRECISION NOT NULL,
+        exchange_rate DOUBLE PRECISION NOT NULL DEFAULT 1,
+        commission_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
+        total_ron DOUBLE PRECISION NOT NULL,
+        source TEXT NOT NULL DEFAULT 'manual',
+        reconciliation_status TEXT NOT NULL DEFAULT 'unmatched',
+        receipt_id TEXT,
+        bank_entry_id TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    await legacySql.unsafe(
+      `INSERT INTO transactions (
+        id, type, date, description, original_amount, amount_ron, total_ron, created_at, updated_at
+      ) VALUES ('tx_legacy', 'expense', '2026-11-01', 'Legacy Expense', 75, 75, 75, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`
+    );
+    await legacySql.close();
+
+    const migratedDb = await createDatabase(`sqlite://${dbPath}`);
+    openDbs.push(migratedDb);
+    const row = await migratedDb.queryOne<{ is_unsettled: number; billed_date: string | null }>(
+      "SELECT is_unsettled, billed_date FROM transactions WHERE id = 'tx_legacy'"
+    );
+    expect(row?.is_unsettled).toBe(0);
+    expect(row?.billed_date).toBeNull();
+  });
 });

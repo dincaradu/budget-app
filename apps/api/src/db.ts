@@ -406,6 +406,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       loan_prepayment_id TEXT,
       recurring_expense_id TEXT REFERENCES recurring_expenses(id) ON DELETE SET NULL,
       recurring_occurrence_id TEXT,
+      is_unsettled INTEGER NOT NULL DEFAULT 0,
+      billed_date TEXT,
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -428,6 +430,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS loan_prepayment_id TEXT",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recurring_expense_id TEXT REFERENCES recurring_expenses(id) ON DELETE SET NULL",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recurring_occurrence_id TEXT",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS is_unsettled INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS billed_date TEXT",
       "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'expense' CHECK (type IN ('income', 'expense'))",
       "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS income_type TEXT NOT NULL DEFAULT 'salary' CHECK (income_type IN ('salary', 'freelance', 'bonus', 'rental', 'dividend', 'pension', 'other'))",
       "ALTER TABLE recurring_occurrences ADD COLUMN IF NOT EXISTS settled_date TEXT",
@@ -476,6 +480,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "TEXT REFERENCES recurring_expenses(id) ON DELETE SET NULL"
     );
     await ensureSqliteColumn(db, "transactions", "recurring_occurrence_id", "TEXT");
+    await ensureSqliteColumn(db, "transactions", "is_unsettled", "INTEGER NOT NULL DEFAULT 0");
+    await ensureSqliteColumn(db, "transactions", "billed_date", "TEXT");
     await ensureSqliteColumn(
       db,
       "recurring_expenses",

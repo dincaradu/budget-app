@@ -45,6 +45,7 @@ export interface CreateTransactionPayload {
   exchangeRate?: number;
   commissionRon?: number;
   source?: "manual" | "receipt" | "bank_import";
+  isUnsettled?: boolean;
   notes?: string;
 }
 
@@ -60,6 +61,7 @@ export interface UpdateTransactionPayload {
   amountRon?: number;
   exchangeRate?: number;
   commissionRon?: number;
+  isUnsettled?: boolean;
   notes?: string;
 }
 
@@ -246,6 +248,28 @@ export const api = {
   updateTransaction: (id: string, body: UpdateTransactionPayload) =>
     jsonFetch<Transaction>(`/api/transactions/${id}`, {
       method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  unsettleTransaction: (id: string) =>
+    jsonFetch<Transaction>(`/api/transactions/${encodeURIComponent(id)}/unsettle`, {
+      method: "POST",
+    }),
+  settleTransaction: (
+    id: string,
+    body: {
+      settledDate?: string;
+      amount?: number;
+      cardId?: string | null;
+      categoryId?: string | null;
+      amountRon?: number;
+      exchangeRate?: number;
+      commissionRon?: number;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<Transaction>(`/api/transactions/${encodeURIComponent(id)}/settle`, {
+      method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),

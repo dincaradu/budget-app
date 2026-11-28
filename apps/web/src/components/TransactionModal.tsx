@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Plus, RotateCcw, X } from "lucide-react";
+import { AlertTriangle, CalendarClock, Lock, Plus, RotateCcw, X } from "lucide-react";
 import {
   api,
   formatRon,
@@ -114,6 +114,7 @@ export function TransactionModal({
   const [commissionRon, setCommissionRon] = useState(
     transaction ? String(transaction.commission_ron ?? 0) : "0"
   );
+  const [isUnsettled, setIsUnsettled] = useState(Boolean(transaction?.is_unsettled));
   const [notes, setNotes] = useState(transaction?.notes ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -188,6 +189,9 @@ export function TransactionModal({
 
   function handleTypeChange(nextType: "expense" | "income") {
     setType(nextType);
+    if (nextType === "income") {
+      setIsUnsettled(false);
+    }
     const matchingCategories = categories.filter((c) => c.type === nextType);
     if (categoryId && !matchingCategories.some((c) => c.id === categoryId)) {
       setCategoryId(getDefaultCategoryId(categories, nextType));
@@ -331,6 +335,7 @@ export function TransactionModal({
           originalAmount: parsedOrig,
           originalCurrency,
           commissionRon: parsedComm,
+          ...(type === "expense" && !transaction?.recurring_occurrence_id ? { isUnsettled } : {}),
           notes: notes.trim(),
         };
 
@@ -363,6 +368,7 @@ export function TransactionModal({
           originalAmount: parsedOrig,
           originalCurrency,
           commissionRon: parsedComm,
+          ...(type === "expense" ? { isUnsettled } : {}),
           notes: notes.trim(),
         };
 
@@ -648,6 +654,27 @@ export function TransactionModal({
               />
             </div>
 
+            {type === "expense" && !transaction?.recurring_occurrence_id && (
+              <div className="sm:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 px-3 py-2.5">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isUnsettled}
+                    onChange={(e) => setIsUnsettled(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Postpone settlement (mark as unsettled)
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Keep on the timeline without deducting from your balance until settled.
+                    </div>
+                  </div>
+                </label>
+              </div>
+            )}
+
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Notes</label>
               <textarea
@@ -696,6 +723,330 @@ export function TransactionModal({
                 : isEdit
                   ? "Save Changes"
                   : `Add ${type === "income" ? "Income" : "Expense"}`}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function getLocalTodayIso(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/** Modal to settle an unsettled expense on a chosen settlement date and deduct it from the balance. */
+export function SettleTransactionDialog({
+  transaction,
+  cards,
+  categories,
+  fxRates,
+  onClose,
+  onSaved,
+}: {
+  transaction: Transaction;
+  cards: Card[];
+  categories: Category[];
+  fxRates: FxRate[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const currency = transaction.original_currency || "RON";
+  const billedDate = transaction.billed_date ?? transaction.date;
+  const expenseCategories = useMemo(
+    () => categories.filter((c) => c.type === "expense"),
+    [categories]
+  );
+  const defaultRate = useMemo(() => {
+    if (currency === "RON") return 1;
+    if (transaction.exchange_rate > 0) return transaction.exchange_rate;
+    return fxRates.find((r) => r.currency === currency)?.rate_to_ron ?? 1;
+  }, [currency, fxRates, transaction.exchange_rate]);
+
+  const fallbackCatId =
+    expenseCategories.find((c) => c.id === "cat_other")?.id ?? expenseCategories[0]?.id ?? "";
+
+  const [amount, setAmount] = useState(String(transaction.original_amount));
+  const [settledDate, setSettledDate] = useState(() => {
+    const today = getLocalTodayIso();
+    return billedDate > today ? billedDate : today;
+  });
+  const [cardId, setCardId] = useState(transaction.card_id ?? "");
+  const [categoryId, setCategoryId] = useState(
+    transaction.category_id && expenseCategories.some((c) => c.id === transaction.category_id)
+      ? transaction.category_id
+      : fallbackCatId
+  );
+  const [exchangeRate, setExchangeRate] = useState(String(defaultRate));
+  const [rateTouched, setRateTouched] = useState(false);
+  const [rateLookupInfo, setRateLookupInfo] = useState<{
+    rateToRon: number;
+    rateDate: string | null;
+    source: string;
+  } | null>(null);
+  const [commissionRon, setCommissionRon] = useState(String(transaction.commission_ron ?? 0));
+  const [notes, setNotes] = useState(transaction.notes ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (currency === "RON" || !settledDate) return;
+    let cancelled = false;
+    api
+      .lookupFxRate(currency, settledDate)
+      .then((res) => {
+        if (cancelled) return;
+        setRateLookupInfo({
+          rateToRon: res.rateToRon,
+          rateDate: res.rateDate,
+          source: res.source,
+        });
+        if (!rateTouched && res.rateToRon > 0) {
+          setExchangeRate(String(res.rateToRon));
+        }
+      })
+      .catch(() => {
+        // Fallback to stored rate
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currency, settledDate, rateTouched]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !saving) onClose();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, saving]);
+
+  const parsedAmount = Number(amount) || 0;
+  const parsedRate = currency === "RON" ? 1 : Number(exchangeRate) || 1;
+  const parsedComm = Number(commissionRon) || 0;
+  const totalRon = round2(parsedAmount * parsedRate + parsedComm);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      setError("Amount must be greater than 0.");
+      return;
+    }
+    if (!settledDate) {
+      setError("Settlement date is required.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.settleTransaction(transaction.id, {
+        settledDate,
+        amount: round2(parsedAmount),
+        cardId: cardId || null,
+        categoryId: categoryId || null,
+        exchangeRate: currency !== "RON" ? parsedRate : undefined,
+        commissionRon: parsedComm,
+        notes: notes.trim(),
+      });
+      onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to settle expense");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4 overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4 my-8">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <CalendarClock className="h-4 w-4 text-emerald-500" />
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Settle Expense
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 text-xs space-y-1">
+          <div className="font-semibold text-slate-800 dark:text-slate-200">
+            {transaction.description}
+          </div>
+          {transaction.merchant && (
+            <div className="text-slate-500 dark:text-slate-400">{transaction.merchant}</div>
+          )}
+          <div className="text-slate-500 dark:text-slate-400">
+            Recorded on {billedDate} ({transaction.original_amount.toFixed(2)} {currency}) · Settled:{" "}
+            <span className="font-semibold text-slate-900 dark:text-slate-100">
+              {formatRon(totalRon)}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
+          <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+          <span>
+            Settling posts this expense on the chosen settlement date and deducts{" "}
+            {formatRon(totalRon)} from your balance and selected card/wallet.
+          </span>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Settled Amount ({currency})
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Settlement Date
+              </label>
+              <input
+                type="date"
+                value={settledDate}
+                onChange={(e) => setSettledDate(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Paid With
+              </label>
+              <select
+                value={cardId}
+                onChange={(e) => setCardId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              >
+                <option value="">Cash Wallet</option>
+                {cards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Category
+              </label>
+              <select
+                value={categoryId}
+                onChange={(e) => setCategoryId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              >
+                <option value="">Uncategorized</option>
+                {expenseCategories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Commission / Fee (RON)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={commissionRon}
+                onChange={(e) => setCommissionRon(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            {currency !== "RON" && (
+              <div>
+                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                  FX Rate ({currency} → RON)
+                </label>
+                <input
+                  type="number"
+                  step="0.0001"
+                  min="0.0001"
+                  value={exchangeRate}
+                  onChange={(e) => {
+                    setRateTouched(true);
+                    setExchangeRate(e.target.value);
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                />
+                {rateLookupInfo && (
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    Closest {rateLookupInfo.source === "bnr" ? "BNR" : "ref"} rate
+                    {rateLookupInfo.rateDate ? ` (${rateLookupInfo.rateDate})` : ""}:{" "}
+                    {rateLookupInfo.rateToRon}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+              Notes
+            </label>
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g., Paid after salary, bank transfer ref"
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+            />
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              {saving ? "Settling..." : "Settle & Deduct Balance"}
             </button>
           </div>
         </form>

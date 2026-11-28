@@ -21,7 +21,7 @@ import { isBenefitCardType, type Card, type Category, type FxRate, type Loan, ty
 import { DelayLoanInstallmentDialog, PayLoanInstallmentDialog } from "./LoanModals";
 import { formatMonthLabel, shiftMonth } from "./MonthPicker";
 import { ConfirmRecurringDialog, SettleRecurringDialog } from "./RecurringModals";
-import { TransactionModal } from "./TransactionModal";
+import { SettleTransactionDialog, TransactionModal } from "./TransactionModal";
 
 export interface MonthlyTransactionGroup {
   month: string;
@@ -169,8 +169,10 @@ export function TransactionsTab({
   const [delayTx, setDelayTx] = useState<Transaction | null>(null);
   const [payTx, setPayTx] = useState<Transaction | null>(null);
   const [confirmRecurringTx, setConfirmRecurringTx] = useState<Transaction | null>(null);
+  const [confirmRecurringSettleNow, setConfirmRecurringSettleNow] = useState(true);
   const [editBillRecurringTx, setEditBillRecurringTx] = useState<Transaction | null>(null);
   const [settleRecurringTx, setSettleRecurringTx] = useState<Transaction | null>(null);
+  const [settleTx, setSettleTx] = useState<Transaction | null>(null);
 
   const defaultRange = getDefaultTimelineRange(month);
   const [fromMonth, setFromMonth] = useState(defaultRange.fromMonth);
@@ -303,6 +305,11 @@ export function TransactionsTab({
     await handleMutated();
   }
 
+  async function handleUnsettleTransaction(tx: Transaction) {
+    await api.unsettleTransaction(tx.id);
+    await handleMutated();
+  }
+
   const selectedFilterCard = cards.find((c) => c.id === filterCardId);
   const filteringBenefitCard = Boolean(
     selectedFilterCard && isBenefitCardType(selectedFilterCard.card_type)
@@ -374,7 +381,7 @@ export function TransactionsTab({
               <option value="all">All statuses</option>
               <option value="matched">Bank Matched</option>
               <option value="unmatched">Unmatched</option>
-              <option value="unsettled">Unsettled Bills</option>
+              <option value="unsettled">Unsettled Expenses</option>
             </select>
 
             <select
@@ -527,16 +534,18 @@ export function TransactionsTab({
                           : (displayedBalanceRaw ?? 0);
                       const isPlanned = Boolean(tx.is_planned);
                       const isDelayed = tx.loan_installment_status === "delayed";
+                      const isUnsettled = Boolean(tx.is_unsettled);
                       const isSimulatedRecurring = Boolean(isPlanned && tx.recurring_expense_id);
-                      const isUnsettledRecurring = Boolean(tx.is_unsettled && tx.recurring_expense_id);
+                      const isUnsettledRecurring = Boolean(isUnsettled && tx.recurring_expense_id);
+                      const isUnsettledTransaction = Boolean(isUnsettled && !tx.recurring_expense_id);
                       const isSettledRecurring = Boolean(
-                        !isPlanned && !isUnsettledRecurring && tx.recurring_expense_id
+                        !isPlanned && !isUnsettled && tx.recurring_expense_id
                       );
                       return (
                         <tr
                           key={tx.id}
                           className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/60 ${
-                            isUnsettledRecurring
+                            isUnsettled
                               ? "bg-amber-50/30 dark:bg-amber-950/15"
                               : isPlanned
                                 ? "bg-indigo-50/25 dark:bg-indigo-950/15"
@@ -555,6 +564,15 @@ export function TransactionsTab({
                               tx.recurring_billed_date !== tx.date && (
                                 <div className="text-[10px] text-slate-400 dark:text-slate-500">
                                   billed {tx.recurring_billed_date}
+                                </div>
+                              )}
+                            {!isPlanned &&
+                              !isUnsettled &&
+                              !tx.recurring_expense_id &&
+                              tx.billed_date &&
+                              tx.billed_date !== tx.date && (
+                                <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                                  billed {tx.billed_date}
                                 </div>
                               )}
                           </td>
@@ -579,6 +597,11 @@ export function TransactionsTab({
                                 <span className="inline-flex items-center gap-1 uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300">
                                   <Clock className="h-2.5 w-2.5" />
                                   Billed · Unsettled
+                                </span>
+                              ) : isUnsettledTransaction ? (
+                                <span className="inline-flex items-center gap-1 uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300">
+                                  <Clock className="h-2.5 w-2.5" />
+                                  Unsettled
                                 </span>
                               ) : isPlanned ? (
                                 <span
@@ -739,7 +762,7 @@ export function TransactionsTab({
                           </td>
                           <td
                             className={`px-4 py-3 text-right whitespace-nowrap font-semibold ${
-                              isUnsettledRecurring
+                              isUnsettled
                                 ? "text-amber-700 dark:text-amber-300"
                                 : tx.type === "income"
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -790,8 +813,8 @@ export function TransactionsTab({
                             ) : (
                               <span
                                 title={
-                                  isUnsettledRecurring
-                                    ? "Billed (unsettled) — excluded from balance until settled"
+                                  isUnsettled
+                                    ? "Unsettled — excluded from balance until settled"
                                     : "Benefit card — excluded from liquid balance"
                                 }
                               >
@@ -804,7 +827,7 @@ export function TransactionsTab({
                               <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
                                 <CalendarClock className="h-3.5 w-3.5" /> Simulated
                               </span>
-                            ) : isUnsettledRecurring ? (
+                            ) : isUnsettled ? (
                               <span className="inline-flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400 font-medium">
                                 <Clock className="h-3.5 w-3.5" /> Unsettled
                               </span>
@@ -834,9 +857,26 @@ export function TransactionsTab({
                                   <SkipForward className="h-3 w-3" />
                                   Skip
                                 </button>
+                                {tx.type === "expense" && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setConfirmRecurringSettleNow(false);
+                                      setConfirmRecurringTx(tx);
+                                    }}
+                                    title="Postpone settlement (mark as unsettled)"
+                                    className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                                  >
+                                    <CalendarClock className="h-3 w-3" />
+                                    Postpone
+                                  </button>
+                                )}
                                 <button
                                   type="button"
-                                  onClick={() => setConfirmRecurringTx(tx)}
+                                  onClick={() => {
+                                    setConfirmRecurringSettleNow(true);
+                                    setConfirmRecurringTx(tx);
+                                  }}
                                   title={
                                     tx.type === "income"
                                       ? "Adjust amount & confirm as received"
@@ -899,22 +939,55 @@ export function TransactionsTab({
                                   <RotateCcw className="h-4 w-4" />
                                 </button>
                               </div>
+                            ) : isUnsettledTransaction ? (
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setSettleTx(tx)}
+                                  title="Settle expense & deduct from balance"
+                                  className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                                >
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  Settle
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingTx(tx)}
+                                  title="Edit transaction"
+                                  aria-label={`Edit ${tx.description}`}
+                                  className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
+                                >
+                                  <Pencil className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDelete(tx.id)}
+                                  title="Delete transaction"
+                                  aria-label={`Delete ${tx.description}`}
+                                  className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              </div>
                             ) : (
                               <div className="inline-flex items-center justify-end gap-1">
-                                {isSettledRecurring &&
-                                  tx.type === "expense" &&
-                                  tx.recurring_expense_id &&
-                                  tx.recurring_occurrence_id && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleUnsettleRecurring(tx)}
-                                      title="Mark as unsettled (postpone settlement)"
-                                      aria-label={`Unsettle ${tx.description}`}
-                                      className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-amber-50 dark:hover:bg-amber-950/60 hover:text-amber-600 dark:hover:text-amber-400"
-                                    >
-                                      <CalendarClock className="h-4 w-4" />
-                                    </button>
-                                  )}
+                                {tx.type === "expense" && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (tx.recurring_expense_id && tx.recurring_occurrence_id) {
+                                        void handleUnsettleRecurring(tx);
+                                      } else {
+                                        void handleUnsettleTransaction(tx);
+                                      }
+                                    }}
+                                    title="Mark as unsettled (postpone settlement)"
+                                    aria-label={`Unsettle ${tx.description}`}
+                                    className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-amber-50 dark:hover:bg-amber-950/60 hover:text-amber-600 dark:hover:text-amber-400"
+                                  >
+                                    <CalendarClock className="h-4 w-4" />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => setEditingTx(tx)}
@@ -1066,6 +1139,7 @@ export function TransactionsTab({
         confirmRecurringTx.recurring_expense_id &&
         confirmRecurringTx.recurring_occurrence_id && (
           <ConfirmRecurringDialog
+            initialSettleNow={confirmRecurringSettleNow}
             recurringId={confirmRecurringTx.recurring_expense_id}
             occurrenceId={confirmRecurringTx.recurring_occurrence_id}
             flowType={confirmRecurringTx.type}
@@ -1155,6 +1229,19 @@ export function TransactionsTab({
             }}
           />
         )}
+      {settleTx && (
+        <SettleTransactionDialog
+          transaction={settleTx}
+          cards={cards}
+          categories={categories}
+          fxRates={fxRates}
+          onClose={() => setSettleTx(null)}
+          onSaved={() => {
+            setSettleTx(null);
+            void handleMutated();
+          }}
+        />
+      )}
     </div>
   );
 }

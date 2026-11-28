@@ -82,7 +82,7 @@ export async function findMatchSuggestions(
             original_amount, original_currency, amount_ron, exchange_rate,
             commission_ron, total_ron, source, reconciliation_status
      FROM transactions
-     WHERE type = $1 AND reconciliation_status = 'unmatched'
+     WHERE type = $1 AND reconciliation_status = 'unmatched' AND is_unsettled = 0
      ORDER BY date DESC`,
     [targetType]
   );

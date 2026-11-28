@@ -64,7 +64,6 @@ const TRANSACTION_LEDGER_CTE = `
   WITH ledger AS (
     SELECT t.*,
            0 as is_planned,
-           0 as is_unsettled,
            li_paid.status as loan_installment_status,
            li_paid.scheduled_due_date as loan_scheduled_due_date,
            li_paid.installment_number as loan_installment_number,
@@ -76,18 +75,27 @@ const TRANSACTION_LEDGER_CTE = `
            ro_billed.billed_date as recurring_billed_date,
            ro_billed.settled_date as recurring_settled_date,
            CASE WHEN ro_billed.id IS NOT NULL THEN 1 ELSE NULL END as recurring_is_settled,
-           CAST(
-             ROUND(
-               CAST(
-                 SUM(CASE WHEN t.type = 'income' THEN t.total_ron ELSE -t.total_ron END)
-                 OVER (
-                   ORDER BY t.date ASC, t.created_at ASC, t.id ASC
-                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                 ) AS NUMERIC
-               ),
-               2
-             ) AS DOUBLE PRECISION
-           ) as balance_after_ron
+           CASE
+             WHEN t.is_unsettled = 1 THEN NULL
+             ELSE CAST(
+               ROUND(
+                 CAST(
+                   SUM(
+                     CASE
+                       WHEN t.is_unsettled = 1 THEN 0
+                       WHEN t.type = 'income' THEN t.total_ron
+                       ELSE -t.total_ron
+                     END
+                   )
+                   OVER (
+                     ORDER BY t.date ASC, t.created_at ASC, t.id ASC
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                   ) AS NUMERIC
+                 ),
+                 2
+               ) AS DOUBLE PRECISION
+             )
+           END as balance_after_ron
     FROM transactions t
     LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
     LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
@@ -325,7 +333,7 @@ const CARDS_ENRICHED_SELECT = `
            CAST(ROUND(CAST(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END) AS NUMERIC), 2) AS DOUBLE PRECISION) as expenses_ron,
            CAST(COUNT(*) AS INTEGER) as tx_count
     FROM transactions
-    WHERE card_id IS NOT NULL
+    WHERE card_id IS NOT NULL AND is_unsettled = 0
     GROUP BY card_id
   ) tx ON tx.card_id = c.id
   LEFT JOIN (
@@ -930,7 +938,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
               t.created_at,
               t.updated_at,
               0 as is_planned,
-              0 as is_unsettled,
+              t.is_unsettled as is_unsettled,
+              t.billed_date as billed_date,
               li_paid.status as loan_installment_status,
               li_paid.scheduled_due_date as loan_scheduled_due_date,
               li_paid.installment_number as loan_installment_number,
@@ -1008,6 +1017,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 li.updated_at as updated_at,
                 1 as is_planned,
                 0 as is_unsettled,
+                CAST(NULL AS TEXT) as billed_date,
                 li.status as loan_installment_status,
                 li.scheduled_due_date as loan_scheduled_due_date,
                 li.installment_number as loan_installment_number,
@@ -1063,6 +1073,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 ro.updated_at as updated_at,
                 1 as is_planned,
                 0 as is_unsettled,
+                CAST(NULL AS TEXT) as billed_date,
                 CAST(NULL AS TEXT) as loan_installment_status,
                 CAST(NULL AS TEXT) as loan_scheduled_due_date,
                 CAST(NULL AS INTEGER) as loan_installment_number,
@@ -1118,6 +1129,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 ro.updated_at as updated_at,
                 0 as is_planned,
                 1 as is_unsettled,
+                CAST(NULL AS TEXT) as billed_date,
                 CAST(NULL AS TEXT) as loan_installment_status,
                 CAST(NULL AS TEXT) as loan_scheduled_due_date,
                 CAST(NULL AS INTEGER) as loan_installment_number,
@@ -4013,6 +4025,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
     .post(
       "/api/transactions",
       async ({ body, set }) => {
+        if (body.isUnsettled && body.type !== "expense") {
+          set.status = 400;
+          return { error: "Only expenses can be marked as unsettled" };
+        }
         const cardId = normalizeCardId(body.cardId);
         if (cardId && !(await cardExists(cardId))) {
           set.status = 400;
@@ -4021,6 +4037,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const id = newId("tx");
         const now = new Date().toISOString();
+        const isUnsettled = body.isUnsettled ? 1 : 0;
+        const billedDate = isUnsettled ? body.date : null;
         const currency = (body.originalCurrency ?? "RON").trim().toUpperCase();
         const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
           await normalizeToRon(
@@ -4040,8 +4058,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             original_amount, original_currency, amount_ron, exchange_rate,
             exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
-            receipt_id, bank_entry_id, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'unmatched', NULL, NULL, $17, $18, $19)`,
+            receipt_id, bank_entry_id, is_unsettled, billed_date, notes, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'unmatched', NULL, NULL, $17, $18, $19, $20, $21)`,
           [
             id,
             body.type,
@@ -4059,6 +4077,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             commissionRon,
             totalRon,
             body.source ?? "manual",
+            isUnsettled,
+            billedDate,
             (body.notes ?? "").trim(),
             now,
             now,
@@ -4081,6 +4101,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           exchangeRate: t.Optional(t.Number({ minimum: 0 })),
           commissionRon: t.Optional(t.Number({ minimum: 0 })),
           source: t.Optional(t.Union([t.Literal("manual"), t.Literal("receipt"), t.Literal("bank_import")])),
+          isUnsettled: t.Optional(t.Boolean()),
           notes: t.Optional(t.String()),
         }),
       }
@@ -4103,7 +4124,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
           exchange_rate_source: string;
           exchange_rate_date: string | null;
           commission_ron: number;
+          reconciliation_status: "unmatched" | "matched";
+          bank_entry_id: string | null;
           recurring_occurrence_id: string | null;
+          is_unsettled: number;
+          billed_date: string | null;
           notes: string;
         }>("SELECT * FROM transactions WHERE id = $1", [params.id]);
 
@@ -4117,6 +4142,25 @@ export function createApp(db: DbClient, options?: AppOptions) {
           return { error: "Description cannot be empty" };
         }
 
+        const nextType = body.type ?? existing.type;
+        const nextIsUnsettled =
+          body.isUnsettled !== undefined
+            ? body.isUnsettled
+              ? 1
+              : 0
+            : Number(existing.is_unsettled ?? 0);
+
+        if (nextIsUnsettled && nextType !== "expense") {
+          set.status = 400;
+          return { error: "Only expenses can be marked as unsettled" };
+        }
+        if (body.isUnsettled !== undefined && existing.recurring_occurrence_id) {
+          set.status = 400;
+          return {
+            error: "Use the recurring occurrence endpoints to change settlement status for recurring expenses",
+          };
+        }
+
         const nextCardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : existing.card_id;
         if (nextCardId && !(await cardExists(nextCardId))) {
@@ -4124,7 +4168,6 @@ export function createApp(db: DbClient, options?: AppOptions) {
           return { error: "Card not found" };
         }
 
-        const nextType = body.type ?? existing.type;
         const nextDate = body.date ?? existing.date;
         const nextOriginalAmount = round2(Math.abs(body.originalAmount ?? existing.original_amount));
         const nextCurrency = (body.originalCurrency ?? existing.original_currency).trim().toUpperCase();
@@ -4174,13 +4217,34 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const totalRon = computeTotalRon(nextType, amountRon, commissionRon);
         const now = new Date().toISOString();
 
+        const wasUnsettled = Number(existing.is_unsettled ?? 0) === 1;
+        let nextReconciliationStatus = existing.reconciliation_status;
+        let nextBankEntryId = existing.bank_entry_id;
+        let nextBilledDate = existing.billed_date ?? null;
+
+        if (!wasUnsettled && nextIsUnsettled === 1) {
+          await db.execute(
+            "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
+            [params.id]
+          );
+          nextReconciliationStatus = "unmatched";
+          nextBankEntryId = null;
+          nextBilledDate = nextDate;
+        } else if (nextIsUnsettled === 1) {
+          nextBilledDate = nextDate;
+        } else if (wasUnsettled && nextIsUnsettled === 0) {
+          nextBilledDate = existing.billed_date ?? existing.date;
+        }
+
         await db.execute(
           `UPDATE transactions SET
             type = $1, date = $2, description = $3, merchant = $4, category_id = $5, card_id = $6,
             original_amount = $7, original_currency = $8, amount_ron = $9, exchange_rate = $10,
             exchange_rate_source = $11, exchange_rate_date = $12,
-            commission_ron = $13, total_ron = $14, notes = $15, updated_at = $16
-           WHERE id = $17`,
+            commission_ron = $13, total_ron = $14,
+            reconciliation_status = $15, bank_entry_id = $16,
+            is_unsettled = $17, billed_date = $18, notes = $19, updated_at = $20
+           WHERE id = $21`,
           [
             nextType,
             nextDate,
@@ -4196,6 +4260,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
             exchangeRateDate,
             commissionRon,
             totalRon,
+            nextReconciliationStatus,
+            nextBankEntryId,
+            nextIsUnsettled,
+            nextBilledDate,
             body.notes?.trim() ?? existing.notes,
             now,
             params.id,
@@ -4241,6 +4309,176 @@ export function createApp(db: DbClient, options?: AppOptions) {
           cardId: t.Optional(t.Nullable(t.String())),
           originalAmount: t.Optional(t.Number({ minimum: 0.01 })),
           originalCurrency: t.Optional(t.String()),
+          amountRon: t.Optional(t.Number({ minimum: 0 })),
+          exchangeRate: t.Optional(t.Number({ minimum: 0 })),
+          commissionRon: t.Optional(t.Number({ minimum: 0 })),
+          isUnsettled: t.Optional(t.Boolean()),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post("/api/transactions/:id/unsettle", async ({ params, set }) => {
+      const existing = await db.queryOne<{
+        id: string;
+        type: "income" | "expense";
+        date: string;
+        recurring_occurrence_id: string | null;
+        is_unsettled: number;
+      }>(
+        "SELECT id, type, date, recurring_occurrence_id, is_unsettled FROM transactions WHERE id = $1",
+        [params.id]
+      );
+      if (!existing) {
+        set.status = 404;
+        return { error: "Transaction not found" };
+      }
+      if (existing.type !== "expense") {
+        set.status = 400;
+        return { error: "Only expenses can be marked as unsettled" };
+      }
+      if (existing.recurring_occurrence_id) {
+        set.status = 400;
+        return { error: "Use the recurring occurrence unsettle endpoint for recurring expenses" };
+      }
+      if (Number(existing.is_unsettled) === 1) {
+        set.status = 400;
+        return { error: "Transaction is already unsettled" };
+      }
+
+      await db.execute(
+        "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
+        [params.id]
+      );
+
+      const now = new Date().toISOString();
+      await db.execute(
+        `UPDATE transactions SET
+          is_unsettled = 1,
+          billed_date = COALESCE(billed_date, date),
+          reconciliation_status = 'unmatched',
+          bank_entry_id = NULL,
+          updated_at = $1
+         WHERE id = $2`,
+        [now, params.id]
+      );
+
+      return getTransactionById(params.id);
+    })
+    .post(
+      "/api/transactions/:id/settle",
+      async ({ params, body, set }) => {
+        const existing = await db.queryOne<{
+          id: string;
+          type: "income" | "expense";
+          date: string;
+          category_id: string | null;
+          card_id: string | null;
+          original_amount: number;
+          original_currency: string;
+          commission_ron: number;
+          is_unsettled: number;
+          notes: string;
+        }>(
+          `SELECT id, type, date, category_id, card_id, original_amount, original_currency,
+                  commission_ron, is_unsettled, notes
+           FROM transactions
+           WHERE id = $1`,
+          [params.id]
+        );
+        if (!existing) {
+          set.status = 404;
+          return { error: "Transaction not found" };
+        }
+        if (existing.type !== "expense") {
+          set.status = 400;
+          return { error: "Only expenses can be settled" };
+        }
+        if (!Number(existing.is_unsettled)) {
+          set.status = 400;
+          return { error: "Transaction is already settled" };
+        }
+
+        const settledDate = body.settledDate?.trim() || new Date().toISOString().slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(settledDate)) {
+          set.status = 400;
+          return { error: "Settlement date must be YYYY-MM-DD" };
+        }
+
+        const nextCardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : existing.card_id;
+        if (nextCardId && !(await cardExists(nextCardId))) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId))) {
+          set.status = 400;
+          return { error: "Category not found" };
+        }
+        const nextCategoryId =
+          body.categoryId !== undefined ? body.categoryId : existing.category_id;
+
+        const nextOriginalAmount = round2(
+          body.amount !== undefined ? body.amount : Number(existing.original_amount)
+        );
+        const nextCommissionRon = round2(
+          body.commissionRon !== undefined ? body.commissionRon : Number(existing.commission_ron)
+        );
+        const nextNotes = (body.notes !== undefined ? body.notes : existing.notes).trim();
+
+        const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+          await normalizeToRon(
+            db,
+            nextOriginalAmount,
+            existing.original_currency,
+            body.amountRon,
+            body.exchangeRate,
+            settledDate
+          );
+        const totalRon = computeTotalRon("expense", amountRon, nextCommissionRon);
+        const now = new Date().toISOString();
+
+        await db.execute(
+          `UPDATE transactions SET
+            date = $1,
+            billed_date = COALESCE(billed_date, date),
+            is_unsettled = 0,
+            card_id = $2,
+            category_id = $3,
+            original_amount = $4,
+            amount_ron = $5,
+            exchange_rate = $6,
+            exchange_rate_source = $7,
+            exchange_rate_date = $8,
+            commission_ron = $9,
+            total_ron = $10,
+            notes = $11,
+            updated_at = $12
+           WHERE id = $13`,
+          [
+            settledDate,
+            nextCardId,
+            nextCategoryId,
+            nextOriginalAmount,
+            amountRon,
+            exchangeRate,
+            exchangeRateSource,
+            exchangeRateDate,
+            nextCommissionRon,
+            totalRon,
+            nextNotes,
+            now,
+            params.id,
+          ]
+        );
+
+        return getTransactionById(params.id);
+      },
+      {
+        body: t.Object({
+          settledDate: t.Optional(t.String()),
+          amount: t.Optional(t.Number({ minimum: 0.01 })),
+          cardId: t.Optional(t.Nullable(t.String())),
+          categoryId: t.Optional(t.Nullable(t.String())),
           amountRon: t.Optional(t.Number({ minimum: 0 })),
           exchangeRate: t.Optional(t.Number({ minimum: 0 })),
           commissionRon: t.Optional(t.Number({ minimum: 0 })),
@@ -5429,7 +5667,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                   CAST(ROUND(CAST(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END) AS NUMERIC), 2) AS DOUBLE PRECISION) as income_ron,
                   CAST(ROUND(CAST(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END) AS NUMERIC), 2) AS DOUBLE PRECISION) as expenses_ron
            FROM transactions
-           WHERE card_id IS NOT NULL
+           WHERE card_id IS NOT NULL AND is_unsettled = 0
            GROUP BY card_id
          ) tx ON tx.card_id = c.id
          LEFT JOIN (

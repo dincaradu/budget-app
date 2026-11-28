@@ -54,6 +54,7 @@ export interface TimelineRowInput {
   updated_at: string;
   is_planned: number;
   is_unsettled?: number;
+  billed_date?: string | null;
   loan_installment_status: string | null;
   loan_scheduled_due_date: string | null;
   loan_installment_number: number | null;
@@ -112,7 +113,7 @@ export async function getWalletSummary(
                 CAST(ROUND(CAST(SUM(CASE WHEN type = 'income' THEN (CASE WHEN original_currency = 'RON' THEN total_ron ELSE original_amount END) ELSE 0 END) AS NUMERIC), 2) AS DOUBLE PRECISION) as cash_income,
                 CAST(ROUND(CAST(SUM(CASE WHEN type = 'expense' THEN (CASE WHEN original_currency = 'RON' THEN total_ron ELSE original_amount END) ELSE 0 END) AS NUMERIC), 2) AS DOUBLE PRECISION) as cash_expenses
          FROM transactions
-         WHERE card_id IS NULL
+         WHERE card_id IS NULL AND is_unsettled = 0
          GROUP BY original_currency`
       ),
       db.queryAll<{
@@ -280,10 +281,25 @@ export function applyDynamicSimulationToTimeline(
 
     if (isUnsettled) {
       const currency = (base.original_currency || "RON").trim().toUpperCase() || "RON";
-      const rateInfo = fxLookup.lookupForDate(currency, base.date);
       const originalAmount = round2(Number(base.original_amount) || 0);
-      const amountRon = round2(originalAmount * rateInfo.rateToRon);
       const commissionRon = round2(Number(base.commission_ron) || 0);
+      const preserveCustomRate =
+        base.exchange_rate_source === "custom" &&
+        Number(base.exchange_rate) > 0 &&
+        Number(base.amount_ron) > 0;
+      const rateInfo = preserveCustomRate ? null : fxLookup.lookupForDate(currency, base.date);
+      const exchangeRate = preserveCustomRate
+        ? Number(base.exchange_rate)
+        : rateInfo!.rateToRon;
+      const exchangeRateSource = preserveCustomRate
+        ? base.exchange_rate_source
+        : rateInfo!.source;
+      const exchangeRateDate = preserveCustomRate
+        ? (base.exchange_rate_date ?? null)
+        : rateInfo!.rateDate;
+      const amountRon = preserveCustomRate
+        ? round2(Number(base.amount_ron))
+        : round2(originalAmount * exchangeRate);
       const totalRon = computeTotalRon(base.type, amountRon, commissionRon);
 
       result.push({
@@ -291,9 +307,9 @@ export function applyDynamicSimulationToTimeline(
         original_currency: currency,
         original_amount: originalAmount,
         amount_ron: amountRon,
-        exchange_rate: rateInfo.rateToRon,
-        exchange_rate_source: rateInfo.source,
-        exchange_rate_date: rateInfo.rateDate,
+        exchange_rate: exchangeRate,
+        exchange_rate_source: exchangeRateSource,
+        exchange_rate_date: exchangeRateDate,
         commission_ron: commissionRon,
         total_ron: totalRon,
         balance_after_ron: null,

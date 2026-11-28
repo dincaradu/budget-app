@@ -692,6 +692,7 @@ export function ConfirmRecurringDialog({
   recurringId,
   occurrenceId,
   mode = "confirm",
+  initialSettleNow,
   flowType = "expense",
   name,
   merchant,
@@ -717,6 +718,7 @@ export function ConfirmRecurringDialog({
   recurringId: string;
   occurrenceId: string;
   mode?: "confirm" | "edit_bill";
+  initialSettleNow?: boolean;
   flowType?: RecurringFlowType;
   name: string;
   merchant: string;
@@ -761,7 +763,7 @@ export function ConfirmRecurringDialog({
 
   const [amount, setAmount] = useState(String(initialBilledAmount ?? configuredAmount));
   const [billedDate, setBilledDate] = useState(initialBilledDate ?? dueDate);
-  const [settleNow, setSettleNow] = useState(!isEditBill);
+  const [settleNow, setSettleNow] = useState(initialSettleNow ?? !isEditBill);
   const [settledDate, setSettledDate] = useState(initialBilledDate ?? dueDate);
   const [settledDateTouched, setSettledDateTouched] = useState(false);
   const [cardId, setCardId] = useState(effectiveDefaultCard ?? "");

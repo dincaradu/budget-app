@@ -78,6 +78,7 @@ export function RecurringTab({
     rule: RecurringExpense;
     occurrence: RecurringOccurrence;
   } | null>(null);
+  const [confirmSettleNow, setConfirmSettleNow] = useState(true);
   const [editBillTarget, setEditBillTarget] = useState<{
     rule: RecurringExpense;
     occurrence: RecurringOccurrence;
@@ -597,9 +598,26 @@ export function RecurringTab({
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           {isSimulated && (
                             <div className="inline-flex items-center gap-1">
+                              {!isIncome && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmSettleNow(false);
+                                    setConfirmTarget({ rule: recurring, occurrence: occ });
+                                  }}
+                                  title="Confirm as unsettled (postpone settlement)"
+                                  className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                                >
+                                  <CalendarClock className="h-3 w-3" />
+                                  Postpone
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() => setConfirmTarget({ rule: recurring, occurrence: occ })}
+                                onClick={() => {
+                                  setConfirmSettleNow(true);
+                                  setConfirmTarget({ rule: recurring, occurrence: occ });
+                                }}
                                 className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
                               >
                                 <CheckCircle2 className="h-3 w-3" />
@@ -705,6 +723,7 @@ export function RecurringTab({
 
         {confirmTarget && (
           <ConfirmRecurringDialog
+            initialSettleNow={confirmSettleNow}
             recurringId={confirmTarget.rule.id}
             occurrenceId={confirmTarget.occurrence.id}
             flowType={confirmTarget.rule.type}
@@ -1172,14 +1191,33 @@ export function RecurringTab({
                         </button>
                       )}
                       {monthOcc.status === "simulated" && rule.is_active && (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmTarget({ rule, occurrence: monthOcc })}
-                          className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                        >
-                          <CheckCircle2 className="h-3 w-3" />
-                          {isIncome ? "Confirm & Receive" : "Confirm & Bill"}
-                        </button>
+                        <div className="inline-flex items-center gap-1.5">
+                          {!isIncome && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmSettleNow(false);
+                                setConfirmTarget({ rule, occurrence: monthOcc });
+                              }}
+                              title="Confirm as unsettled (postpone settlement)"
+                              className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                            >
+                              <CalendarClock className="h-3 w-3" />
+                              Postpone
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmSettleNow(true);
+                              setConfirmTarget({ rule, occurrence: monthOcc });
+                            }}
+                            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                          >
+                            <CheckCircle2 className="h-3 w-3" />
+                            {isIncome ? "Confirm & Receive" : "Confirm & Bill"}
+                          </button>
+                        </div>
                       )}
                     </>
                   ) : (
@@ -1274,6 +1312,7 @@ export function RecurringTab({
 
       {confirmTarget && (
         <ConfirmRecurringDialog
+          initialSettleNow={confirmSettleNow}
           recurringId={confirmTarget.rule.id}
           occurrenceId={confirmTarget.occurrence.id}
           flowType={confirmTarget.rule.type}

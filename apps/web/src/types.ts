@@ -215,6 +215,7 @@ export interface Transaction {
   loan_prepayment_id?: string | null;
   is_planned?: number | boolean;
   is_unsettled?: number | boolean;
+  billed_date?: string | null;
   loan_installment_status?: "scheduled" | "delayed" | "paid" | null;
   loan_scheduled_due_date?: string | null;
   loan_installment_number?: number | null;
