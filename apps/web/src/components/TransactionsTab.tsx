@@ -368,7 +368,6 @@ export function TransactionsTab({
                 <th className="px-4 py-3 whitespace-nowrap">Category</th>
                 <th className="px-4 py-3 whitespace-nowrap">Card</th>
                 <th className="px-4 py-3 text-right whitespace-nowrap">Original</th>
-                <th className="px-4 py-3 text-right whitespace-nowrap">Commission</th>
                 <th className="px-4 py-3 text-right whitespace-nowrap">Total (RON)</th>
                 <th className="px-4 py-3 text-right whitespace-nowrap">Balance (RON)</th>
                 <th className="px-4 py-3 text-center whitespace-nowrap">Bank</th>
@@ -381,7 +380,7 @@ export function TransactionsTab({
                   <tr
                     className="bg-slate-50/90 dark:bg-slate-800/50 border-y border-slate-200/70 dark:border-slate-700/70"
                   >
-                    <td colSpan={10} className="px-4 py-2">
+                    <td colSpan={9} className="px-4 py-2">
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-bold tracking-wide text-slate-700 dark:text-slate-200">
@@ -415,7 +414,7 @@ export function TransactionsTab({
                   {group.transactions.length === 0 ? (
                     <tr key={`empty-${group.month}`}>
                       <td
-                        colSpan={10}
+                        colSpan={9}
                         className="px-4 py-6 text-center text-xs text-slate-400 dark:text-slate-500"
                       >
                         No transactions found for {formatMonthLabel(group.month)}.
@@ -564,7 +563,17 @@ export function TransactionsTab({
                             )}
                           </td>
                           <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
-                            {tx.original_amount.toFixed(2)} {tx.original_currency}
+                            <div>
+                              {tx.original_amount.toFixed(2)} {tx.original_currency}
+                            </div>
+                            {tx.commission_ron > 0 && (
+                              <div
+                                className="text-[10px] font-medium text-rose-600 dark:text-rose-400 tabular-nums"
+                                title="Commission"
+                              >
+                                +{formatRon(tx.commission_ron)}
+                              </div>
+                            )}
                             {tx.original_currency !== "RON" && (
                               <div
                                 className="text-[10px] text-slate-400 dark:text-slate-500 flex flex-col items-end gap-0.5"
@@ -614,9 +623,6 @@ export function TransactionsTab({
                                 )}
                               </div>
                             )}
-                          </td>
-                          <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-rose-600 dark:text-rose-400">
-                            {tx.commission_ron > 0 ? formatRon(tx.commission_ron) : "—"}
                           </td>
                           <td
                             className={`px-4 py-3 text-right whitespace-nowrap font-semibold ${
