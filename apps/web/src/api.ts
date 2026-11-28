@@ -1,0 +1,225 @@
+import type {
+  BankEntry,
+  Category,
+  ColumnMapping,
+  FxRate,
+  OverviewReport,
+  Receipt,
+  SettingsStatus,
+  Transaction,
+} from "./types";
+
+export interface CreateTransactionPayload {
+  type: "income" | "expense";
+  date: string;
+  description: string;
+  merchant?: string;
+  categoryId?: string | null;
+  originalAmount: number;
+  originalCurrency?: string;
+  amountRon?: number;
+  exchangeRate?: number;
+  commissionRon?: number;
+  source?: "manual" | "receipt" | "bank_import";
+  notes?: string;
+}
+
+export interface UpdateTransactionPayload {
+  type?: "income" | "expense";
+  date?: string;
+  description?: string;
+  merchant?: string;
+  categoryId?: string | null;
+  originalAmount?: number;
+  originalCurrency?: string;
+  amountRon?: number;
+  exchangeRate?: number;
+  commissionRon?: number;
+  notes?: string;
+}
+
+async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getOverview: (month: string) =>
+    jsonFetch<OverviewReport>(`/api/reports/overview?month=${encodeURIComponent(month)}`),
+
+  getCategories: () => jsonFetch<Category[]>("/api/categories"),
+  createCategory: (body: { name: string; type: "income" | "expense"; color: string; monthlyLimitRon: number }) =>
+    jsonFetch<Category>("/api/categories", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  updateCategory: (id: string, body: { name?: string; color?: string; monthlyLimitRon?: number }) =>
+    jsonFetch<Category>(`/api/categories/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteCategory: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/categories/${id}`, { method: "DELETE" }),
+
+  getFxRates: () => jsonFetch<FxRate[]>("/api/fx-rates"),
+  updateFxRate: (currency: string, rateToRon: number) =>
+    jsonFetch<FxRate>(`/api/fx-rates/${currency}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rateToRon }),
+    }),
+
+  getSettings: () => jsonFetch<SettingsStatus>("/api/settings"),
+  saveSettings: (body: Record<string, string>) =>
+    jsonFetch<{ saved: boolean }>("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  getTransactions: (params: Record<string, string>) => {
+    const qs = new URLSearchParams(
+      Object.entries(params).filter(([, v]) => v !== "" && v !== "all")
+    ).toString();
+    return jsonFetch<Transaction[]>(`/api/transactions${qs ? `?${qs}` : ""}`);
+  },
+  createTransaction: (body: CreateTransactionPayload) =>
+    jsonFetch<Transaction>("/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  updateTransaction: (id: string, body: UpdateTransactionPayload) =>
+    jsonFetch<Transaction>(`/api/transactions/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteTransaction: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/transactions/${id}`, { method: "DELETE" }),
+
+  previewBankCsv: (csvText: string, delimiter?: string, mapping?: Partial<ColumnMapping>) =>
+    jsonFetch<{
+      delimiter: string;
+      headers: string[];
+      mapping: ColumnMapping;
+      totalRows: number;
+      previewRows: Array<{
+        bookingDate: string;
+        description: string;
+        direction: "debit" | "credit";
+        settledRon: number;
+        originalAmount: number | null;
+        originalCurrency: string;
+        feeRon: number;
+        isFeeEntry: boolean;
+      }>;
+    }>("/api/bank/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ csvText, delimiter, mapping }),
+    }),
+  importBankCsv: (body: {
+    csvText: string;
+    filename: string;
+    bankName: string;
+    delimiter?: string;
+    mapping?: Partial<ColumnMapping>;
+  }) =>
+    jsonFetch<{ importId: string; totalParsed: number; insertedCount: number; duplicateCount: number }>(
+      "/api/bank/import",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+  getBankEntries: (status = "all") =>
+    jsonFetch<BankEntry[]>(`/api/bank/entries?status=${encodeURIComponent(status)}`),
+  matchBankEntry: (
+    entryId: string,
+    body: { transactionId: string; amountRon?: number; commissionRon?: number; updateDate?: boolean }
+  ) =>
+    jsonFetch(`/api/bank/entries/${entryId}/match`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  createTxFromBankEntry: (
+    entryId: string,
+    body: {
+      categoryId?: string;
+      description?: string;
+      merchant?: string;
+      commissionRon?: number;
+      attachCommissionToTransactionId?: string;
+    }
+  ) =>
+    jsonFetch(`/api/bank/entries/${entryId}/create-transaction`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  ignoreBankEntry: (entryId: string) =>
+    jsonFetch(`/api/bank/entries/${entryId}/ignore`, { method: "POST" }),
+  unmatchBankEntry: (entryId: string) =>
+    jsonFetch(`/api/bank/entries/${entryId}/unmatch`, { method: "POST" }),
+
+  getReceipts: () => jsonFetch<Receipt[]>("/api/receipts"),
+  uploadReceipt: async (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return jsonFetch<{
+      receipt: Receipt;
+      items: Receipt["items"];
+      suggestedCategoryId: string;
+      aiConfigured: boolean;
+      warning: string | null;
+    }>("/api/receipts/upload", { method: "POST", body: form });
+  },
+  saveReceipt: (
+    id: string,
+    body: {
+      merchant: string;
+      receiptDate: string;
+      currency: string;
+      subtotal?: number | null;
+      tax?: number | null;
+      total: number;
+      totalRon?: number;
+      categoryId?: string;
+      notes?: string;
+      approveToBudget: boolean;
+      items: Array<{
+        name: string;
+        quantity: number;
+        unitPrice: number;
+        totalPrice: number;
+        categoryTag: string;
+      }>;
+    }
+  ) =>
+    jsonFetch<{ receipt: Receipt; items: Receipt["items"]; transactionId: string | null }>(
+      `/api/receipts/${id}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+  deleteReceipt: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/receipts/${id}`, { method: "DELETE" }),
+};
+
+export function formatRon(value: number): string {
+  return `${value.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} RON`;
+}
