@@ -88,11 +88,12 @@ export async function findMatchSuggestions(
   );
 
   const rateCache = new Map<string, number>();
-  const getCachedRate = async (currency: string): Promise<number> => {
-    const key = currency.trim().toUpperCase() || "RON";
+  const getCachedRate = async (currency: string, date?: string): Promise<number> => {
+    const code = currency.trim().toUpperCase() || "RON";
+    const key = `${code}:${date ?? ""}`;
     const cached = rateCache.get(key);
     if (cached !== undefined) return cached;
-    const rate = await getRateToRon(db, key);
+    const rate = await getRateToRon(db, code, date);
     rateCache.set(key, rate);
     return rate;
   };
@@ -120,7 +121,7 @@ export async function findMatchSuggestions(
       score += 4;
     }
 
-    const referenceRate = await getCachedRate(tx.original_currency);
+    const referenceRate = await getCachedRate(tx.original_currency, tx.date);
     const impliedExchangeRate =
       tx.original_amount > 0 ? round4(entry.settled_ron / tx.original_amount) : 1;
     const expectedRonAtRef = round2(tx.original_amount * referenceRate);

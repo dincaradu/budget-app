@@ -3,7 +3,16 @@ import { Elysia, t } from "elysia";
 import { mkdirSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { newId, type DbClient } from "./db";
-import { computeTotalRon, getRateToRon, normalizeToRon, round2, round4 } from "./services/currency";
+import { getBnrSyncStatus, syncBnrRates } from "./services/bnr";
+import {
+  computeTotalRon,
+  getRateInfoForDate,
+  getRateToRon,
+  normalizeToRon,
+  round2,
+  round4,
+  type ExchangeRateSource,
+} from "./services/currency";
 import {
   inferColumnMapping,
   normalizeBankRows,
@@ -27,6 +36,7 @@ import { parseReceiptWithAi } from "./services/receiptAi";
 export interface AppOptions {
   uploadsDir?: string;
   statementsDir?: string;
+  bnrFetch?: typeof fetch;
 }
 
 const TRANSACTION_LEDGER_CTE = `
@@ -66,6 +76,8 @@ const TIMELINE_LEDGER_CTE = `
            t.original_currency,
            t.amount_ron,
            t.exchange_rate,
+           t.exchange_rate_source,
+           t.exchange_rate_date,
            t.commission_ron,
            t.total_ron,
            t.source,
@@ -96,6 +108,8 @@ const TIMELINE_LEDGER_CTE = `
            l.currency as original_currency,
            CAST(ROUND(CAST((li.principal_amount + li.interest_amount) * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
            CAST(COALESCE(fx.rate_to_ron, 1) AS DOUBLE PRECISION) as exchange_rate,
+           COALESCE(fx.source, 'manual') as exchange_rate_source,
+           fx.rate_date as exchange_rate_date,
            CAST(ROUND(CAST(li.fee_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as commission_ron,
            CAST(ROUND(CAST(li.total_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as total_ron,
            'manual' as source,
@@ -791,16 +805,95 @@ export function createApp(db: DbClient, options?: AppOptions) {
     .get("/api/fx-rates", async () => {
       return db.queryAll("SELECT * FROM fx_rates ORDER BY currency ASC");
     })
+    .get("/api/fx-rates/status", async () => {
+      return getBnrSyncStatus(db);
+    })
+    .post(
+      "/api/fx-rates/sync",
+      async ({ body, set }) => {
+        try {
+          return await syncBnrRates(db, {
+            mode: body?.mode,
+            year: body?.year,
+            fetchImpl: options?.bnrFetch,
+          });
+        } catch (err) {
+          set.status = 502;
+          return {
+            error: err instanceof Error ? err.message : "Failed to sync BNR exchange rates",
+          };
+        }
+      },
+      {
+        body: t.Optional(
+          t.Object({
+            mode: t.Optional(t.Union([t.Literal("daily"), t.Literal("10days"), t.Literal("year")])),
+            year: t.Optional(t.Integer({ minimum: 2005, maximum: 2100 })),
+          })
+        ),
+      }
+    )
+    .get("/api/fx-rates/lookup", async ({ query }) => {
+      const currency = (query.currency || "RON").trim().toUpperCase() || "RON";
+      const requestedDate = query.date?.trim() || null;
+      const info = await getRateInfoForDate(db, currency, requestedDate ?? undefined);
+      return {
+        currency: info.currency,
+        requestedDate,
+        rateToRon: info.rateToRon,
+        rateDate: info.rateDate,
+        source: info.source,
+      };
+    })
+    .get("/api/fx-rates/history", async ({ query }) => {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+
+      if (query.currency) {
+        params.push(query.currency.trim().toUpperCase());
+        clauses.push(`currency = $${params.length}`);
+      }
+      if (query.from) {
+        params.push(query.from.trim());
+        clauses.push(`rate_date >= $${params.length}`);
+      }
+      if (query.to) {
+        params.push(query.to.trim());
+        clauses.push(`rate_date <= $${params.length}`);
+      }
+
+      const rawLimit = Number(query.limit ?? 90);
+      const limit = Number.isFinite(rawLimit)
+        ? Math.min(1000, Math.max(1, Math.floor(rawLimit)))
+        : 90;
+      params.push(limit);
+
+      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      return db.queryAll(
+        `SELECT currency, rate_date, rate_to_ron, multiplier, source, fetched_at
+         FROM fx_rate_history
+         ${where}
+         ORDER BY rate_date DESC, currency ASC
+         LIMIT $${params.length}`,
+        params
+      );
+    })
     .put(
       "/api/fx-rates/:currency",
       async ({ params, body }) => {
         const currency = params.currency.trim().toUpperCase();
         const now = new Date().toISOString();
+        const rateDate = currency === "RON" ? null : now.slice(0, 10);
+        const source = currency === "RON" ? "ron" : "manual";
         await db.execute(
-          `INSERT INTO fx_rates (currency, rate_to_ron, updated_at)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (currency) DO UPDATE SET rate_to_ron = excluded.rate_to_ron, updated_at = excluded.updated_at`,
-          [currency, body.rateToRon, now]
+          `INSERT INTO fx_rates (currency, rate_to_ron, rate_date, source, updated_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (currency) DO UPDATE SET
+             rate_to_ron = excluded.rate_to_ron,
+             rate_date = excluded.rate_date,
+             source = excluded.source,
+             updated_at = excluded.updated_at`,
+          [currency, body.rateToRon, rateDate, source, now]
         );
         return db.queryOne("SELECT * FROM fx_rates WHERE currency = $1", [currency]);
       },
@@ -1600,7 +1693,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const prepayId = newId("lp");
         const txId = newId("tx");
-        const { amountRon, exchangeRate } = await normalizeToRon(db, prepayAmount, loan.currency);
+        const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+          await normalizeToRon(db, prepayAmount, loan.currency, undefined, undefined, paymentDate);
         const commissionRon = round2(feeAmount * exchangeRate);
         const totalRon = computeTotalRon("expense", amountRon, commissionRon);
         const description = `${loan.name} — Advance Repayment (${
@@ -1611,10 +1705,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `INSERT INTO transactions (
             id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
+            exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
             notes, created_at, updated_at
-          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'manual', 'unmatched', NULL, NULL, $13, NULL, $14, $15, $16, $17)`,
+          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'manual', 'unmatched', NULL, NULL, $15, NULL, $16, $17, $18, $19)`,
           [
             txId,
             paymentDate,
@@ -1626,6 +1721,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             loan.currency,
             amountRon,
             exchangeRate,
+            exchangeRateSource,
+            exchangeRateDate,
             commissionRon,
             totalRon,
             loan.id,
@@ -1765,13 +1862,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const now = new Date().toISOString();
         const paidDate = body.paidDate?.trim() || inst.effective_due_date;
         const originalAmount = round2(Number(inst.principal_amount) + Number(inst.interest_amount));
-        const { amountRon, exchangeRate } = await normalizeToRon(
-          db,
-          originalAmount,
-          loan.currency,
-          body.amountRon,
-          body.exchangeRate
-        );
+        const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+          await normalizeToRon(
+            db,
+            originalAmount,
+            loan.currency,
+            body.amountRon,
+            body.exchangeRate,
+            paidDate
+          );
         const defaultFeeRon = round2(Number(inst.fee_amount) * exchangeRate);
         const commissionRon =
           body.commissionRon !== undefined ? round2(body.commissionRon) : defaultFeeRon;
@@ -1782,10 +1881,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `INSERT INTO transactions (
             id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
+            exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
             notes, created_at, updated_at
-          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'manual', 'unmatched', NULL, NULL, $13, $14, NULL, $15, $16, $17)`,
+          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'manual', 'unmatched', NULL, NULL, $15, $16, NULL, $17, $18, $19)`,
           [
             txId,
             paidDate,
@@ -1797,6 +1897,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             loan.currency,
             amountRon,
             exchangeRate,
+            exchangeRateSource,
+            exchangeRateDate,
             commissionRon,
             totalRon,
             loan.id,
@@ -1942,13 +2044,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const id = newId("tx");
         const now = new Date().toISOString();
         const currency = (body.originalCurrency ?? "RON").trim().toUpperCase();
-        const { amountRon, exchangeRate } = await normalizeToRon(
-          db,
-          body.originalAmount,
-          currency,
-          body.amountRon,
-          body.exchangeRate
-        );
+        const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+          await normalizeToRon(
+            db,
+            body.originalAmount,
+            currency,
+            body.amountRon,
+            body.exchangeRate,
+            body.date
+          );
         const commissionRon = round2(body.commissionRon ?? 0);
         const totalRon = computeTotalRon(body.type, amountRon, commissionRon);
 
@@ -1956,9 +2060,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `INSERT INTO transactions (
             id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
+            exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'unmatched', NULL, NULL, $15, $16, $17)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'unmatched', NULL, NULL, $17, $18, $19)`,
           [
             id,
             body.type,
@@ -1971,6 +2076,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             currency,
             amountRon,
             exchangeRate,
+            exchangeRateSource,
+            exchangeRateDate,
             commissionRon,
             totalRon,
             body.source ?? "manual",
@@ -2015,6 +2122,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
           original_currency: string;
           amount_ron: number;
           exchange_rate: number;
+          exchange_rate_source: string;
+          exchange_rate_date: string | null;
           commission_ron: number;
           notes: string;
         }>("SELECT * FROM transactions WHERE id = $1", [params.id]);
@@ -2037,43 +2146,49 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
 
         const nextType = body.type ?? existing.type;
+        const nextDate = body.date ?? existing.date;
         const nextOriginalAmount = round2(Math.abs(body.originalAmount ?? existing.original_amount));
         const nextCurrency = (body.originalCurrency ?? existing.original_currency).trim().toUpperCase();
 
         let amountRon: number;
         let exchangeRate: number;
+        let exchangeRateSource: ExchangeRateSource;
+        let exchangeRateDate: string | null;
 
         if (nextCurrency === "RON") {
-          ({ amountRon, exchangeRate } = await normalizeToRon(
-            db,
-            nextOriginalAmount,
-            "RON",
-            body.amountRon,
-            1
-          ));
+          ({ amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+            await normalizeToRon(db, nextOriginalAmount, "RON", body.amountRon, 1, nextDate));
         } else if (body.amountRon !== undefined || body.exchangeRate !== undefined) {
-          ({ amountRon, exchangeRate } = await normalizeToRon(
-            db,
-            nextOriginalAmount,
-            nextCurrency,
-            body.amountRon,
-            body.exchangeRate
-          ));
+          ({ amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+            await normalizeToRon(
+              db,
+              nextOriginalAmount,
+              nextCurrency,
+              body.amountRon,
+              body.exchangeRate,
+              nextDate
+            ));
         } else if (nextCurrency === existing.original_currency) {
           if (nextOriginalAmount === existing.original_amount) {
             amountRon = existing.amount_ron;
             exchangeRate = existing.exchange_rate;
+            exchangeRateSource = (existing.exchange_rate_source as ExchangeRateSource) || "manual";
+            exchangeRateDate = existing.exchange_rate_date ?? null;
           } else {
             ({ amountRon, exchangeRate } = await normalizeToRon(
               db,
               nextOriginalAmount,
               nextCurrency,
               undefined,
-              existing.exchange_rate
+              existing.exchange_rate,
+              nextDate
             ));
+            exchangeRateSource = (existing.exchange_rate_source as ExchangeRateSource) || "manual";
+            exchangeRateDate = existing.exchange_rate_date ?? null;
           }
         } else {
-          ({ amountRon, exchangeRate } = await normalizeToRon(db, nextOriginalAmount, nextCurrency));
+          ({ amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+            await normalizeToRon(db, nextOriginalAmount, nextCurrency, undefined, undefined, nextDate));
         }
 
         const commissionRon = round2(body.commissionRon ?? existing.commission_ron);
@@ -2084,11 +2199,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `UPDATE transactions SET
             type = $1, date = $2, description = $3, merchant = $4, category_id = $5, card_id = $6,
             original_amount = $7, original_currency = $8, amount_ron = $9, exchange_rate = $10,
-            commission_ron = $11, total_ron = $12, notes = $13, updated_at = $14
-           WHERE id = $15`,
+            exchange_rate_source = $11, exchange_rate_date = $12,
+            commission_ron = $13, total_ron = $14, notes = $15, updated_at = $16
+           WHERE id = $17`,
           [
             nextType,
-            body.date ?? existing.date,
+            nextDate,
             body.description?.trim() ?? existing.description,
             body.merchant?.trim() ?? existing.merchant,
             body.categoryId !== undefined ? body.categoryId : existing.category_id,
@@ -2097,6 +2213,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             nextCurrency,
             amountRon,
             exchangeRate,
+            exchangeRateSource,
+            exchangeRateDate,
             commissionRon,
             totalRon,
             body.notes?.trim() ?? existing.notes,
@@ -2439,17 +2557,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
             : tx.original_amount > 0
             ? round4(amountRon / tx.original_amount)
             : 1;
+        const exchangeRateSource = tx.original_currency === "RON" ? "ron" : "bank";
         const totalRon = computeTotalRon(tx.type, amountRon, commissionRon);
         const now = new Date().toISOString();
 
         await db.execute(
           `UPDATE transactions SET
-            amount_ron = $1, exchange_rate = $2, commission_ron = $3, total_ron = $4,
-            date = $5, card_id = $6, reconciliation_status = 'matched', bank_entry_id = $7, updated_at = $8
-           WHERE id = $9`,
+            amount_ron = $1, exchange_rate = $2, exchange_rate_source = $3, exchange_rate_date = NULL,
+            commission_ron = $4, total_ron = $5,
+            date = $6, card_id = $7, reconciliation_status = 'matched', bank_entry_id = $8, updated_at = $9
+           WHERE id = $10`,
           [
             amountRon,
             exchangeRate,
+            exchangeRateSource,
             commissionRon,
             totalRon,
             body.updateDate ? entry.booking_date : tx.date,
@@ -2560,6 +2681,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             : originalAmount > 0
             ? round4(amountRon / originalAmount)
             : 1;
+        const exchangeRateSource = originalCurrency === "RON" ? "ron" : "bank";
         const commissionRon = round2(body.commissionRon ?? entry.fee_ron ?? 0);
         const totalRon = computeTotalRon(txType, amountRon, commissionRon);
         const txId = newId("tx");
@@ -2568,9 +2690,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `INSERT INTO transactions (
             id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
+            exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'bank_import', 'matched', NULL, $14, $15, $16, $17)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, $13, $14, 'bank_import', 'matched', NULL, $15, $16, $17, $18)`,
           [
             txId,
             txType,
@@ -2583,6 +2706,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             originalCurrency,
             amountRon,
             exchangeRate,
+            exchangeRateSource,
             commissionRon,
             totalRon,
             entry.id,
@@ -2692,7 +2816,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const mimeType = file.type || "image/jpeg";
         const parsed = await parseReceiptWithAi(db, bytes, mimeType);
-        const { amountRon } = await normalizeToRon(db, parsed.total, parsed.currency);
+        const { amountRon } = await normalizeToRon(
+          db,
+          parsed.total,
+          parsed.currency,
+          undefined,
+          undefined,
+          parsed.receiptDate
+        );
         const now = new Date().toISOString();
 
         await db.execute(
@@ -2780,12 +2911,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
           body.items.reduce((sum, item) => sum + (Number(item.totalPrice) || 0), 0)
         );
         const total = round2(body.total > 0 ? body.total : itemsSum);
-        const { amountRon, exchangeRate } = await normalizeToRon(
-          db,
-          total,
-          currency,
-          body.totalRon
-        );
+        const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+          await normalizeToRon(
+            db,
+            total,
+            currency,
+            body.totalRon,
+            undefined,
+            body.receiptDate
+          );
 
         const nextStatus = body.approveToBudget ? "approved" : body.status ?? "pending";
         const now = new Date().toISOString();
@@ -2844,8 +2978,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
               `UPDATE transactions SET
                 date = $1, description = $2, merchant = $3, category_id = $4, card_id = $5,
                 original_amount = $6, original_currency = $7, amount_ron = $8, exchange_rate = $9,
-                total_ron = $10, notes = $11, updated_at = $12
-               WHERE id = $13`,
+                exchange_rate_source = $10, exchange_rate_date = $11,
+                total_ron = $12, notes = $13, updated_at = $14
+               WHERE id = $15`,
               [
                 body.receiptDate,
                 description,
@@ -2856,6 +2991,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 currency,
                 amountRon,
                 exchangeRate,
+                exchangeRateSource,
+                exchangeRateDate,
                 totalRonWithComm,
                 (body.notes ?? "").trim(),
                 now,
@@ -2869,9 +3006,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
               `INSERT INTO transactions (
                 id, type, date, description, merchant, category_id, card_id,
                 original_amount, original_currency, amount_ron, exchange_rate,
+                exchange_rate_source, exchange_rate_date,
                 commission_ron, total_ron, source, reconciliation_status,
                 receipt_id, bank_entry_id, notes, created_at, updated_at
-              ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, 'receipt', 'unmatched', $12, NULL, $13, $14, $15)`,
+              ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, $13, 'receipt', 'unmatched', $14, NULL, $15, $16, $17)`,
               [
                 linkedTxId,
                 body.receiptDate,
@@ -2883,6 +3021,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 currency,
                 amountRon,
                 exchangeRate,
+                exchangeRateSource,
+                exchangeRateDate,
                 amountRon,
                 params.id,
                 (body.notes ?? "").trim(),

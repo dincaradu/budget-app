@@ -1,14 +1,27 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Plus, X } from "lucide-react";
+import { AlertTriangle, Plus, RotateCcw, X } from "lucide-react";
 import {
   api,
   formatRon,
   type CreateTransactionPayload,
   type UpdateTransactionPayload,
 } from "../api";
-import type { Card, Category, FxRate, Transaction } from "../types";
+import type { Card, Category, FxRate, FxRateLookupResult, Transaction } from "../types";
 
 const BASE_CURRENCIES = ["RON", "EUR", "USD", "GBP", "CHF", "PLN", "HUF", "BGN"];
+
+function round2(v: number): number {
+  return Math.round((v + Number.EPSILON) * 100) / 100;
+}
+
+function round6(v: number): number {
+  return Math.round((v + Number.EPSILON) * 1000000) / 1000000;
+}
+
+function formatRateInput(rate: number): string {
+  if (!Number.isFinite(rate) || rate <= 0) return "1";
+  return String(round6(rate));
+}
 
 function getDefaultDateForMonth(month?: string): string {
   const today = new Date();
@@ -74,6 +87,23 @@ export function TransactionModal({
   const [exchangeRate, setExchangeRate] = useState(
     transaction ? String(transaction.exchange_rate || 1) : "1"
   );
+  const [amountRonInput, setAmountRonInput] = useState(
+    transaction && transaction.original_currency !== "RON"
+      ? String(transaction.amount_ron)
+      : ""
+  );
+  const [isCustomRate, setIsCustomRate] = useState(() =>
+    Boolean(
+      transaction &&
+        transaction.original_currency !== "RON" &&
+        (transaction.exchange_rate_source === "custom" ||
+          transaction.exchange_rate_source === "bank")
+    )
+  );
+  const [rateEditMode, setRateEditMode] = useState<"rate" | "amountRon">("rate");
+  const [bnrLookup, setBnrLookup] = useState<FxRateLookupResult | null>(null);
+  const [loadingRate, setLoadingRate] = useState(false);
+
   const [commissionRon, setCommissionRon] = useState(
     transaction ? String(transaction.commission_ron ?? 0) : "0"
   );
@@ -105,6 +135,48 @@ export function TransactionModal({
     return Array.from(set);
   }, [fxRates, transaction?.original_currency]);
 
+  useEffect(() => {
+    if (originalCurrency === "RON") {
+      setBnrLookup(null);
+      setLoadingRate(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingRate(true);
+
+    api
+      .lookupFxRate(originalCurrency, date)
+      .then((lookup) => {
+        if (cancelled) return;
+        setBnrLookup(lookup);
+        if (!isCustomRate) {
+          const isInitialUntouchedEdit =
+            Boolean(transaction) &&
+            originalCurrency === transaction?.original_currency &&
+            date === transaction?.date;
+          if (!isInitialUntouchedEdit) {
+            const nextRateStr = formatRateInput(lookup.rateToRon);
+            setExchangeRate(nextRateStr);
+            const orig = Number(originalAmount);
+            if (orig > 0) {
+              setAmountRonInput(round2(orig * lookup.rateToRon).toFixed(2));
+            }
+          }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setBnrLookup(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingRate(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [originalCurrency, date, isCustomRate]);
+
   const filteredCategories = categories.filter((c) => c.type === type);
 
   function handleTypeChange(nextType: "expense" | "income") {
@@ -117,23 +189,102 @@ export function TransactionModal({
 
   function handleCurrencyChange(nextCur: string) {
     setOriginalCurrency(nextCur);
+    setRateEditMode("rate");
     if (nextCur === "RON") {
       setExchangeRate("1");
-    } else if (transaction && nextCur === transaction.original_currency) {
-      setExchangeRate(String(transaction.exchange_rate || rateMap[nextCur] || 1));
+      setAmountRonInput("");
+      setIsCustomRate(false);
+    } else if (transaction && nextCur === transaction.original_currency && date === transaction.date) {
+      const rate = transaction.exchange_rate || rateMap[nextCur] || 1;
+      setExchangeRate(String(rate));
+      const orig = Number(originalAmount) || 0;
+      setAmountRonInput(orig > 0 ? round2(orig * rate).toFixed(2) : "");
+      setIsCustomRate(
+        transaction.exchange_rate_source === "custom" ||
+          transaction.exchange_rate_source === "bank"
+      );
     } else {
-      setExchangeRate(String(rateMap[nextCur] ?? 1));
+      const fallbackRate = rateMap[nextCur] ?? 1;
+      setExchangeRate(String(fallbackRate));
+      const orig = Number(originalAmount) || 0;
+      setAmountRonInput(orig > 0 ? round2(orig * fallbackRate).toFixed(2) : "");
+      setIsCustomRate(false);
+    }
+  }
+
+  function handleOriginalAmountChange(val: string) {
+    setOriginalAmount(val);
+    const orig = Number(val);
+    if (originalCurrency === "RON") return;
+
+    if (rateEditMode === "amountRon") {
+      const ron = Number(amountRonInput);
+      if (orig > 0 && ron > 0) {
+        setExchangeRate(formatRateInput(ron / orig));
+      }
+    } else {
+      const rate = Number(exchangeRate);
+      if (orig > 0 && rate > 0) {
+        setAmountRonInput(round2(orig * rate).toFixed(2));
+      } else {
+        setAmountRonInput("");
+      }
+    }
+  }
+
+  function handleExchangeRateChange(val: string) {
+    setExchangeRate(val);
+    setRateEditMode("rate");
+    setIsCustomRate(true);
+    const rate = Number(val);
+    const orig = Number(originalAmount);
+    if (orig > 0 && rate > 0) {
+      setAmountRonInput(round2(orig * rate).toFixed(2));
+    }
+  }
+
+  function handleAmountRonChange(val: string) {
+    setAmountRonInput(val);
+    setRateEditMode("amountRon");
+    setIsCustomRate(true);
+    const ron = Number(val);
+    const orig = Number(originalAmount);
+    if (orig > 0 && ron > 0) {
+      setExchangeRate(formatRateInput(ron / orig));
+    }
+  }
+
+  function handleResetToBnrRate() {
+    if (!bnrLookup || bnrLookup.rateToRon <= 0) return;
+    setIsCustomRate(false);
+    setRateEditMode("rate");
+    setExchangeRate(formatRateInput(bnrLookup.rateToRon));
+    const orig = Number(originalAmount);
+    if (orig > 0) {
+      setAmountRonInput(round2(orig * bnrLookup.rateToRon).toFixed(2));
     }
   }
 
   const parsedOrig = Number(originalAmount) || 0;
   const parsedRate = originalCurrency === "RON" ? 1 : Number(exchangeRate) || 0;
+  const parsedAmountRon = Number(amountRonInput) || 0;
   const parsedComm = Number(commissionRon) || 0;
-  const estimatedRon = Math.round(parsedOrig * parsedRate * 100) / 100;
+
+  const estimatedRon =
+    originalCurrency === "RON"
+      ? round2(parsedOrig)
+      : rateEditMode === "amountRon" && parsedAmountRon > 0
+        ? round2(parsedAmountRon)
+        : round2(parsedOrig * parsedRate);
   const estimatedTotal =
     type === "expense"
-      ? Math.round((estimatedRon + parsedComm) * 100) / 100
-      : Math.round(Math.max(0, estimatedRon - parsedComm) * 100) / 100;
+      ? round2(estimatedRon + parsedComm)
+      : round2(Math.max(0, estimatedRon - parsedComm));
+
+  const rateDiffPct =
+    bnrLookup && bnrLookup.rateToRon > 0 && parsedRate > 0
+      ? ((parsedRate - bnrLookup.rateToRon) / bnrLookup.rateToRon) * 100
+      : null;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -176,13 +327,21 @@ export function TransactionModal({
           notes: notes.trim(),
         };
 
-        if (
-          originalCurrency !== "RON" &&
-          (originalCurrency !== transaction.original_currency ||
+        if (originalCurrency !== "RON") {
+          const rateOrRonChanged =
+            originalCurrency !== transaction.original_currency ||
             parsedOrig !== transaction.original_amount ||
-            parsedRate !== transaction.exchange_rate)
-        ) {
-          payload.exchangeRate = parsedRate;
+            parsedRate !== transaction.exchange_rate ||
+            date !== transaction.date ||
+            (rateEditMode === "amountRon" && parsedAmountRon !== transaction.amount_ron);
+
+          if (rateOrRonChanged) {
+            if (isCustomRate && rateEditMode === "amountRon" && parsedAmountRon > 0) {
+              payload.amountRon = round2(parsedAmountRon);
+            } else {
+              payload.exchangeRate = parsedRate;
+            }
+          }
         }
 
         await api.updateTransaction(transaction.id, payload);
@@ -201,7 +360,11 @@ export function TransactionModal({
         };
 
         if (originalCurrency !== "RON") {
-          payload.exchangeRate = parsedRate;
+          if (isCustomRate && rateEditMode === "amountRon" && parsedAmountRon > 0) {
+            payload.amountRon = round2(parsedAmountRon);
+          } else {
+            payload.exchangeRate = parsedRate;
+          }
         }
 
         await api.createTransaction(payload);
@@ -361,7 +524,7 @@ export function TransactionModal({
                 min="0.01"
                 placeholder="0.00"
                 value={originalAmount}
-                onChange={(e) => setOriginalAmount(e.target.value)}
+                onChange={(e) => handleOriginalAmountChange(e.target.value)}
                 required
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2 text-sm"
               />
@@ -383,23 +546,88 @@ export function TransactionModal({
             </div>
 
             {originalCurrency !== "RON" && (
-              <div>
-                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                  Exchange Rate (RON/{originalCurrency})
-                </label>
-                <input
-                  type="number"
-                  step="0.0001"
-                  min="0.0001"
-                  value={exchangeRate}
-                  onChange={(e) => setExchangeRate(e.target.value)}
-                  required
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
-                />
-              </div>
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    Exchange Rate (RON/{originalCurrency})
+                  </label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    min="0.000001"
+                    value={exchangeRate}
+                    onChange={(e) => handleExchangeRateChange(e.target.value)}
+                    required
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    Converted Amount (RON)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    placeholder={estimatedRon > 0 ? estimatedRon.toFixed(2) : "0.00"}
+                    value={amountRonInput}
+                    onChange={(e) => handleAmountRonChange(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2 text-sm font-mono"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/50 px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-2">
+                    {loadingRate ? (
+                      <span>Looking up BNR rate for {date}...</span>
+                    ) : bnrLookup ? (
+                      <>
+                        <span>
+                          {bnrLookup.source === "bnr" ? "BNR" : "Ref"}
+                          {bnrLookup.rateDate ? ` (${bnrLookup.rateDate})` : ""}:{" "}
+                          <strong className="font-mono text-slate-900 dark:text-slate-100">
+                            {bnrLookup.rateToRon}
+                          </strong>{" "}
+                          RON/{originalCurrency}
+                        </span>
+                        {isCustomRate && rateDiffPct !== null && Math.abs(rateDiffPct) >= 0.005 ? (
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-semibold ${
+                              rateDiffPct > 0
+                                ? "bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300"
+                                : "bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300"
+                            }`}
+                          >
+                            Custom ({rateDiffPct > 0 ? "+" : ""}
+                            {rateDiffPct.toFixed(2)}% vs {bnrLookup.source === "bnr" ? "BNR" : "ref"})
+                          </span>
+                        ) : (
+                          <span className="rounded bg-emerald-100 dark:bg-emerald-950/60 px-1.5 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                            {bnrLookup.source === "bnr" ? "Auto BNR" : "Reference"}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span>Using stored rate for {originalCurrency}</span>
+                    )}
+                  </div>
+
+                  {isCustomRate && bnrLookup && bnrLookup.rateToRon > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleResetToBnrRate}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Use {bnrLookup.source === "bnr" ? "BNR" : "ref"} rate
+                    </button>
+                  )}
+                </div>
+              </>
             )}
 
-            <div>
+            <div className={originalCurrency === "RON" ? "sm:col-span-2" : "sm:col-span-2"}>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
                 Commission (RON)
               </label>
@@ -411,22 +639,6 @@ export function TransactionModal({
                 onChange={(e) => setCommissionRon(e.target.value)}
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 text-sm"
               />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Card</label>
-              <select
-                value={cardId}
-                onChange={(e) => setCardId(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-2 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
-              >
-                <option value="">No card / Cash</option>
-                {cards.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.card_type})
-                  </option>
-                ))}
-              </select>
             </div>
 
             <div className="sm:col-span-2">

@@ -266,7 +266,33 @@ export function TransactionsTab({
                     <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
                       {tx.original_amount.toFixed(2)} {tx.original_currency}
                       {tx.original_currency !== "RON" && (
-                        <div className="text-[10px] text-slate-400 dark:text-slate-500">@{tx.exchange_rate}</div>
+                        <div
+                          className="text-[10px] text-slate-400 dark:text-slate-500 flex items-center justify-end gap-1"
+                          title={
+                            tx.exchange_rate_date
+                              ? `BNR rate from ${tx.exchange_rate_date}`
+                              : tx.exchange_rate_source === "bank"
+                                ? "Bank settled FX rate"
+                                : tx.exchange_rate_source === "custom"
+                                  ? "Custom transaction FX rate"
+                                  : "Reference FX rate"
+                          }
+                        >
+                          <span>@{tx.exchange_rate}</span>
+                          {tx.exchange_rate_source === "bnr" ? (
+                            <span className="rounded bg-emerald-100/80 dark:bg-emerald-950/60 px-1 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              BNR
+                            </span>
+                          ) : tx.exchange_rate_source === "custom" ? (
+                            <span className="rounded bg-amber-100/80 dark:bg-amber-950/60 px-1 py-0.2 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                              Custom
+                            </span>
+                          ) : tx.exchange_rate_source === "bank" ? (
+                            <span className="rounded bg-indigo-100/80 dark:bg-indigo-950/60 px-1 py-0.2 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
+                              Bank
+                            </span>
+                          ) : null}
+                        </div>
                       )}
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-rose-600 dark:text-rose-400">

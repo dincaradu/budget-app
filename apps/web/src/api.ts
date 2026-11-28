@@ -1,12 +1,16 @@
 import type {
   BankEntry,
   BankImport,
+  BnrSyncResult,
+  BnrSyncStatus,
   Card,
   CardTransfer,
   Category,
   ColumnMapping,
   CustomInstallmentInput,
   FxRate,
+  FxRateHistoryRow,
+  FxRateLookupResult,
   Loan,
   LoanDetail,
   LoanScheduleMode,
@@ -80,6 +84,27 @@ export const api = {
     jsonFetch<{ deleted: boolean }>(`/api/categories/${id}`, { method: "DELETE" }),
 
   getFxRates: () => jsonFetch<FxRate[]>("/api/fx-rates"),
+  getFxSyncStatus: () => jsonFetch<BnrSyncStatus>("/api/fx-rates/status"),
+  syncBnrRates: (body?: { mode?: "daily" | "10days" | "year"; year?: number }) =>
+    jsonFetch<BnrSyncResult>("/api/fx-rates/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body ?? { mode: "10days" }),
+    }),
+  lookupFxRate: (currency: string, date?: string) => {
+    const params = new URLSearchParams({ currency });
+    if (date) params.set("date", date);
+    return jsonFetch<FxRateLookupResult>(`/api/fx-rates/lookup?${params.toString()}`);
+  },
+  getFxRateHistory: (params?: { currency?: string; from?: string; to?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.currency) qs.set("currency", params.currency);
+    if (params?.from) qs.set("from", params.from);
+    if (params?.to) qs.set("to", params.to);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const query = qs.toString();
+    return jsonFetch<FxRateHistoryRow[]>(`/api/fx-rates/history${query ? `?${query}` : ""}`);
+  },
   updateFxRate: (currency: string, rateToRon: number) =>
     jsonFetch<FxRate>(`/api/fx-rates/${currency}`, {
       method: "PUT",

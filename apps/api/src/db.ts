@@ -24,6 +24,8 @@ export interface CategoryRow {
 export interface FxRateRow {
   currency: string;
   rate_to_ron: number;
+  rate_date?: string | null;
+  source?: string;
   updated_at: string;
 }
 
@@ -143,7 +145,18 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     `CREATE TABLE IF NOT EXISTS fx_rates (
       currency TEXT PRIMARY KEY,
       rate_to_ron DOUBLE PRECISION NOT NULL,
+      rate_date TEXT,
+      source TEXT NOT NULL DEFAULT 'seed',
       updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS fx_rate_history (
+      currency TEXT NOT NULL,
+      rate_date TEXT NOT NULL,
+      rate_to_ron DOUBLE PRECISION NOT NULL,
+      multiplier INTEGER NOT NULL DEFAULT 1,
+      source TEXT NOT NULL DEFAULT 'bnr',
+      fetched_at TEXT NOT NULL,
+      PRIMARY KEY (currency, rate_date)
     )`,
     `CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
@@ -307,6 +320,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       original_currency TEXT NOT NULL DEFAULT 'RON',
       amount_ron DOUBLE PRECISION NOT NULL,
       exchange_rate DOUBLE PRECISION NOT NULL DEFAULT 1,
+      exchange_rate_source TEXT NOT NULL DEFAULT 'manual',
+      exchange_rate_date TEXT,
       commission_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
       total_ron DOUBLE PRECISION NOT NULL,
       source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'receipt', 'bank_import')),
@@ -328,6 +343,10 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
 
   if (dialect === "postgres") {
     const alterStatements = [
+      "ALTER TABLE fx_rates ADD COLUMN IF NOT EXISTS rate_date TEXT",
+      "ALTER TABLE fx_rates ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'seed'",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS exchange_rate_source TEXT NOT NULL DEFAULT 'manual'",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS exchange_rate_date TEXT",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS card_id TEXT REFERENCES cards(id) ON DELETE SET NULL",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS loan_id TEXT REFERENCES loans(id) ON DELETE SET NULL",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS loan_installment_id TEXT",
@@ -342,6 +361,15 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       await db.execute(stmt);
     }
   } else {
+    await ensureSqliteColumn(db, "fx_rates", "rate_date", "TEXT");
+    await ensureSqliteColumn(db, "fx_rates", "source", "TEXT NOT NULL DEFAULT 'seed'");
+    await ensureSqliteColumn(
+      db,
+      "transactions",
+      "exchange_rate_source",
+      "TEXT NOT NULL DEFAULT 'manual'"
+    );
+    await ensureSqliteColumn(db, "transactions", "exchange_rate_date", "TEXT");
     await ensureSqliteColumn(
       db,
       "transactions",
@@ -369,6 +397,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
   }
 
   const indexStatements = [
+    "CREATE INDEX IF NOT EXISTS idx_fx_rate_history_date ON fx_rate_history(rate_date DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_fx_rate_history_currency_date ON fx_rate_history(currency, rate_date DESC)",
     "CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date)",
     "CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category_id)",
     "CREATE INDEX IF NOT EXISTS idx_transactions_card ON transactions(card_id)",
@@ -404,9 +434,10 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
   }
 
   for (const [currency, rate] of Object.entries(DEFAULT_FX_RATES)) {
+    const source = currency === "RON" ? "ron" : "seed";
     await db.execute(
-      "INSERT INTO fx_rates (currency, rate_to_ron, updated_at) VALUES ($1, $2, $3) ON CONFLICT (currency) DO NOTHING",
-      [currency, rate, now]
+      "INSERT INTO fx_rates (currency, rate_to_ron, source, updated_at) VALUES ($1, $2, $3, $4) ON CONFLICT (currency) DO NOTHING",
+      [currency, rate, source, now]
     );
   }
 

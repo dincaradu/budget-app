@@ -9,7 +9,44 @@ export interface Category {
 export interface FxRate {
   currency: string;
   rate_to_ron: number;
+  rate_date?: string | null;
+  source?: string;
   updated_at: string;
+}
+
+export interface FxRateHistoryRow {
+  currency: string;
+  rate_date: string;
+  rate_to_ron: number;
+  multiplier: number;
+  source: string;
+  fetched_at: string;
+}
+
+export interface FxRateLookupResult {
+  currency: string;
+  requestedDate: string | null;
+  rateToRon: number;
+  rateDate: string | null;
+  source: "ron" | "bnr" | "manual" | "seed";
+}
+
+export interface BnrSyncStatus {
+  lastSyncAt: string | null;
+  latestRateDate: string | null;
+  historyDaysCount: number;
+  historyRecordsCount: number;
+  currenciesCount: number;
+}
+
+export interface BnrSyncResult {
+  mode: "daily" | "10days" | "year";
+  year: number | null;
+  cubesProcessed: number;
+  ratesUpserted: number;
+  latestDate: string;
+  currenciesCount: number;
+  syncedAt: string;
 }
 
 export interface Card {
@@ -90,6 +127,8 @@ export interface Transaction {
   original_currency: string;
   amount_ron: number;
   exchange_rate: number;
+  exchange_rate_source?: string;
+  exchange_rate_date?: string | null;
   commission_ron: number;
   total_ron: number;
   balance_after_ron?: number;
