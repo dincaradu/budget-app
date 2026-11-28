@@ -102,8 +102,8 @@ export function App() {
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof BarChart3; badge?: number }> = [
     { id: "overview", label: "Charts & Reports", icon: BarChart3 },
-    { id: "cards", label: "Cards", icon: CreditCard, badge: cards.length || undefined },
     { id: "transactions", label: "Income & Expenses", icon: ArrowLeftRight },
+    { id: "cards", label: "Cards", icon: CreditCard, badge: cards.length || undefined },
     { id: "bank", label: "Bank Matching", icon: Landmark, badge: unmatchedBankCount },
     { id: "receipts", label: "Receipts & Items", icon: Receipt },
     { id: "settings", label: "Budgets & AI", icon: Settings },
@@ -194,16 +194,6 @@ export function App() {
             onNavigate={navigateToTab}
           />
         )}
-        {tab === "cards" && (
-          <CardsTab
-            cards={cards}
-            transfers={cardTransfers}
-            onViewCardTransactions={(cardId) =>
-              navigate({ ...createDefaultRoute("transactions", month), txCardId: cardId })
-            }
-            onChanged={refreshAll}
-          />
-        )}
         {tab === "transactions" && (
           <TransactionsTab
             month={month}
@@ -219,6 +209,16 @@ export function App() {
             hrefForReceipt={hrefForReceipt}
             onOpenReceipt={(id) =>
               navigate({ ...createDefaultRoute("receipts", month), receiptId: id })
+            }
+            onChanged={refreshAll}
+          />
+        )}
+        {tab === "cards" && (
+          <CardsTab
+            cards={cards}
+            transfers={cardTransfers}
+            onViewCardTransactions={(cardId) =>
+              navigate({ ...createDefaultRoute("transactions", month), txCardId: cardId })
             }
             onChanged={refreshAll}
           />

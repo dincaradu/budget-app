@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 
-export type TabId = "overview" | "cards" | "transactions" | "bank" | "receipts" | "settings";
+export type TabId = "overview" | "transactions" | "cards" | "bank" | "receipts" | "settings";
 export type TxTypeFilter = "all" | "income" | "expense";
 export type TxStatusFilter = "all" | "matched" | "unmatched";
 export type BankStatusFilter = "unmatched" | "matched" | "all";
@@ -19,8 +19,8 @@ export interface AppRoute {
 
 export const TAB_TITLES: Record<TabId, string> = {
   overview: "Charts & Reports",
-  cards: "Cards",
   transactions: "Income & Expenses",
+  cards: "Cards",
   bank: "Bank Matching",
   receipts: "Receipts & Items",
   settings: "Budgets & AI",
