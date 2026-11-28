@@ -1,0 +1,229 @@
+import { useState } from "react";
+import { CheckCircle2, Clock, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { api, formatRon } from "../api";
+import type { Category, FxRate, Transaction } from "../types";
+import { TransactionModal } from "./TransactionModal";
+
+export function TransactionsTab({
+  month,
+  transactions,
+  categories,
+  fxRates,
+  onChanged,
+}: {
+  month: string;
+  transactions: Transaction[];
+  categories: Category[];
+  fxRates: FxRate[];
+  onChanged: () => void;
+}) {
+  const [filterType, setFilterType] = useState<"all" | "income" | "expense">("all");
+  const [filterStatus, setFilterStatus] = useState<"all" | "matched" | "unmatched">("all");
+  const [search, setSearch] = useState("");
+  const [addingTx, setAddingTx] = useState(false);
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+
+  async function handleDelete(id: string) {
+    await api.deleteTransaction(id);
+    if (editingTx?.id === id) {
+      setEditingTx(null);
+    }
+    onChanged();
+  }
+
+  const visibleTransactions = transactions.filter((t) => {
+    if (filterType !== "all" && t.type !== filterType) return false;
+    if (filterStatus !== "all" && t.reconciliation_status !== filterStatus) return false;
+    if (search.trim()) {
+      const q = search.toLowerCase();
+      return (
+        t.description.toLowerCase().includes(q) ||
+        t.merchant.toLowerCase().includes(q) ||
+        (t.category_name ?? "").toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  return (
+    <div className="space-y-6">
+      {/* Filters & Ledger */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 p-4">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400 dark:text-slate-500" />
+            <input
+              type="text"
+              placeholder="Search description, merchant, category..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 pl-9 pr-3 py-1.5 text-sm"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              value={filterType}
+              onChange={(e) => setFilterType(e.target.value as "all" | "income" | "expense")}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+            >
+              <option value="all">All types</option>
+              <option value="expense">Expenses</option>
+              <option value="income">Income</option>
+            </select>
+
+            <select
+              value={filterStatus}
+              onChange={(e) => setFilterStatus(e.target.value as "all" | "matched" | "unmatched")}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+            >
+              <option value="all">All statuses</option>
+              <option value="matched">Bank Matched</option>
+              <option value="unmatched">Unmatched</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setAddingTx(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 transition"
+            >
+              <Plus className="h-4 w-4" />
+              Add Transaction
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-left text-xs font-medium text-slate-500 dark:text-slate-400">
+                <th className="px-4 py-3">Date</th>
+                <th className="px-4 py-3">Description</th>
+                <th className="px-4 py-3">Category</th>
+                <th className="px-4 py-3 text-right">Original</th>
+                <th className="px-4 py-3 text-right">Commission</th>
+                <th className="px-4 py-3 text-right">Total (RON)</th>
+                <th className="px-4 py-3 text-center">Bank</th>
+                <th className="px-4 py-3" />
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {visibleTransactions.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
+                    No transactions found for {month}.
+                  </td>
+                </tr>
+              ) : (
+                visibleTransactions.map((tx) => (
+                  <tr key={tx.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/60">
+                    <td className="px-4 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">{tx.date}</td>
+                    <td className="px-4 py-3">
+                      <div className="font-medium text-slate-900 dark:text-slate-100">{tx.description}</div>
+                      <div className="text-xs text-slate-400 dark:text-slate-500 flex items-center gap-2">
+                        {tx.merchant && <span>{tx.merchant}</span>}
+                        <span className="uppercase text-[10px] rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
+                          {tx.source}
+                        </span>
+                        {tx.receipt_item_count ? (
+                          <span className="text-indigo-600 dark:text-indigo-400">{tx.receipt_item_count} receipt items</span>
+                        ) : null}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-200">
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{ backgroundColor: tx.category_color ?? "#64748b" }}
+                        />
+                        {tx.category_name ?? "Uncategorized"}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
+                      {tx.original_amount.toFixed(2)} {tx.original_currency}
+                      {tx.original_currency !== "RON" && (
+                        <div className="text-[10px] text-slate-400 dark:text-slate-500">@{tx.exchange_rate}</div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-rose-600 dark:text-rose-400">
+                      {tx.commission_ron > 0 ? formatRon(tx.commission_ron) : "—"}
+                    </td>
+                    <td
+                      className={`px-4 py-3 text-right whitespace-nowrap font-semibold ${
+                        tx.type === "income" ? "text-emerald-600 dark:text-emerald-400" : "text-slate-900 dark:text-slate-100"
+                      }`}
+                    >
+                      {tx.type === "income" ? "+" : "-"}
+                      {formatRon(tx.total_ron)}
+                    </td>
+                    <td className="px-4 py-3 text-center">
+                      {tx.reconciliation_status === "matched" ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                          <CheckCircle2 className="h-3.5 w-3.5" /> Matched
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400">
+                          <Clock className="h-3.5 w-3.5" /> Pending
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setEditingTx(tx)}
+                          title="Edit transaction"
+                          aria-label={`Edit ${tx.description}`}
+                          className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(tx.id)}
+                          title="Delete transaction"
+                          aria-label={`Delete ${tx.description}`}
+                          className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {addingTx && (
+        <TransactionModal
+          key={`add-${month}`}
+          defaultMonth={month}
+          categories={categories}
+          fxRates={fxRates}
+          onClose={() => setAddingTx(false)}
+          onSaved={() => {
+            setAddingTx(false);
+            onChanged();
+          }}
+        />
+      )}
+
+      {editingTx && (
+        <TransactionModal
+          key={editingTx.id}
+          transaction={editingTx}
+          categories={categories}
+          fxRates={fxRates}
+          onClose={() => setEditingTx(null)}
+          onSaved={() => {
+            setEditingTx(null);
+            onChanged();
+          }}
+        />
+      )}
+    </div>
+  );
+}
