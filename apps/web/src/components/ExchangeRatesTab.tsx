@@ -1,7 +1,80 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Download, History, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpDown, Calendar, Download, History, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import type { BnrSyncStatus, FxRate, FxRateHistoryRow } from "../types";
+
+type HistoryRange = "7d" | "1m" | "3m" | "6m" | "ytd" | "1y" | "all" | "custom";
+
+const RANGE_OPTIONS: Array<{ id: HistoryRange; label: string }> = [
+  { id: "7d", label: "7D" },
+  { id: "1m", label: "1M" },
+  { id: "3m", label: "3M" },
+  { id: "6m", label: "6M" },
+  { id: "ytd", label: "YTD" },
+  { id: "1y", label: "1Y" },
+  { id: "all", label: "All" },
+  { id: "custom", label: "Custom" },
+];
+
+const QUICK_CURRENCIES = ["EUR", "USD", "GBP", "CHF"];
+
+function formatLocalDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function getHistoryQueryParams(
+  range: HistoryRange,
+  customFrom: string,
+  customTo: string
+): { from?: string; to?: string; limit: number } {
+  const today = new Date();
+  if (range === "7d") {
+    const d = new Date(today);
+    d.setDate(d.getDate() - 7);
+    return { from: formatLocalDate(d), limit: 30 };
+  }
+  if (range === "1m") {
+    const d = new Date(today);
+    d.setMonth(d.getMonth() - 1);
+    return { from: formatLocalDate(d), limit: 60 };
+  }
+  if (range === "3m") {
+    const d = new Date(today);
+    d.setMonth(d.getMonth() - 3);
+    return { from: formatLocalDate(d), limit: 120 };
+  }
+  if (range === "6m") {
+    const d = new Date(today);
+    d.setMonth(d.getMonth() - 6);
+    return { from: formatLocalDate(d), limit: 250 };
+  }
+  if (range === "ytd") {
+    return { from: `${today.getFullYear()}-01-01`, limit: 400 };
+  }
+  if (range === "1y") {
+    const d = new Date(today);
+    d.setFullYear(d.getFullYear() - 1);
+    return { from: formatLocalDate(d), limit: 400 };
+  }
+  if (range === "all") {
+    return { limit: 1000 };
+  }
+
+  let from = customFrom.trim() || undefined;
+  let to = customTo.trim() || undefined;
+  if (from && to && from > to) {
+    [from, to] = [to, from];
+  }
+  return { from, to, limit: 1000 };
+}
+
+const SVG_WIDTH = 640;
+const SVG_HEIGHT = 130;
+const SVG_PAD_X = 8;
+const SVG_PAD_Y = 12;
 
 export function ExchangeRatesTab({
   fxRates,
@@ -23,32 +96,59 @@ export function ExchangeRatesTab({
     () => fxRates.filter((r) => r.currency !== "RON").map((r) => r.currency),
     [fxRates]
   );
+  const quickCurrencies = useMemo(() => {
+    const preferred = QUICK_CURRENCIES.filter((c) => nonRonCurrencies.includes(c));
+    return preferred.length > 0 ? preferred : nonRonCurrencies.slice(0, 4);
+  }, [nonRonCurrencies]);
+
   const [historyCurrency, setHistoryCurrency] = useState("EUR");
-  const [historyLimit, setHistoryLimit] = useState(90);
+  const [historyRange, setHistoryRange] = useState<HistoryRange>("3m");
+  const [customFrom, setCustomFrom] = useState("");
+  const [customTo, setCustomTo] = useState("");
+  const [tableSort, setTableSort] = useState<"desc" | "asc">("desc");
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [historyRows, setHistoryRows] = useState<FxRateHistoryRow[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const historyReqIdRef = useRef(0);
 
   const activeHistoryCurrency = nonRonCurrencies.includes(historyCurrency)
     ? historyCurrency
     : nonRonCurrencies[0] ?? "EUR";
 
-  const loadBnrData = useCallback(async () => {
+  const loadBnrStatus = useCallback(async () => {
+    const status = await api.getFxSyncStatus();
+    setBnrStatus(status);
+  }, []);
+
+  const loadHistory = useCallback(async () => {
+    const reqId = ++historyReqIdRef.current;
     setLoadingHistory(true);
     try {
-      const [status, rows] = await Promise.all([
-        api.getFxSyncStatus(),
-        api.getFxRateHistory({ currency: activeHistoryCurrency, limit: historyLimit }),
-      ]);
-      setBnrStatus(status);
-      setHistoryRows(rows);
+      const query = getHistoryQueryParams(historyRange, customFrom, customTo);
+      const rows = await api.getFxRateHistory({
+        currency: activeHistoryCurrency,
+        from: query.from,
+        to: query.to,
+        limit: query.limit,
+      });
+      if (reqId === historyReqIdRef.current) {
+        setHistoryRows(rows);
+        setHoveredIndex(null);
+      }
     } finally {
-      setLoadingHistory(false);
+      if (reqId === historyReqIdRef.current) {
+        setLoadingHistory(false);
+      }
     }
-  }, [activeHistoryCurrency, historyLimit]);
+  }, [activeHistoryCurrency, historyRange, customFrom, customTo]);
 
   useEffect(() => {
-    void loadBnrData();
-  }, [loadBnrData]);
+    void loadBnrStatus();
+  }, [loadBnrStatus]);
+
+  useEffect(() => {
+    void loadHistory();
+  }, [loadHistory]);
 
   async function handleSyncBnr(mode: "10days" | "year") {
     setSyncingBnr(true);
@@ -62,7 +162,7 @@ export function ExchangeRatesTab({
         text: `Synced ${res.cubesProcessed} banking days (${res.ratesUpserted} rates, latest ${res.latestDate}).`,
       });
       onChanged();
-      await loadBnrData();
+      await Promise.all([loadBnrStatus(), loadHistory()]);
     } catch (err) {
       setSyncNotice({
         type: "error",
@@ -73,35 +173,91 @@ export function ExchangeRatesTab({
     }
   }
 
+  function handleSelectRange(range: HistoryRange) {
+    if (range === "custom" && !customFrom && !customTo) {
+      const today = new Date();
+      const start = new Date(today);
+      start.setDate(start.getDate() - 30);
+      setCustomFrom(formatLocalDate(start));
+      setCustomTo(formatLocalDate(today));
+    }
+    setHistoryRange(range);
+  }
+
+  function handleExportCsv() {
+    if (historyRows.length === 0) return;
+    const header = "date,currency,rate_to_ron,source";
+    const lines = sortedHistoryRows.map(
+      (r) => `${r.rate_date},${r.currency},${r.rate_to_ron},${r.source}`
+    );
+    const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${activeHistoryCurrency}-RON-bnr-history.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
   // Chronological points for SVG sparkline
   const chartPoints = useMemo(() => [...historyRows].reverse(), [historyRows]);
+  const sortedHistoryRows = useMemo(
+    () => (tableSort === "desc" ? historyRows : [...historyRows].reverse()),
+    [historyRows, tableSort]
+  );
+
   const chartStats = useMemo(() => {
     if (chartPoints.length === 0) return null;
     const values = chartPoints.map((p) => Number(p.rate_to_ron));
     const min = Math.min(...values);
     const max = Math.max(...values);
+    const avg = values.reduce((sum, v) => sum + v, 0) / values.length;
     const latest = values[values.length - 1];
     const first = values[0];
     const deltaPct = first > 0 ? ((latest - first) / first) * 100 : 0;
-    return { min, max, latest, deltaPct };
+    return { min, max, avg, latest, deltaPct };
   }, [chartPoints]);
 
-  const svgPolyline = useMemo(() => {
-    if (chartPoints.length < 2 || !chartStats) return "";
-    const width = 640;
-    const height = 130;
-    const padX = 8;
-    const padY = 12;
+  const chartCoords = useMemo(() => {
+    if (chartPoints.length === 0 || !chartStats) return [];
     const span = Math.max(1e-6, chartStats.max - chartStats.min);
-    return chartPoints
-      .map((pt, idx) => {
-        const x = padX + (idx / (chartPoints.length - 1)) * (width - padX * 2);
-        const y =
-          height - padY - ((Number(pt.rate_to_ron) - chartStats.min) / span) * (height - padY * 2);
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(" ");
+    const denom = Math.max(1, chartPoints.length - 1);
+    return chartPoints.map((pt, idx) => {
+      const x =
+        chartPoints.length === 1
+          ? SVG_WIDTH / 2
+          : SVG_PAD_X + (idx / denom) * (SVG_WIDTH - SVG_PAD_X * 2);
+      const y =
+        SVG_HEIGHT -
+        SVG_PAD_Y -
+        ((Number(pt.rate_to_ron) - chartStats.min) / span) * (SVG_HEIGHT - SVG_PAD_Y * 2);
+      return { x, y, pt };
+    });
   }, [chartPoints, chartStats]);
+
+  const svgPolyline = useMemo(() => {
+    if (chartCoords.length < 2) return "";
+    return chartCoords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+  }, [chartCoords]);
+
+  const safeHoveredIndex =
+    hoveredIndex !== null && hoveredIndex >= 0 && hoveredIndex < chartCoords.length
+      ? hoveredIndex
+      : null;
+  const hoveredCoord = safeHoveredIndex !== null ? chartCoords[safeHoveredIndex] : null;
+
+  function handleChartMouseMove(e: React.MouseEvent<SVGSVGElement>) {
+    if (chartCoords.length === 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const relX = ((e.clientX - rect.left) / rect.width) * SVG_WIDTH;
+    const usable = SVG_WIDTH - SVG_PAD_X * 2;
+    const ratio = Math.min(1, Math.max(0, (relX - SVG_PAD_X) / usable));
+    const idx = Math.round(ratio * (chartCoords.length - 1));
+    setHoveredIndex(idx);
+  }
 
   return (
     <div className="space-y-6">
@@ -233,33 +389,150 @@ export function ExchangeRatesTab({
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Exchange Rate History (BNR)
             </h3>
+            {historyRows.length > 0 && (
+              <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                {historyRows.length} records
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <select
-              aria-label="History currency"
-              value={activeHistoryCurrency}
-              onChange={(e) => setHistoryCurrency(e.target.value)}
-              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5"
+            <button
+              type="button"
+              onClick={() => setTableSort((s) => (s === "desc" ? "asc" : "desc"))}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+              title="Toggle table date sort order"
             >
-              {nonRonCurrencies.map((c) => (
-                <option key={c} value={c}>
-                  {c} → RON
-                </option>
-              ))}
-            </select>
+              <ArrowUpDown className="h-3.5 w-3.5 text-slate-400" />
+              {tableSort === "desc" ? "Newest" : "Oldest"}
+            </button>
 
-            <select
-              aria-label="History days"
-              value={historyLimit}
-              onChange={(e) => setHistoryLimit(Number(e.target.value))}
-              className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5"
+            <button
+              type="button"
+              disabled={historyRows.length === 0}
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-40"
             >
-              <option value={30}>Last 30 records</option>
-              <option value={90}>Last 90 records</option>
-              <option value={365}>Last 365 records</option>
-            </select>
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+
+            <button
+              type="button"
+              disabled={loadingHistory}
+              onClick={() => void loadHistory()}
+              aria-label="Refresh history"
+              title="Refresh history"
+              className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingHistory ? "animate-spin" : ""}`} />
+            </button>
           </div>
+        </div>
+
+        {/* History Filter Controls Bar */}
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/80 p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {quickCurrencies.map((currency) => {
+                const active = activeHistoryCurrency === currency;
+                return (
+                  <button
+                    key={currency}
+                    type="button"
+                    onClick={() => setHistoryCurrency(currency)}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                      active
+                        ? "bg-indigo-600 text-white shadow-xs"
+                        : "bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                    }`}
+                  >
+                    {currency}
+                  </button>
+                );
+              })}
+
+              <select
+                aria-label="History currency"
+                value={activeHistoryCurrency}
+                onChange={(e) => setHistoryCurrency(e.target.value)}
+                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1 text-xs font-medium"
+              >
+                {nonRonCurrencies.map((c) => (
+                  <option key={c} value={c}>
+                    {c} → RON
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div
+              role="group"
+              aria-label="History timeframe"
+              className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 p-0.5"
+            >
+              {RANGE_OPTIONS.map((opt) => {
+                const active = historyRange === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleSelectRange(opt.id)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                      active
+                        ? "bg-indigo-600 text-white"
+                        : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {historyRange === "custom" && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-700/80 text-xs">
+              <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 font-medium">
+                <Calendar className="h-3.5 w-3.5" />
+                Range:
+              </span>
+              <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                <span>From</span>
+                <input
+                  type="date"
+                  aria-label="History start date"
+                  value={customFrom}
+                  max={customTo || undefined}
+                  onChange={(e) => setCustomFrom(e.target.value)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                <span>To</span>
+                <input
+                  type="date"
+                  aria-label="History end date"
+                  value={customTo}
+                  min={customFrom || undefined}
+                  onChange={(e) => setCustomTo(e.target.value)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </label>
+              {(customFrom || customTo) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomFrom("");
+                    setCustomTo("");
+                  }}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {loadingHistory && historyRows.length === 0 ? (
@@ -267,13 +540,34 @@ export function ExchangeRatesTab({
             Loading BNR rate history...
           </div>
         ) : historyRows.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-700 p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-            No BNR history stored for {activeHistoryCurrency} yet. Click{" "}
-            <strong className="text-slate-700 dark:text-slate-200">Sync BNR Now</strong> or{" "}
-            <strong className="text-slate-700 dark:text-slate-200">Import Year</strong> above to download historical rates.
+          <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-700 p-6 text-center text-xs text-slate-500 dark:text-slate-400 space-y-2">
+            {historyRange === "all" ? (
+              <p>
+                No BNR history stored for {activeHistoryCurrency} yet. Click{" "}
+                <strong className="text-slate-700 dark:text-slate-200">Sync BNR Now</strong> or{" "}
+                <strong className="text-slate-700 dark:text-slate-200">Import Year</strong> above to download historical rates.
+              </p>
+            ) : (
+              <>
+                <p>
+                  No BNR records found for {activeHistoryCurrency} in the selected timeframe.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setHistoryRange("all")}
+                  className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-slate-50 dark:hover:bg-slate-700"
+                >
+                  Show All Available History
+                </button>
+              </>
+            )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+          <div
+            className={`grid grid-cols-1 lg:grid-cols-3 gap-4 items-start transition-opacity ${
+              loadingHistory ? "opacity-60" : "opacity-100"
+            }`}
+          >
             <div className="lg:col-span-2 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-3">
               {chartStats && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -287,6 +581,14 @@ export function ExchangeRatesTab({
                     <span className="rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2 py-1 font-mono text-slate-600 dark:text-slate-300">
                       Max: {chartStats.max}
                     </span>
+                    <span className="rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2 py-1 font-mono text-slate-600 dark:text-slate-300">
+                      Avg: {chartStats.avg.toFixed(4)}
+                    </span>
+                    {hoveredCoord && (
+                      <span className="rounded-md bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 px-2 py-1 font-mono text-indigo-700 dark:text-indigo-300">
+                        {hoveredCoord.pt.rate_date}: <strong>{hoveredCoord.pt.rate_to_ron}</strong>
+                      </span>
+                    )}
                   </div>
                   <span
                     className={`font-mono font-semibold ${
@@ -305,8 +607,10 @@ export function ExchangeRatesTab({
 
               {chartPoints.length >= 2 ? (
                 <svg
-                  viewBox="0 0 640 130"
-                  className="w-full h-36 overflow-visible"
+                  viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
+                  onMouseMove={handleChartMouseMove}
+                  onMouseLeave={() => setHoveredIndex(null)}
+                  className="w-full h-36 overflow-visible cursor-crosshair"
                   role="img"
                   aria-label={`${activeHistoryCurrency} to RON BNR rate chart`}
                 >
@@ -319,6 +623,27 @@ export function ExchangeRatesTab({
                     className="text-indigo-600 dark:text-indigo-400"
                     points={svgPolyline}
                   />
+                  {hoveredCoord && (
+                    <g>
+                      <line
+                        x1={hoveredCoord.x}
+                        y1={SVG_PAD_Y / 2}
+                        x2={hoveredCoord.x}
+                        y2={SVG_HEIGHT - SVG_PAD_Y / 2}
+                        stroke="currentColor"
+                        strokeWidth="1"
+                        strokeDasharray="3 3"
+                        className="text-slate-400 dark:text-slate-500"
+                      />
+                      <circle
+                        cx={hoveredCoord.x}
+                        cy={hoveredCoord.y}
+                        r="4.5"
+                        className="fill-indigo-600 dark:fill-indigo-400 stroke-white dark:stroke-slate-900"
+                        strokeWidth="2"
+                      />
+                    </g>
+                  )}
                 </svg>
               ) : (
                 <div className="py-8 text-center text-xs text-slate-400 dark:text-slate-500">
@@ -336,25 +661,42 @@ export function ExchangeRatesTab({
               <table className="w-full text-xs">
                 <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
                   <tr>
-                    <th className="px-3 py-2 text-left font-medium">Date</th>
+                    <th className="px-3 py-2 text-left font-medium">
+                      <button
+                        type="button"
+                        onClick={() => setTableSort((s) => (s === "desc" ? "asc" : "desc"))}
+                        className="inline-flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-200"
+                      >
+                        Date
+                        <ArrowUpDown className="h-3 w-3" />
+                      </button>
+                    </th>
                     <th className="px-3 py-2 text-right font-medium">1 {activeHistoryCurrency}</th>
                     <th className="px-3 py-2 text-right font-medium">Src</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {historyRows.map((row) => (
-                    <tr key={`${row.currency}-${row.rate_date}`}>
-                      <td className="px-3 py-1.5 font-mono text-slate-600 dark:text-slate-300">
-                        {row.rate_date}
-                      </td>
-                      <td className="px-3 py-1.5 text-right font-mono font-semibold text-slate-900 dark:text-slate-100">
-                        {row.rate_to_ron}
-                      </td>
-                      <td className="px-3 py-1.5 text-right uppercase text-[10px] text-emerald-600 dark:text-emerald-400">
-                        {row.source}
-                      </td>
-                    </tr>
-                  ))}
+                  {sortedHistoryRows.map((row) => {
+                    const isHovered = hoveredCoord?.pt.rate_date === row.rate_date;
+                    return (
+                      <tr
+                        key={`${row.currency}-${row.rate_date}`}
+                        className={
+                          isHovered ? "bg-indigo-50/80 dark:bg-indigo-950/40" : undefined
+                        }
+                      >
+                        <td className="px-3 py-1.5 font-mono text-slate-600 dark:text-slate-300">
+                          {row.rate_date}
+                        </td>
+                        <td className="px-3 py-1.5 text-right font-mono font-semibold text-slate-900 dark:text-slate-100">
+                          {row.rate_to_ron}
+                        </td>
+                        <td className="px-3 py-1.5 text-right uppercase text-[10px] text-emerald-600 dark:text-emerald-400">
+                          {row.source}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
