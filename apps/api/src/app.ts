@@ -3455,11 +3455,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
     // ---------------- Transactions ----------------
     .get("/api/transactions", async ({ query }) => {
       const includePlanned = query.includePlanned !== "false" && query.status !== "matched";
+      const validMonth = query.month && parseYearMonth(query.month) ? query.month : null;
+      const validFromMonth =
+        query.fromMonth && parseYearMonth(query.fromMonth) ? query.fromMonth : null;
+      const validToMonth = query.toMonth && parseYearMonth(query.toMonth) ? query.toMonth : null;
+
       if (includePlanned) {
-        const targetMonth =
-          query.month && parseYearMonth(query.month)
-            ? query.month
-            : new Date().toISOString().slice(0, 7);
+        let targetMonth =
+          validToMonth ?? validMonth ?? validFromMonth ?? new Date().toISOString().slice(0, 7);
+        if (validFromMonth && validToMonth && validFromMonth > validToMonth) {
+          targetMonth = validFromMonth;
+        }
         await ensureRecurringOccurrencesUpTo(targetMonth);
       }
 
@@ -3467,6 +3473,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
       const filtered = rows.filter((t) => {
         if (query.month && !t.date.startsWith(query.month)) return false;
+        const txMonth = t.date.slice(0, 7);
+        if (validFromMonth && txMonth < validFromMonth) return false;
+        if (validToMonth && txMonth > validToMonth) return false;
         if (query.type && (query.type === "income" || query.type === "expense") && t.type !== query.type) {
           return false;
         }

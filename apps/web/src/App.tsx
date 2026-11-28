@@ -242,7 +242,13 @@ export function App() {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto max-w-7xl px-4 sm:px-6 py-6">
+      <main
+        className={
+          tab === "transactions"
+            ? "mx-auto w-fit min-w-[min(100%,80rem)] max-w-full px-4 sm:px-6 py-6"
+            : "mx-auto max-w-7xl px-4 sm:px-6 py-6"
+        }
+      >
         {tab === "overview" && (
           <OverviewTab
             report={report}

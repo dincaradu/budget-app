@@ -1,11 +1,78 @@
-import { useState } from "react";
-import { CalendarClock, CheckCircle2, Clock, Lock, Pencil, Plus, Search, SkipForward, Trash2, Wallet } from "lucide-react";
+import { Fragment, useEffect, useRef, useState } from "react";
+import {
+  CalendarClock,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Loader2,
+  Lock,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Search,
+  SkipForward,
+  Trash2,
+  Wallet,
+} from "lucide-react";
 import { api, formatCurrency, formatRon } from "../api";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
 import { isBenefitCardType, type Card, type Category, type FxRate, type Loan, type Transaction, type WalletSummary } from "../types";
 import { DelayLoanInstallmentDialog, PayLoanInstallmentDialog } from "./LoanModals";
+import { formatMonthLabel, shiftMonth } from "./MonthPicker";
 import { ConfirmRecurringDialog } from "./RecurringModals";
 import { TransactionModal } from "./TransactionModal";
+
+export interface MonthlyTransactionGroup {
+  month: string;
+  transactions: Transaction[];
+  incomeRon: number;
+  expenseRon: number;
+}
+
+/** Returns every YYYY-MM month from `toMonth` down to `fromMonth` inclusive in descending order. */
+export function getMonthsDescending(fromMonth: string, toMonth: string): string[] {
+  if (fromMonth > toMonth) {
+    return [toMonth];
+  }
+  const months: string[] = [];
+  let cursor = toMonth;
+  while (cursor >= fromMonth) {
+    months.push(cursor);
+    cursor = shiftMonth(cursor, -1);
+  }
+  return months;
+}
+
+/** Groups transactions by YYYY-MM month in the given descending month order with monthly totals. */
+export function groupTransactionsByMonth(
+  transactions: Transaction[],
+  monthsDescending: string[]
+): MonthlyTransactionGroup[] {
+  const byMonth = new Map<string, MonthlyTransactionGroup>();
+  for (const m of monthsDescending) {
+    byMonth.set(m, {
+      month: m,
+      transactions: [],
+      incomeRon: 0,
+      expenseRon: 0,
+    });
+  }
+
+  for (const tx of transactions) {
+    const txMonth = tx.date.slice(0, 7);
+    const group = byMonth.get(txMonth);
+    if (!group) continue;
+    group.transactions.push(tx);
+    if (tx.type === "income") {
+      group.incomeRon += tx.total_ron;
+    } else {
+      group.expenseRon += tx.total_ron;
+    }
+  }
+
+  return monthsDescending.map((m) => byMonth.get(m)!);
+}
 
 export function TransactionsTab({
   month,
@@ -53,7 +120,7 @@ export function TransactionsTab({
   onOpenLoan: (id: string) => void;
   hrefForRecurring: (id: string) => string;
   onOpenRecurring: (id: string) => void;
-  onChanged: () => void;
+  onChanged: () => void | Promise<void>;
 }) {
   const [addingTx, setAddingTx] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
@@ -61,18 +128,87 @@ export function TransactionsTab({
   const [payTx, setPayTx] = useState<Transaction | null>(null);
   const [confirmRecurringTx, setConfirmRecurringTx] = useState<Transaction | null>(null);
 
+  const [fromMonth, setFromMonth] = useState(month);
+  const [toMonth, setToMonth] = useState(month);
+  const [rangeTransactions, setRangeTransactions] = useState<Transaction[] | null>(null);
+  const [loadingDirection, setLoadingDirection] = useState<"next" | "prev" | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const requestIdRef = useRef(0);
+
+  useEffect(() => {
+    requestIdRef.current += 1;
+    setFromMonth(month);
+    setToMonth(month);
+    setRangeTransactions(null);
+    setLoadingDirection(null);
+    setLoadError(null);
+  }, [month]);
+
+  const isExpanded = fromMonth !== month || toMonth !== month;
+
+  async function fetchRange(
+    nextFrom: string,
+    nextTo: string,
+    direction: "next" | "prev" | null
+  ) {
+    const requestId = ++requestIdRef.current;
+    if (direction !== null) {
+      setLoadingDirection(direction);
+    }
+    setLoadError(null);
+    try {
+      const txs = await api.getTransactions({ fromMonth: nextFrom, toMonth: nextTo });
+      if (requestId !== requestIdRef.current) return;
+      setFromMonth(nextFrom);
+      setToMonth(nextTo);
+      setRangeTransactions(txs);
+    } catch (err) {
+      if (requestId !== requestIdRef.current) return;
+      setLoadError(err instanceof Error ? err.message : "Failed to load transactions");
+    } finally {
+      if (requestId === requestIdRef.current) {
+        setLoadingDirection(null);
+      }
+    }
+  }
+
+  function handleLoadNextMonth() {
+    void fetchRange(fromMonth, shiftMonth(toMonth, 1), "next");
+  }
+
+  function handleLoadPreviousMonth() {
+    void fetchRange(shiftMonth(fromMonth, -1), toMonth, "prev");
+  }
+
+  function handleResetRange() {
+    requestIdRef.current += 1;
+    setFromMonth(month);
+    setToMonth(month);
+    setRangeTransactions(null);
+    setLoadingDirection(null);
+    setLoadError(null);
+  }
+
+  async function handleMutated() {
+    const tasks: Array<Promise<unknown>> = [Promise.resolve(onChanged())];
+    if (isExpanded) {
+      tasks.push(fetchRange(fromMonth, toMonth, null));
+    }
+    await Promise.all(tasks);
+  }
+
   async function handleDelete(id: string) {
     await api.deleteTransaction(id);
     if (editingTx?.id === id) {
       setEditingTx(null);
     }
-    onChanged();
+    await handleMutated();
   }
 
   async function handleSkipRecurring(tx: Transaction) {
     if (!tx.recurring_expense_id || !tx.recurring_occurrence_id) return;
     await api.skipRecurringOccurrence(tx.recurring_expense_id, tx.recurring_occurrence_id);
-    onChanged();
+    await handleMutated();
   }
 
   const selectedFilterCard = cards.find((c) => c.id === filterCardId);
@@ -80,7 +216,10 @@ export function TransactionsTab({
     selectedFilterCard && isBenefitCardType(selectedFilterCard.card_type)
   );
 
-  const visibleTransactions = transactions.filter((t) => {
+  const activeTransactions =
+    isExpanded && rangeTransactions !== null ? rangeTransactions : transactions;
+
+  const visibleTransactions = activeTransactions.filter((t) => {
     if (filterType !== "all" && t.type !== filterType) return false;
     if (filterStatus !== "all" && t.reconciliation_status !== filterStatus) return false;
     if (filterCardId === "unassigned" && t.card_id !== null) return false;
@@ -98,6 +237,11 @@ export function TransactionsTab({
     }
     return true;
   });
+
+  const monthsDescending = getMonthsDescending(fromMonth, toMonth);
+  const monthGroups = groupTransactionsByMonth(visibleTransactions, monthsDescending);
+  const nextMonthToLoad = shiftMonth(toMonth, 1);
+  const prevMonthToLoad = shiftMonth(fromMonth, -1);
 
   return (
     <div className="space-y-6">
@@ -161,369 +305,473 @@ export function TransactionsTab({
           </div>
         </div>
 
+        {/* Next Period Timeline Bar */}
+        <div className="border-b border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 px-4 py-2.5 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-2">
+          <div className="flex items-center justify-center sm:justify-start min-h-0">
+            {loadError && (
+              <span className="text-xs text-rose-600 dark:text-rose-400">{loadError}</span>
+            )}
+          </div>
+
+          <div className="flex justify-center">
+            <button
+              type="button"
+              disabled={loadingDirection !== null}
+              onClick={handleLoadNextMonth}
+              className="w-full sm:w-96 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:pointer-events-none transition shadow-2xs"
+            >
+              {loadingDirection === "next" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+              )}
+              Load next month ({formatMonthLabel(nextMonthToLoad)})
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center sm:justify-end gap-2.5 text-xs text-slate-500 dark:text-slate-400">
+            {isExpanded && (
+              <>
+                <span>
+                  {formatMonthLabel(fromMonth)} – {formatMonthLabel(toMonth)} ·{" "}
+                  {monthsDescending.length} months
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetRange}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Reset to {formatMonthLabel(month)}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-left text-xs font-medium text-slate-500 dark:text-slate-400">
-                <th className="px-4 py-3">Date</th>
-                <th className="px-4 py-3">Description</th>
-                <th className="px-4 py-3">Category</th>
-                <th className="px-4 py-3">Card</th>
-                <th className="px-4 py-3 text-right">Original</th>
-                <th className="px-4 py-3 text-right">Commission</th>
-                <th className="px-4 py-3 text-right">Total (RON)</th>
+                <th className="px-4 py-3 whitespace-nowrap">Date</th>
+                <th className="px-4 py-3 whitespace-nowrap">Description</th>
+                <th className="px-4 py-3 whitespace-nowrap">Category</th>
+                <th className="px-4 py-3 whitespace-nowrap">Card</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">Original</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">Commission</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">Total (RON)</th>
                 <th className="px-4 py-3 text-right whitespace-nowrap">Balance (RON)</th>
-                <th className="px-4 py-3 text-center">Bank</th>
-                <th className="px-4 py-3" />
+                <th className="px-4 py-3 text-center whitespace-nowrap">Bank</th>
+                <th className="px-4 py-3 whitespace-nowrap" />
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {visibleTransactions.length === 0 ? (
-                <tr>
-                  <td colSpan={10} className="px-4 py-10 text-center text-slate-400 dark:text-slate-500">
-                    No transactions found for {month}.
-                  </td>
-                </tr>
-              ) : (
-                visibleTransactions.map((tx) => {
-                  const displayedBalanceRaw = filteringBenefitCard
-                    ? tx.card_balance_after_ron
-                    : tx.balance_after_ron;
-                  const hasDisplayedBalance =
-                    displayedBalanceRaw !== null && displayedBalanceRaw !== undefined;
-                  const balanceAfter =
-                    hasDisplayedBalance && Math.abs(displayedBalanceRaw) < 0.0001
-                      ? 0
-                      : (displayedBalanceRaw ?? 0);
-                  const isPlanned = Boolean(tx.is_planned);
-                  const isDelayed = tx.loan_installment_status === "delayed";
-                  const isSimulatedRecurring = Boolean(isPlanned && tx.recurring_expense_id);
-                  const isBilledRecurring = Boolean(!isPlanned && tx.recurring_expense_id);
-                  return (
+              {monthGroups.map((group) => (
+                <Fragment key={group.month}>
                   <tr
-                    key={tx.id}
-                    className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/60 ${
-                      isPlanned ? "bg-indigo-50/25 dark:bg-indigo-950/15" : ""
-                    }`}
+                    className="bg-slate-50/90 dark:bg-slate-800/50 border-y border-slate-200/70 dark:border-slate-700/70"
                   >
-                    <td className="px-4 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
-                      <div>{tx.date}</div>
-                      {isDelayed && tx.loan_scheduled_due_date && (
-                        <div className="text-[10px] text-amber-600 dark:text-amber-400">
-                          was {tx.loan_scheduled_due_date}
+                    <td colSpan={10} className="px-4 py-2">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold tracking-wide text-slate-700 dark:text-slate-200">
+                            {formatMonthLabel(group.month)}
+                          </span>
+                          {isExpanded && group.month === month && (
+                            <span className="rounded-full bg-indigo-100 dark:bg-indigo-950/70 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                              Selected
+                            </span>
+                          )}
+                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                            {group.transactions.length}{" "}
+                            {group.transactions.length === 1 ? "item" : "items"}
+                          </span>
                         </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="font-medium text-slate-900 dark:text-slate-100">{tx.description}</div>
-                      <div className="text-xs text-slate-400 dark:text-slate-500 flex flex-wrap items-center gap-2">
-                        {tx.merchant && <span>{tx.merchant}</span>}
-                        {isSimulatedRecurring ? (
-                          <>
-                            <span className="uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300">
-                              Simulated
+                        <div className="flex items-center gap-3 text-xs font-semibold tabular-nums">
+                          {group.incomeRon > 0 && (
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              +{formatRon(group.incomeRon)}
                             </span>
-                            {Boolean(tx.recurring_is_variable) && (
-                              <span className="uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300">
-                                Variable
-                              </span>
-                            )}
-                          </>
-                        ) : isPlanned ? (
-                          <span
-                            className={`uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold ${
-                              isDelayed
-                                ? "bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300"
-                                : "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300"
-                            }`}
-                          >
-                            {isDelayed ? "Delayed Loan" : "Scheduled Loan"}
-                          </span>
-                        ) : isBilledRecurring ? (
-                          <span className="inline-flex items-center gap-1 uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300">
-                            <Lock className="h-2.5 w-2.5" />
-                            {tx.type === "income" ? "Received" : "Billed"}
-                          </span>
-                        ) : (
-                          <span className="uppercase text-[10px] rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
-                            {tx.source}
-                          </span>
-                        )}
-                        {tx.recurring_expense_id && (
-                          <a
-                            href={hrefForRecurring(tx.recurring_expense_id)}
-                            onClick={(e) => {
-                              if (isPlainLeftClick(e)) {
-                                e.preventDefault();
-                                onOpenRecurring(tx.recurring_expense_id!);
-                              }
-                            }}
-                            className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
-                          >
-                            View recurring
-                          </a>
-                        )}
-                        {tx.loan_id && (
-                          <a
-                            href={hrefForLoan(tx.loan_id)}
-                            onClick={(e) => {
-                              if (isPlainLeftClick(e)) {
-                                e.preventDefault();
-                                onOpenLoan(tx.loan_id!);
-                              }
-                            }}
-                            className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
-                          >
-                            View loan
-                          </a>
-                        )}
-                        {tx.receipt_item_count ? (
-                          tx.receipt_id ? (
-                            <a
-                              href={hrefForReceipt(tx.receipt_id)}
-                              onClick={(e) => {
-                                if (isPlainLeftClick(e)) {
-                                  e.preventDefault();
-                                  onOpenReceipt(tx.receipt_id!);
-                                }
-                              }}
-                              className="text-indigo-600 dark:text-indigo-400 hover:underline"
-                            >
-                              {tx.receipt_item_count} receipt items
-                            </a>
-                          ) : (
-                            <span className="text-indigo-600 dark:text-indigo-400">
-                              {tx.receipt_item_count} receipt items
-                            </span>
-                          )
-                        ) : null}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-200">
-                        <span
-                          className="h-2 w-2 rounded-full"
-                          style={{ backgroundColor: tx.category_color ?? "#64748b" }}
-                        />
-                        {tx.category_name ?? "Uncategorized"}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 whitespace-nowrap">
-                      {tx.card_name ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-200">
-                          <span
-                            className="h-2 w-2 rounded-full"
-                            style={{ backgroundColor: tx.card_color ?? "#6366f1" }}
-                          />
-                          {tx.card_name}
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                          <Wallet className="h-3 w-3" />
-                          Cash Wallet
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
-                      {tx.original_amount.toFixed(2)} {tx.original_currency}
-                      {tx.original_currency !== "RON" && (
-                        <div
-                          className="text-[10px] text-slate-400 dark:text-slate-500 flex flex-col items-end gap-0.5"
-                          title={
-                            tx.exchange_rate_date
-                              ? `Closest ${tx.exchange_rate_source === "bnr" ? "BNR" : "ref"} rate from ${tx.exchange_rate_date}`
-                              : tx.exchange_rate_source === "bank"
-                                ? "Bank settled FX rate"
-                                : tx.exchange_rate_source === "custom"
-                                  ? "Custom transaction FX rate"
-                                  : "Reference FX rate"
-                          }
-                        >
-                          <div className="flex items-center justify-end gap-1">
-                            <span>@{tx.exchange_rate}</span>
-                            {isPlanned && tx.wallet_coverage_status === "covered" ? (
-                              <span className="rounded bg-emerald-100 dark:bg-emerald-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
-                                {tx.original_currency} Wallet
-                              </span>
-                            ) : isPlanned && tx.wallet_coverage_status === "partial" ? (
-                              <span className="rounded bg-amber-100 dark:bg-amber-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
-                                Partial Wallet
-                              </span>
-                            ) : isPlanned && tx.wallet_coverage_status === "none" ? (
-                              <span className="rounded bg-indigo-100/80 dark:bg-indigo-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
-                                Auto FX{tx.exchange_rate_date ? ` (${tx.exchange_rate_date})` : ""}
-                              </span>
-                            ) : tx.exchange_rate_source === "bnr" ? (
-                              <span className="rounded bg-emerald-100/80 dark:bg-emerald-950/60 px-1 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
-                                BNR
-                              </span>
-                            ) : tx.exchange_rate_source === "custom" ? (
-                              <span className="rounded bg-amber-100/80 dark:bg-amber-950/60 px-1 py-0.2 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
-                                Custom
-                              </span>
-                            ) : tx.exchange_rate_source === "bank" ? (
-                              <span className="rounded bg-indigo-100/80 dark:bg-indigo-950/60 px-1 py-0.2 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
-                                Bank
-                              </span>
-                            ) : null}
-                          </div>
-                          {isPlanned && tx.wallet_coverage_status === "partial" && (
-                            <span className="text-[9px] text-amber-700 dark:text-amber-300">
-                              {tx.wallet_covered_amount?.toFixed(2)} {tx.original_currency} wallet +{" "}
-                              {tx.wallet_uncovered_amount?.toFixed(2)} {tx.original_currency} FX
+                          )}
+                          {group.expenseRon > 0 && (
+                            <span className="text-slate-700 dark:text-slate-300">
+                              -{formatRon(group.expenseRon)}
                             </span>
                           )}
                         </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-rose-600 dark:text-rose-400">
-                      {tx.commission_ron > 0 ? formatRon(tx.commission_ron) : "—"}
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-right whitespace-nowrap font-semibold ${
-                        tx.type === "income" ? "text-emerald-600 dark:text-emerald-400" : "text-slate-900 dark:text-slate-100"
-                      }`}
-                    >
-                      {isPlanned &&
-                      tx.original_currency !== "RON" &&
-                      tx.wallet_coverage_status === "covered" ? (
-                        <div>
-                          <div className="text-emerald-700 dark:text-emerald-300">
-                            -{formatCurrency(tx.original_amount, tx.original_currency)}
-                          </div>
-                          <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
-                            ≈ {formatRon(tx.total_ron)}
-                          </div>
-                        </div>
-                      ) : isPlanned &&
-                        tx.original_currency !== "RON" &&
-                        tx.wallet_coverage_status === "partial" ? (
-                        <div>
-                          <div>
-                            -{formatCurrency(tx.wallet_covered_amount ?? 0, tx.original_currency)} +{" "}
-                            {formatRon(tx.uncovered_ron ?? 0)}
-                          </div>
-                          <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
-                            Full equiv: {formatRon(tx.total_ron)}
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          {tx.type === "income" ? "+" : "-"}
-                          {formatRon(tx.total_ron)}
-                        </>
-                      )}
-                    </td>
-                    <td
-                      className={`px-4 py-3 text-right whitespace-nowrap font-semibold tabular-nums ${
-                        !hasDisplayedBalance
-                          ? "text-slate-400 dark:text-slate-500 font-normal"
-                          : balanceAfter < 0
-                            ? "text-rose-600 dark:text-rose-400"
-                            : "text-slate-800 dark:text-slate-200"
-                      }`}
-                    >
-                      {hasDisplayedBalance ? (
-                        formatRon(balanceAfter)
-                      ) : (
-                        <span title="Benefit card — excluded from liquid balance">—</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-center">
-                      {isSimulatedRecurring ? (
-                        <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
-                          <CalendarClock className="h-3.5 w-3.5" /> Simulated
-                        </span>
-                      ) : isPlanned ? (
-                        <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
-                          <CalendarClock className="h-3.5 w-3.5" /> Planned
-                        </span>
-                      ) : tx.reconciliation_status === "matched" ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                          <CheckCircle2 className="h-3.5 w-3.5" /> Matched
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400">
-                          <Clock className="h-3.5 w-3.5" /> Pending
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      {isSimulatedRecurring && tx.recurring_expense_id && tx.recurring_occurrence_id ? (
-                        <div className="inline-flex items-center justify-end gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleSkipRecurring(tx)}
-                            title="Skip this occurrence"
-                            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            <SkipForward className="h-3 w-3" />
-                            Skip
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmRecurringTx(tx)}
-                            title={
-                              tx.type === "income"
-                                ? "Adjust amount & confirm as received"
-                                : "Adjust amount & confirm as billed"
-                            }
-                            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                          >
-                            <CheckCircle2 className="h-3 w-3" />
-                            Confirm
-                          </button>
-                        </div>
-                      ) : isPlanned && tx.loan_id && tx.loan_installment_id ? (
-                        <div className="inline-flex items-center justify-end gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setDelayTx(tx)}
-                            title="Delay / reschedule installment"
-                            className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
-                          >
-                            <CalendarClock className="h-3 w-3" />
-                            Delay
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setPayTx(tx)}
-                            title="Mark installment paid"
-                            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                          >
-                            <CheckCircle2 className="h-3 w-3" />
-                            Pay
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="inline-flex items-center justify-end gap-1">
-                          <button
-                            type="button"
-                            onClick={() => setEditingTx(tx)}
-                            title="Edit transaction"
-                            aria-label={`Edit ${tx.description}`}
-                            className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
-                          >
-                            <Pencil className="h-4 w-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDelete(tx.id)}
-                            title="Delete transaction"
-                            aria-label={`Delete ${tx.description}`}
-                            className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
-                        </div>
-                      )}
+                      </div>
                     </td>
                   </tr>
-                  );
-                })
-              )}
+                  {group.transactions.length === 0 ? (
+                    <tr key={`empty-${group.month}`}>
+                      <td
+                        colSpan={10}
+                        className="px-4 py-6 text-center text-xs text-slate-400 dark:text-slate-500"
+                      >
+                        No transactions found for {formatMonthLabel(group.month)}.
+                      </td>
+                    </tr>
+                  ) : (
+                    group.transactions.map((tx) => {
+                      const displayedBalanceRaw = filteringBenefitCard
+                        ? tx.card_balance_after_ron
+                        : tx.balance_after_ron;
+                      const hasDisplayedBalance =
+                        displayedBalanceRaw !== null && displayedBalanceRaw !== undefined;
+                      const balanceAfter =
+                        hasDisplayedBalance && Math.abs(displayedBalanceRaw) < 0.0001
+                          ? 0
+                          : (displayedBalanceRaw ?? 0);
+                      const isPlanned = Boolean(tx.is_planned);
+                      const isDelayed = tx.loan_installment_status === "delayed";
+                      const isSimulatedRecurring = Boolean(isPlanned && tx.recurring_expense_id);
+                      const isBilledRecurring = Boolean(!isPlanned && tx.recurring_expense_id);
+                      return (
+                        <tr
+                          key={tx.id}
+                          className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/60 ${
+                            isPlanned ? "bg-indigo-50/25 dark:bg-indigo-950/15" : ""
+                          }`}
+                        >
+                          <td className="px-4 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
+                            <div>{tx.date}</div>
+                            {isDelayed && tx.loan_scheduled_due_date && (
+                              <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                                was {tx.loan_scheduled_due_date}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 min-w-[220px] max-w-[360px]">
+                            <div className="font-medium text-slate-900 dark:text-slate-100">
+                              {tx.description}
+                            </div>
+                            <div className="text-xs text-slate-400 dark:text-slate-500 flex flex-wrap items-center gap-2">
+                              {tx.merchant && <span>{tx.merchant}</span>}
+                              {isSimulatedRecurring ? (
+                                <>
+                                  <span className="uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300">
+                                    Simulated
+                                  </span>
+                                  {Boolean(tx.recurring_is_variable) && (
+                                    <span className="uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300">
+                                      Variable
+                                    </span>
+                                  )}
+                                </>
+                              ) : isPlanned ? (
+                                <span
+                                  className={`uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold ${
+                                    isDelayed
+                                      ? "bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300"
+                                      : "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300"
+                                  }`}
+                                >
+                                  {isDelayed ? "Delayed Loan" : "Scheduled Loan"}
+                                </span>
+                              ) : isBilledRecurring ? (
+                                <span className="inline-flex items-center gap-1 uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300">
+                                  <Lock className="h-2.5 w-2.5" />
+                                  {tx.type === "income" ? "Received" : "Billed"}
+                                </span>
+                              ) : (
+                                <span className="uppercase text-[10px] rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
+                                  {tx.source}
+                                </span>
+                              )}
+                              {tx.recurring_expense_id && (
+                                <a
+                                  href={hrefForRecurring(tx.recurring_expense_id)}
+                                  onClick={(e) => {
+                                    if (isPlainLeftClick(e)) {
+                                      e.preventDefault();
+                                      onOpenRecurring(tx.recurring_expense_id!);
+                                    }
+                                  }}
+                                  className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                                >
+                                  View recurring
+                                </a>
+                              )}
+                              {tx.loan_id && (
+                                <a
+                                  href={hrefForLoan(tx.loan_id)}
+                                  onClick={(e) => {
+                                    if (isPlainLeftClick(e)) {
+                                      e.preventDefault();
+                                      onOpenLoan(tx.loan_id!);
+                                    }
+                                  }}
+                                  className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                                >
+                                  View loan
+                                </a>
+                              )}
+                              {tx.receipt_item_count ? (
+                                tx.receipt_id ? (
+                                  <a
+                                    href={hrefForReceipt(tx.receipt_id)}
+                                    onClick={(e) => {
+                                      if (isPlainLeftClick(e)) {
+                                        e.preventDefault();
+                                        onOpenReceipt(tx.receipt_id!);
+                                      }
+                                    }}
+                                    className="text-indigo-600 dark:text-indigo-400 hover:underline"
+                                  >
+                                    {tx.receipt_item_count} receipt items
+                                  </a>
+                                ) : (
+                                  <span className="text-indigo-600 dark:text-indigo-400">
+                                    {tx.receipt_item_count} receipt items
+                                  </span>
+                                )
+                              ) : null}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-200">
+                              <span
+                                className="h-2 w-2 rounded-full"
+                                style={{ backgroundColor: tx.category_color ?? "#64748b" }}
+                              />
+                              {tx.category_name ?? "Uncategorized"}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            {tx.card_name ? (
+                              <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:text-slate-200">
+                                <span
+                                  className="h-2 w-2 rounded-full"
+                                  style={{ backgroundColor: tx.card_color ?? "#6366f1" }}
+                                />
+                                {tx.card_name}
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                                <Wallet className="h-3 w-3" />
+                                Cash Wallet
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-slate-600 dark:text-slate-400">
+                            {tx.original_amount.toFixed(2)} {tx.original_currency}
+                            {tx.original_currency !== "RON" && (
+                              <div
+                                className="text-[10px] text-slate-400 dark:text-slate-500 flex flex-col items-end gap-0.5"
+                                title={
+                                  tx.exchange_rate_date
+                                    ? `Closest ${tx.exchange_rate_source === "bnr" ? "BNR" : "ref"} rate from ${tx.exchange_rate_date}`
+                                    : tx.exchange_rate_source === "bank"
+                                      ? "Bank settled FX rate"
+                                      : tx.exchange_rate_source === "custom"
+                                        ? "Custom transaction FX rate"
+                                        : "Reference FX rate"
+                                }
+                              >
+                                <div className="flex items-center justify-end gap-1">
+                                  <span>@{tx.exchange_rate}</span>
+                                  {isPlanned && tx.wallet_coverage_status === "covered" ? (
+                                    <span className="rounded bg-emerald-100 dark:bg-emerald-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                      {tx.original_currency} Wallet
+                                    </span>
+                                  ) : isPlanned && tx.wallet_coverage_status === "partial" ? (
+                                    <span className="rounded bg-amber-100 dark:bg-amber-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                                      Partial Wallet
+                                    </span>
+                                  ) : isPlanned && tx.wallet_coverage_status === "none" ? (
+                                    <span className="rounded bg-indigo-100/80 dark:bg-indigo-950/60 px-1.5 py-0.2 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                      Auto FX{tx.exchange_rate_date ? ` (${tx.exchange_rate_date})` : ""}
+                                    </span>
+                                  ) : tx.exchange_rate_source === "bnr" ? (
+                                    <span className="rounded bg-emerald-100/80 dark:bg-emerald-950/60 px-1 py-0.2 text-[9px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                      BNR
+                                    </span>
+                                  ) : tx.exchange_rate_source === "custom" ? (
+                                    <span className="rounded bg-amber-100/80 dark:bg-amber-950/60 px-1 py-0.2 text-[9px] font-semibold text-amber-700 dark:text-amber-300">
+                                      Custom
+                                    </span>
+                                  ) : tx.exchange_rate_source === "bank" ? (
+                                    <span className="rounded bg-indigo-100/80 dark:bg-indigo-950/60 px-1 py-0.2 text-[9px] font-semibold text-indigo-700 dark:text-indigo-300">
+                                      Bank
+                                    </span>
+                                  ) : null}
+                                </div>
+                                {isPlanned && tx.wallet_coverage_status === "partial" && (
+                                  <span className="text-[9px] text-amber-700 dark:text-amber-300">
+                                    {tx.wallet_covered_amount?.toFixed(2)} {tx.original_currency} wallet +{" "}
+                                    {tx.wallet_uncovered_amount?.toFixed(2)} {tx.original_currency} FX
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap text-xs text-rose-600 dark:text-rose-400">
+                            {tx.commission_ron > 0 ? formatRon(tx.commission_ron) : "—"}
+                          </td>
+                          <td
+                            className={`px-4 py-3 text-right whitespace-nowrap font-semibold ${
+                              tx.type === "income" ? "text-emerald-600 dark:text-emerald-400" : "text-slate-900 dark:text-slate-100"
+                            }`}
+                          >
+                            {isPlanned &&
+                            tx.original_currency !== "RON" &&
+                            tx.wallet_coverage_status === "covered" ? (
+                              <div>
+                                <div className="text-emerald-700 dark:text-emerald-300">
+                                  -{formatCurrency(tx.original_amount, tx.original_currency)}
+                                </div>
+                                <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
+                                  ≈ {formatRon(tx.total_ron)}
+                                </div>
+                              </div>
+                            ) : isPlanned &&
+                              tx.original_currency !== "RON" &&
+                              tx.wallet_coverage_status === "partial" ? (
+                              <div>
+                                <div>
+                                  -{formatCurrency(tx.wallet_covered_amount ?? 0, tx.original_currency)} +{" "}
+                                  {formatRon(tx.uncovered_ron ?? 0)}
+                                </div>
+                                <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
+                                  Full equiv: {formatRon(tx.total_ron)}
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                {tx.type === "income" ? "+" : "-"}
+                                {formatRon(tx.total_ron)}
+                              </>
+                            )}
+                          </td>
+                          <td
+                            className={`px-4 py-3 text-right whitespace-nowrap font-semibold tabular-nums ${
+                              !hasDisplayedBalance
+                                ? "text-slate-400 dark:text-slate-500 font-normal"
+                                : balanceAfter < 0
+                                  ? "text-rose-600 dark:text-rose-400"
+                                  : "text-slate-800 dark:text-slate-200"
+                            }`}
+                          >
+                            {hasDisplayedBalance ? (
+                              formatRon(balanceAfter)
+                            ) : (
+                              <span title="Benefit card — excluded from liquid balance">—</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-center whitespace-nowrap">
+                            {isSimulatedRecurring ? (
+                              <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
+                                <CalendarClock className="h-3.5 w-3.5" /> Simulated
+                              </span>
+                            ) : isPlanned ? (
+                              <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
+                                <CalendarClock className="h-3.5 w-3.5" /> Planned
+                              </span>
+                            ) : tx.reconciliation_status === "matched" ? (
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                                <CheckCircle2 className="h-3.5 w-3.5" /> Matched
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400">
+                                <Clock className="h-3.5 w-3.5" /> Pending
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            {isSimulatedRecurring && tx.recurring_expense_id && tx.recurring_occurrence_id ? (
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSkipRecurring(tx)}
+                                  title="Skip this occurrence"
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                                >
+                                  <SkipForward className="h-3 w-3" />
+                                  Skip
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRecurringTx(tx)}
+                                  title={
+                                    tx.type === "income"
+                                      ? "Adjust amount & confirm as received"
+                                      : "Adjust amount & confirm as billed"
+                                  }
+                                  className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                                >
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  Confirm
+                                </button>
+                              </div>
+                            ) : isPlanned && tx.loan_id && tx.loan_installment_id ? (
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setDelayTx(tx)}
+                                  title="Delay / reschedule installment"
+                                  className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                                >
+                                  <CalendarClock className="h-3 w-3" />
+                                  Delay
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPayTx(tx)}
+                                  title="Mark installment paid"
+                                  className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                                >
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  Pay
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingTx(tx)}
+                                  title="Edit transaction"
+                                  aria-label={`Edit ${tx.description}`}
+                                  className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
+                                >
+                                  <Pencil className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDelete(tx.id)}
+                                  title="Delete transaction"
+                                  aria-label={`Delete ${tx.description}`}
+                                  className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-rose-50 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </Fragment>
+              ))}
             </tbody>
           </table>
+        </div>
+
+        {/* Previous Period Timeline Bar */}
+        <div className="border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 px-4 py-2.5 flex items-center justify-center">
+          <button
+            type="button"
+            disabled={loadingDirection !== null}
+            onClick={handleLoadPreviousMonth}
+            className="w-full sm:w-96 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:pointer-events-none transition shadow-2xs"
+          >
+            {loadingDirection === "prev" ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+            )}
+            Load previous month ({formatMonthLabel(prevMonthToLoad)})
+          </button>
         </div>
       </div>
 
@@ -537,7 +785,7 @@ export function TransactionsTab({
           onClose={() => setAddingTx(false)}
           onSaved={() => {
             setAddingTx(false);
-            onChanged();
+            void handleMutated();
           }}
         />
       )}
@@ -552,7 +800,7 @@ export function TransactionsTab({
           onClose={() => setEditingTx(null)}
           onSaved={() => {
             setEditingTx(null);
-            onChanged();
+            void handleMutated();
           }}
         />
       )}
@@ -576,7 +824,7 @@ export function TransactionsTab({
           onClose={() => setDelayTx(null)}
           onSaved={() => {
             setDelayTx(null);
-            onChanged();
+            void handleMutated();
           }}
         />
       )}
@@ -604,7 +852,7 @@ export function TransactionsTab({
           onClose={() => setPayTx(null)}
           onSaved={() => {
             setPayTx(null);
-            onChanged();
+            void handleMutated();
           }}
         />
       )}
@@ -633,7 +881,7 @@ export function TransactionsTab({
             onClose={() => setConfirmRecurringTx(null)}
             onSaved={() => {
               setConfirmRecurringTx(null);
-              onChanged();
+              void handleMutated();
             }}
           />
         )}

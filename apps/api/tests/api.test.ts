@@ -1801,4 +1801,120 @@ describe("Budget API end-to-end flows", () => {
     expect(vacationRes.status).toBe(200);
     expect(vacationRes.data.card_type).toBe("vacation");
   });
+
+  test("supports fromMonth and toMonth range queries on GET /api/transactions with cumulative balances and simulated recurring occurrences", async () => {
+    const { app } = await makeTestApp();
+
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Timeline Debit",
+        cardType: "debit",
+        initialBalanceRon: 1000,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    // Transactions across Sep, Oct, Nov, and Dec 2026
+    await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-09-25",
+        description: "September Coffee",
+        categoryId: "cat_dining",
+        cardId,
+        originalAmount: 50,
+        originalCurrency: "RON",
+      }),
+    });
+    await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-10-10",
+        description: "October Bonus",
+        categoryId: "cat_salary",
+        cardId,
+        originalAmount: 500,
+        originalCurrency: "RON",
+      }),
+    });
+    await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-12",
+        description: "November Groceries",
+        categoryId: "cat_groceries",
+        cardId,
+        originalAmount: 200,
+        originalCurrency: "RON",
+      }),
+    });
+    await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-12-03",
+        description: "December Gift",
+        categoryId: "cat_shopping",
+        cardId,
+        originalAmount: 100,
+        originalCurrency: "RON",
+      }),
+    });
+
+    // Monthly recurring subscription starting in Nov 2026 -> simulated occurrence generated up to toMonth (2026-12)
+    const recRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        name: "Streaming Plan",
+        expenseType: "subscription",
+        amount: 60,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 15,
+        startDate: "2026-11-01",
+        defaultCardId: cardId,
+      }),
+    });
+    expect(recRes.status).toBe(200);
+
+    const rangeRes = await req(app, "/api/transactions?fromMonth=2026-10&toMonth=2026-12");
+    expect(rangeRes.status).toBe(200);
+    const items = rangeRes.data as Array<{
+      date: string;
+      description: string;
+      balance_after_ron: number;
+      is_planned?: number;
+    }>;
+
+    // Sorted descending by date and excludes September and anything outside [2026-10, 2026-12]
+    expect(items.map((t) => `${t.date}:${t.description}`)).toEqual([
+      "2026-12-15:Streaming Plan",
+      "2026-12-03:December Gift",
+      "2026-11-15:Streaming Plan",
+      "2026-11-12:November Groceries",
+      "2026-10-10:October Bonus",
+    ]);
+
+    // Cumulative balances start from -50 prior to October (September Coffee):
+    // Oct 10 +500 => 450
+    // Nov 12 -200 => 250
+    // Nov 15 -60 (simulated) => 190
+    // Dec 03 -100 => 90
+    // Dec 15 -60 (simulated) => 30
+    expect(items.map((t) => t.balance_after_ron)).toEqual([30, 90, 190, 250, 450]);
+    expect(items[0].is_planned).toBe(1);
+    expect(items[2].is_planned).toBe(1);
+  });
 });
