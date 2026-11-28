@@ -3,6 +3,7 @@ import {
   ArrowLeftRight,
   Banknote,
   BarChart3,
+  Coins,
   CreditCard,
   Landmark,
   Receipt,
@@ -13,6 +14,7 @@ import { api } from "./api";
 import { BankReconciliationTab } from "./components/BankReconciliationTab";
 import { BudgetsSettingsTab } from "./components/BudgetsSettingsTab";
 import { CardsTab } from "./components/CardsTab";
+import { ExchangeRatesTab } from "./components/ExchangeRatesTab";
 import { LoansTab } from "./components/LoansTab";
 import { OverviewTab } from "./components/OverviewTab";
 import { ReceiptsTab } from "./components/ReceiptsTab";
@@ -116,6 +118,7 @@ export function App() {
     { id: "loans", label: "Loans", icon: Banknote, badge: activeLoansCount || undefined },
     { id: "bank", label: "Bank Matching", icon: Landmark, badge: unmatchedBankCount },
     { id: "receipts", label: "Receipts & Items", icon: Receipt },
+    { id: "rates", label: "Exchange Rates", icon: Coins },
     { id: "settings", label: "Budgets & AI", icon: Settings },
   ];
 
@@ -280,10 +283,12 @@ export function App() {
             onChanged={refreshAll}
           />
         )}
+        {tab === "rates" && (
+          <ExchangeRatesTab fxRates={fxRates} onChanged={refreshAll} />
+        )}
         {tab === "settings" && (
           <BudgetsSettingsTab
             categories={categories}
-            fxRates={fxRates}
             settings={settings}
             onChanged={refreshAll}
           />

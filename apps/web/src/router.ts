@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 
-export type TabId = "overview" | "transactions" | "cards" | "loans" | "bank" | "receipts" | "settings";
+export type TabId =
+  | "overview"
+  | "transactions"
+  | "cards"
+  | "loans"
+  | "bank"
+  | "receipts"
+  | "rates"
+  | "settings";
 export type TxTypeFilter = "all" | "income" | "expense";
 export type TxStatusFilter = "all" | "matched" | "unmatched";
 export type BankStatusFilter = "unmatched" | "matched" | "all";
@@ -25,6 +33,7 @@ export const TAB_TITLES: Record<TabId, string> = {
   loans: "Loans",
   bank: "Bank Matching",
   receipts: "Receipts & Items",
+  rates: "Exchange Rates",
   settings: "Budgets & AI",
 };
 
@@ -96,6 +105,8 @@ export function parseRoute(
       const decoded = safeDecodeSegment(segments[1]);
       receiptId = decoded.trim().length > 0 ? decoded : null;
     }
+  } else if (segments.length === 1 && segments[0] === "rates") {
+    tab = "rates";
   } else if (segments.length === 1 && segments[0] === "settings") {
     tab = "settings";
   }
@@ -147,6 +158,8 @@ export function buildRouteUrl(route: AppRoute, defaultMonth = getDefaultMonth())
     pathname = route.receiptId
       ? `/receipts/${encodeURIComponent(route.receiptId)}`
       : "/receipts";
+  } else if (route.tab === "rates") {
+    pathname = "/rates";
   } else if (route.tab === "settings") {
     pathname = "/settings";
   }

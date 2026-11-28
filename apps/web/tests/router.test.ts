@@ -45,6 +45,9 @@ describe("URL router helpers", () => {
     expect(parseRoute("/receipts", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("receipts", DEFAULT_MONTH)
     );
+    expect(parseRoute("/rates", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("rates", DEFAULT_MONTH)
+    );
     expect(parseRoute("/settings", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("settings", DEFAULT_MONTH)
     );
@@ -132,6 +135,9 @@ describe("URL router helpers", () => {
     expect(buildRouteUrl(createDefaultRoute("receipts", DEFAULT_MONTH), DEFAULT_MONTH)).toBe(
       "/receipts"
     );
+    expect(buildRouteUrl(createDefaultRoute("rates", DEFAULT_MONTH), DEFAULT_MONTH)).toBe(
+      "/rates"
+    );
     expect(buildRouteUrl(createDefaultRoute("settings", DEFAULT_MONTH), DEFAULT_MONTH)).toBe(
       "/settings"
     );
@@ -174,6 +180,8 @@ describe("URL router helpers", () => {
       "/bank?month=2026-05&status=all",
       "/receipts",
       "/receipts/rcp_abc_123?month=2026-04",
+      "/rates",
+      "/rates?month=2026-01",
       "/settings?month=2026-01",
     ];
 
