@@ -4,6 +4,7 @@ import {
   getMonthsDescending,
   groupTransactionsByMonth,
   mergeTimelineRanges,
+  shouldShowFloatingAddButton,
 } from "../src/components/TransactionsTab";
 import type { Transaction } from "../src/types";
 
@@ -138,5 +139,17 @@ describe("TransactionsTab timeline helpers", () => {
       toMonth: "2026-12",
       expandedDirection: "prev",
     });
+  });
+
+  test("shouldShowFloatingAddButton triggers once inline button scrolls past sticky header", () => {
+    expect(shouldShowFloatingAddButton(180, 108)).toBe(false);
+    expect(shouldShowFloatingAddButton(108, 108)).toBe(true);
+    expect(shouldShowFloatingAddButton(60, 108)).toBe(true);
+    expect(shouldShowFloatingAddButton(-10, 108)).toBe(true);
+
+    expect(shouldShowFloatingAddButton(10, 0)).toBe(false);
+    expect(shouldShowFloatingAddButton(0, 0)).toBe(true);
+    expect(shouldShowFloatingAddButton(10, -20)).toBe(false);
+    expect(shouldShowFloatingAddButton(-1, -20)).toBe(true);
   });
 });

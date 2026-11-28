@@ -99,6 +99,14 @@ export function groupTransactionsByMonth(
   return monthsDescending.map((m) => byMonth.get(m)!);
 }
 
+/** Returns true when the inline Add Transaction button has scrolled up past the sticky header (or viewport top). */
+export function shouldShowFloatingAddButton(
+  buttonBottom: number,
+  stickyHeaderBottom: number
+): boolean {
+  return buttonBottom <= Math.max(0, stickyHeaderBottom);
+}
+
 export function TransactionsTab({
   month,
   transactions,
@@ -148,6 +156,8 @@ export function TransactionsTab({
   onChanged: () => void | Promise<void>;
 }) {
   const [addingTx, setAddingTx] = useState(false);
+  const [showFloatingAdd, setShowFloatingAdd] = useState(false);
+  const addButtonRef = useRef<HTMLButtonElement | null>(null);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [delayTx, setDelayTx] = useState<Transaction | null>(null);
   const [payTx, setPayTx] = useState<Transaction | null>(null);
@@ -167,6 +177,26 @@ export function TransactionsTab({
 
   loadedRangeRef.current = { fromMonth, toMonth };
   transactionsRef.current = transactions;
+
+  useEffect(() => {
+    function updateFloatingAddVisibility() {
+      const buttonEl = addButtonRef.current;
+      if (!buttonEl) return;
+      const headerEl = document.querySelector("header");
+      const stickyHeaderBottom = headerEl ? headerEl.getBoundingClientRect().bottom : 0;
+      setShowFloatingAdd(
+        shouldShowFloatingAddButton(buttonEl.getBoundingClientRect().bottom, stickyHeaderBottom)
+      );
+    }
+
+    updateFloatingAddVisibility();
+    window.addEventListener("scroll", updateFloatingAddVisibility, { passive: true });
+    window.addEventListener("resize", updateFloatingAddVisibility);
+    return () => {
+      window.removeEventListener("scroll", updateFloatingAddVisibility);
+      window.removeEventListener("resize", updateFloatingAddVisibility);
+    };
+  }, []);
 
   useEffect(() => {
     if (prevMonthRef.current === month) return;
@@ -336,6 +366,7 @@ export function TransactionsTab({
             </select>
 
             <button
+              ref={addButtonRef}
               type="button"
               onClick={() => setAddingTx(true)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 transition"
@@ -819,6 +850,22 @@ export function TransactionsTab({
           </button>
         </div>
       </div>
+
+      <button
+        type="button"
+        onClick={() => setAddingTx(true)}
+        aria-label="Add Transaction"
+        title="Add Transaction"
+        aria-hidden={!showFloatingAdd}
+        tabIndex={showFloatingAdd ? 0 : -1}
+        className={`fixed bottom-6 right-6 z-40 inline-flex h-12 w-12 items-center justify-center rounded-full bg-indigo-600 text-white shadow-lg shadow-indigo-600/25 dark:shadow-indigo-950/60 hover:bg-indigo-500 active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 dark:focus-visible:outline-indigo-400 transition-all duration-200 ${
+          showFloatingAdd
+            ? "opacity-100 translate-y-0 scale-100"
+            : "opacity-0 translate-y-2 scale-95 pointer-events-none"
+        }`}
+      >
+        <Plus className="h-6 w-6" />
+      </button>
 
       {addingTx && (
         <TransactionModal
