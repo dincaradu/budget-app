@@ -1,0 +1,178 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  ArrowLeftRight,
+  BarChart3,
+  Landmark,
+  Receipt,
+  Settings,
+  Wallet,
+} from "lucide-react";
+import { api } from "./api";
+import { BankReconciliationTab } from "./components/BankReconciliationTab";
+import { BudgetsSettingsTab } from "./components/BudgetsSettingsTab";
+import { OverviewTab } from "./components/OverviewTab";
+import { ReceiptsTab } from "./components/ReceiptsTab";
+import { ThemeSelector } from "./components/ThemeSelector";
+import { TransactionsTab } from "./components/TransactionsTab";
+import { useTheme } from "./theme";
+import type {
+  BankEntry,
+  Category,
+  FxRate,
+  OverviewReport,
+  Receipt as ReceiptType,
+  SettingsStatus,
+  Transaction,
+} from "./types";
+
+type TabId = "overview" | "transactions" | "bank" | "receipts" | "settings";
+
+export function App() {
+  const { theme, setTheme } = useTheme();
+  const [tab, setTab] = useState<TabId>("overview");
+  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+
+  const [report, setReport] = useState<OverviewReport | null>(null);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [fxRates, setFxRates] = useState<FxRate[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [allUnmatchedTx, setAllUnmatchedTx] = useState<Transaction[]>([]);
+  const [bankEntries, setBankEntries] = useState<BankEntry[]>([]);
+  const [receipts, setReceipts] = useState<ReceiptType[]>([]);
+  const [settings, setSettings] = useState<SettingsStatus | null>(null);
+
+  const refreshAll = useCallback(async () => {
+    const [ov, cats, rates, txs, unmatchedTxs, bank, rcps, st] = await Promise.all([
+      api.getOverview(month),
+      api.getCategories(),
+      api.getFxRates(),
+      api.getTransactions({ month }),
+      api.getTransactions({ status: "unmatched" }),
+      api.getBankEntries("all"),
+      api.getReceipts(),
+      api.getSettings(),
+    ]);
+    setReport(ov);
+    setCategories(cats);
+    setFxRates(rates);
+    setTransactions(txs);
+    setAllUnmatchedTx(unmatchedTxs);
+    setBankEntries(bank);
+    setReceipts(rcps);
+    setSettings(st);
+  }, [month]);
+
+  useEffect(() => {
+    refreshAll();
+  }, [refreshAll]);
+
+  const unmatchedBankCount = bankEntries.filter((b) => b.status === "unmatched").length;
+
+  const navItems: Array<{ id: TabId; label: string; icon: typeof BarChart3; badge?: number }> = [
+    { id: "overview", label: "Charts & Reports", icon: BarChart3 },
+    { id: "transactions", label: "Income & Expenses", icon: ArrowLeftRight },
+    { id: "bank", label: "Bank Matching", icon: Landmark, badge: unmatchedBankCount },
+    { id: "receipts", label: "Receipts & Items", icon: Receipt },
+    { id: "settings", label: "Budgets & AI", icon: Settings },
+  ];
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      {/* Header */}
+      <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs">
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
+              <Wallet className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold text-slate-900 dark:text-slate-100 leading-tight">Budget RON</h1>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Multi-currency tracking · Bank reconciliation · AI receipt items
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Month
+              <input
+                type="month"
+                value={month}
+                onChange={(e) => setMonth(e.target.value)}
+                className="ml-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100"
+              />
+            </label>
+            <ThemeSelector theme={theme} onChange={setTheme} />
+          </div>
+        </div>
+
+        {/* Navigation Tabs */}
+        <div className="mx-auto max-w-7xl px-4 sm:px-6 flex gap-1 overflow-x-auto">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-xs font-semibold whitespace-nowrap transition ${
+                  active
+                    ? "border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-400"
+                    : "border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                {item.label}
+                {item.badge ? (
+                  <span className="rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300">
+                    {item.badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="mx-auto max-w-7xl px-4 sm:px-6 py-6">
+        {tab === "overview" && (
+          <OverviewTab report={report} onNavigate={(next) => setTab(next)} />
+        )}
+        {tab === "transactions" && (
+          <TransactionsTab
+            month={month}
+            transactions={transactions}
+            categories={categories}
+            fxRates={fxRates}
+            onChanged={refreshAll}
+          />
+        )}
+        {tab === "bank" && (
+          <BankReconciliationTab
+            entries={bankEntries}
+            unmatchedTransactions={allUnmatchedTx}
+            categories={categories}
+            onChanged={refreshAll}
+          />
+        )}
+        {tab === "receipts" && (
+          <ReceiptsTab
+            receipts={receipts}
+            categories={categories}
+            onChanged={refreshAll}
+          />
+        )}
+        {tab === "settings" && (
+          <BudgetsSettingsTab
+            categories={categories}
+            fxRates={fxRates}
+            settings={settings}
+            onChanged={refreshAll}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
