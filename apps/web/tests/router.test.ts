@@ -31,6 +31,12 @@ describe("URL router helpers", () => {
     expect(parseRoute("/overview/", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("overview", DEFAULT_MONTH)
     );
+    expect(parseRoute("/timeline", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("transactions", DEFAULT_MONTH)
+    );
+    expect(parseRoute("/timeline/", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("transactions", DEFAULT_MONTH)
+    );
     expect(parseRoute("/transactions/", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("transactions", DEFAULT_MONTH)
     );
@@ -59,6 +65,7 @@ describe("URL router helpers", () => {
     expect(parseRoute("/settings", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("settings", DEFAULT_MONTH)
     );
+    expect(TAB_TITLES.transactions).toBe("Timeline");
     expect(TAB_TITLES.settings).toBe("Settings");
   });
 
@@ -97,7 +104,7 @@ describe("URL router helpers", () => {
   test("parses query params, validates values, and isolates cross-tab params", () => {
     expect(
       parseRoute(
-        "/transactions",
+        "/timeline",
         "?month=2026-08&type=expense&status=unmatched&card=card_ing&q=coffee%20shop",
         DEFAULT_MONTH
       )
@@ -117,7 +124,7 @@ describe("URL router helpers", () => {
     // Invalid values fall back to defaults
     expect(
       parseRoute(
-        "/transactions",
+        "/timeline",
         "?month=invalid&type=bogus&status=unknown",
         DEFAULT_MONTH
       )
@@ -140,7 +147,7 @@ describe("URL router helpers", () => {
     expect(buildRouteUrl(createDefaultRoute("cards", DEFAULT_MONTH), DEFAULT_MONTH)).toBe("/cards");
     expect(
       buildRouteUrl(createDefaultRoute("transactions", DEFAULT_MONTH), DEFAULT_MONTH)
-    ).toBe("/transactions");
+    ).toBe("/timeline");
     expect(buildRouteUrl(createDefaultRoute("bank", DEFAULT_MONTH), DEFAULT_MONTH)).toBe("/bank");
     expect(buildRouteUrl(createDefaultRoute("receipts", DEFAULT_MONTH), DEFAULT_MONTH)).toBe(
       "/receipts"
@@ -163,7 +170,7 @@ describe("URL router helpers", () => {
         },
         DEFAULT_MONTH
       )
-    ).toBe("/transactions?month=2026-09&type=income&status=matched&card=card_123&q=mega+");
+    ).toBe("/timeline?month=2026-09&type=income&status=matched&card=card_123&q=mega+");
 
     expect(
       buildRouteUrl(
@@ -186,8 +193,8 @@ describe("URL router helpers", () => {
       "/loans/loan_abc_123?month=2026-04",
       "/recurring",
       "/recurring/rec_abc_123?month=2026-04",
-      "/transactions",
-      "/transactions?month=2026-05&type=expense&status=unmatched&card=card_1&q=mega+image",
+      "/timeline",
+      "/timeline?month=2026-05&type=expense&status=unmatched&card=card_1&q=mega+image",
       "/bank",
       "/bank?month=2026-05&status=all",
       "/receipts",

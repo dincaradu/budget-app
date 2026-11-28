@@ -146,7 +146,7 @@ export function App() {
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof BarChart3; badge?: number }> = [
     { id: "overview", label: "Charts & Reports", icon: BarChart3 },
-    { id: "transactions", label: "Income & Expenses", icon: ArrowLeftRight },
+    { id: "transactions", label: "Timeline", icon: ArrowLeftRight },
     { id: "recurring", label: "Recurring", icon: Repeat, badge: activeRecurringCount || undefined },
     { id: "cards", label: "Cards & Wallet", icon: CreditCard, badge: cards.length || undefined },
     { id: "loans", label: "Loans", icon: Banknote, badge: activeLoansCount || undefined },

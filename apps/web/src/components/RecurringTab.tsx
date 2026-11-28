@@ -831,7 +831,7 @@ export function RecurringTab({
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
             Add salary, freelance retainers, rent, subscriptions, HOA fees, utilities, or taxes.
-            They will be simulated month-by-month in Income &amp; Expenses until confirmed.
+            They will be simulated month-by-month in Timeline until confirmed.
           </p>
           {recurringExpenses.length === 0 && (
             <div className="flex flex-wrap items-center justify-center gap-2">
