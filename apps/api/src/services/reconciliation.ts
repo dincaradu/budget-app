@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { DbClient } from "../db";
 import { getRateToRon, round2, round4 } from "./currency";
 
 export interface BankEntryRecord {
@@ -70,23 +70,32 @@ function tokenOverlapScore(a: string, b: string): number {
 }
 
 /** Suggests manual or receipt transactions that likely correspond to an unmatched bank entry. */
-export function findMatchSuggestions(
-  db: Database,
+export async function findMatchSuggestions(
+  db: DbClient,
   entry: BankEntryRecord,
   limit = 5
-): MatchSuggestion[] {
+): Promise<MatchSuggestion[]> {
   const targetType = entry.direction === "debit" ? "expense" : "income";
 
-  const candidates = db
-    .query<TransactionCandidateRow, [string]>(
-      `SELECT id, type, date, description, merchant, category_id, card_id,
-              original_amount, original_currency, amount_ron, exchange_rate,
-              commission_ron, total_ron, source, reconciliation_status
-       FROM transactions
-       WHERE type = ? AND reconciliation_status = 'unmatched'
-       ORDER BY date DESC`
-    )
-    .all(targetType);
+  const candidates = await db.queryAll<TransactionCandidateRow>(
+    `SELECT id, type, date, description, merchant, category_id, card_id,
+            original_amount, original_currency, amount_ron, exchange_rate,
+            commission_ron, total_ron, source, reconciliation_status
+     FROM transactions
+     WHERE type = $1 AND reconciliation_status = 'unmatched'
+     ORDER BY date DESC`,
+    [targetType]
+  );
+
+  const rateCache = new Map<string, number>();
+  const getCachedRate = async (currency: string): Promise<number> => {
+    const key = currency.trim().toUpperCase() || "RON";
+    const cached = rateCache.get(key);
+    if (cached !== undefined) return cached;
+    const rate = await getRateToRon(db, key);
+    rateCache.set(key, rate);
+    return rate;
+  };
 
   const scored: MatchSuggestion[] = [];
 
@@ -111,7 +120,7 @@ export function findMatchSuggestions(
       score += 4;
     }
 
-    const referenceRate = getRateToRon(db, tx.original_currency);
+    const referenceRate = await getCachedRate(tx.original_currency);
     const impliedExchangeRate =
       tx.original_amount > 0 ? round4(entry.settled_ron / tx.original_amount) : 1;
     const expectedRonAtRef = round2(tx.original_amount * referenceRate);

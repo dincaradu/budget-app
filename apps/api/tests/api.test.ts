@@ -1,14 +1,24 @@
-import { describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import { SQL } from "bun";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
-import { createDatabase } from "../src/db";
+import { createDatabase, type DbClient } from "../src/db";
 import { extractForeignCurrencyHint, parseCsvText, parseFlexibleNumber } from "../src/services/csv";
 
-function makeTestApp() {
-  const db = createDatabase(":memory:");
+const openDbs: DbClient[] = [];
+
+afterEach(async () => {
+  while (openDbs.length > 0) {
+    const db = openDbs.pop();
+    if (db) await db.close();
+  }
+});
+
+async function makeTestApp() {
+  const db = await createDatabase("sqlite://:memory:");
+  openDbs.push(db);
   const uploadsDir = mkdtempSync(join(tmpdir(), "budget-test-uploads-"));
   const app = createApp(db, { uploadsDir });
   return { db, app, uploadsDir };
@@ -53,7 +63,7 @@ describe("CSV & FX parsing helpers", () => {
 
 describe("Budget API end-to-end flows", () => {
   test("creates multi-currency expense, imports bank statement, suggests match, and reconciles with commission", async () => {
-    const { app } = makeTestApp();
+    const { app } = await makeTestApp();
 
     // 1. Create manual income in RON and manual expense in EUR
     const incomeRes = await req(app, "/api/transactions", {
@@ -149,7 +159,7 @@ describe("Budget API end-to-end flows", () => {
   });
 
   test("uploads receipt, saves line items, and adds total to budget", async () => {
-    const { app } = makeTestApp();
+    const { app } = await makeTestApp();
 
     const form = new FormData();
     const fakePng = new File([new Uint8Array([137, 80, 78, 71])], "receipt.png", {
@@ -196,7 +206,7 @@ describe("Budget API end-to-end flows", () => {
   });
 
   test("edits an existing salary transaction and updates overview totals", async () => {
-    const { app } = makeTestApp();
+    const { app } = await makeTestApp();
 
     const createRes = await req(app, "/api/transactions", {
       method: "POST",
@@ -242,7 +252,7 @@ describe("Budget API end-to-end flows", () => {
   });
 
   test("preserves reconciled FX rate on metadata edit, supports currency/type changes, and validates errors", async () => {
-    const { app } = makeTestApp();
+    const { app } = await makeTestApp();
 
     // 1. Create EUR expense and reconcile with custom bank settled amount/rate
     const eurTx = await req(app, "/api/transactions", {
@@ -349,7 +359,7 @@ describe("Budget API end-to-end flows", () => {
   });
 
   test("computes cumulative balance_after_ron across months, filters, edits, and deletes", async () => {
-    const { app } = makeTestApp();
+    const { app } = await makeTestApp();
 
     // 1. October income with commission: net total_ron = 1000 - 10 = 990
     const octIncome = await req(app, "/api/transactions", {
@@ -473,7 +483,7 @@ describe("Budget API end-to-end flows", () => {
   });
 
   test("declares debit/credit cards, assigns transactions, and computes live card balances", async () => {
-    const { app } = makeTestApp();
+    const { app } = await makeTestApp();
 
     // Create debit and credit cards
     const debitRes = await req(app, "/api/cards", {
@@ -589,7 +599,7 @@ describe("Budget API end-to-end flows", () => {
   });
 
   test("transfers money between cards without distorting income/expense reports and preserves surviving card balance on delete", async () => {
-    const { app } = makeTestApp();
+    const { app } = await makeTestApp();
 
     const cardA = (
       await req(app, "/api/cards", {
@@ -703,7 +713,7 @@ describe("Budget API end-to-end flows", () => {
   });
 
   test("uploads bank statement file with card association, saves raw bytes for download, propagates card to transactions, and cleans up on delete", async () => {
-    const { app, uploadsDir } = makeTestApp();
+    const { app, uploadsDir } = await makeTestApp();
     const statementsDir = join(uploadsDir, "statements");
 
     const card = (
@@ -828,11 +838,12 @@ describe("Budget API end-to-end flows", () => {
     expect(unmatchedManual.bank_entry_id).toBeNull();
   });
 
-  test("migrates an older database missing cards tables and new columns cleanly", () => {
+  test("migrates an older database missing cards tables and new columns cleanly", async () => {
     const dir = mkdtempSync(join(tmpdir(), "budget-migrate-"));
     const dbPath = join(dir, "legacy.db");
-    const legacy = new Database(dbPath, { create: true });
-    legacy.exec(`
+    const dbUrl = `sqlite://${dbPath}`;
+    const legacy = new SQL(dbUrl);
+    await legacy.unsafe(`
       CREATE TABLE categories (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -840,14 +851,18 @@ describe("Budget API end-to-end flows", () => {
         color TEXT NOT NULL,
         monthly_limit_ron REAL NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
-      );
+      )
+    `);
+    await legacy.unsafe(`
       CREATE TABLE bank_imports (
         id TEXT PRIMARY KEY,
         filename TEXT NOT NULL,
         bank_name TEXT NOT NULL DEFAULT 'Custom CSV',
         row_count INTEGER NOT NULL DEFAULT 0,
         imported_at TEXT NOT NULL
-      );
+      )
+    `);
+    await legacy.unsafe(`
       CREATE TABLE transactions (
         id TEXT PRIMARY KEY,
         type TEXT NOT NULL,
@@ -868,23 +883,23 @@ describe("Budget API end-to-end flows", () => {
         notes TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
-      );
+      )
     `);
-    legacy.close();
+    await legacy.close();
 
-    const migrated = createDatabase(dbPath);
-    const txCols = migrated
-      .query<{ name: string }, []>("PRAGMA table_info(transactions)")
-      .all()
-      .map((c) => c.name);
-    const impCols = migrated
-      .query<{ name: string }, []>("PRAGMA table_info(bank_imports)")
-      .all()
-      .map((c) => c.name);
-    const tables = migrated
-      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='table'")
-      .all()
-      .map((t) => t.name);
+    const migrated = await createDatabase(dbUrl);
+    openDbs.push(migrated);
+    const txCols = (await migrated.queryAll<{ name: string }>("PRAGMA table_info(transactions)")).map(
+      (c) => c.name
+    );
+    const impCols = (await migrated.queryAll<{ name: string }>("PRAGMA table_info(bank_imports)")).map(
+      (c) => c.name
+    );
+    const tables = (
+      await migrated.queryAll<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+      )
+    ).map((t) => t.name);
 
     expect(txCols).toContain("card_id");
     expect(impCols).toContain("card_id");
@@ -893,6 +908,5 @@ describe("Budget API end-to-end flows", () => {
     expect(impCols).toContain("file_size");
     expect(tables).toContain("cards");
     expect(tables).toContain("card_transfers");
-    migrated.close();
   });
 });

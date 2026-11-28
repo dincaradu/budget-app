@@ -1,6 +1,6 @@
 # Budget
 
-Full-stack personal budgeting web app built with **Bun + Elysia + SQLite** on the backend and **React + Vite + Tailwind CSS** on the frontend.
+Full-stack personal budgeting web app built with **Bun + Elysia + PostgreSQL (`Bun.SQL`)** on the backend and **React + Vite + Tailwind CSS** on the frontend.
 
 ## Features
 - **Income & Expense Tracking (RON base)**: Log income and expenses in `RON`, `EUR`, `USD`, `GBP`, `CHF`, etc. with automatic RON conversion and commission tracking.
@@ -14,12 +14,17 @@ Full-stack personal budgeting web app built with **Bun + Elysia + SQLite** on th
    ```bash
    bun install
    ```
-2. Optional: copy `.env.example` to `.env` and add `GEMINI_API_KEY` or `OPENAI_API_KEY` for AI receipt parsing (you can also configure keys in the **Budgets & AI** tab).
-3. Run both API (`:3001`) and Web UI (`:5173`):
+2. Optional: copy `.env.example` to `.env` to customize `DATABASE_URL` or add `GEMINI_API_KEY` / `OPENAI_API_KEY` for AI receipt parsing (you can also configure keys in the **Budgets & AI** tab). By default, the API connects to `postgres://budget:budget@localhost:5432/budget`.
+3. Start the PostgreSQL Docker container:
+   ```bash
+   bun run db:start
+   ```
+   (Stop it anytime with `bun run db:stop`.)
+4. Run both API (`:3001`) and Web UI (`:5173`):
    ```bash
    bun run dev
    ```
-4. Run backend tests:
+5. Run backend & router tests:
    ```bash
    bun test
    ```

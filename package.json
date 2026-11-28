@@ -9,6 +9,8 @@
     "dev": "bun run scripts/dev.ts",
     "dev:api": "bun run --cwd apps/api dev",
     "dev:web": "bun run --cwd apps/web dev",
+    "db:start": "docker compose up -d",
+    "db:stop": "docker compose down",
     "build": "bun run --cwd apps/web build",
     "test": "bun test apps/api/tests apps/web/tests"
   }

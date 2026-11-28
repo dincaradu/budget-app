@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { DbClient } from "../db";
 
 export interface ParsedReceiptItem {
   name: string;
@@ -45,10 +45,11 @@ Schema:
   ]
 }`;
 
-function getSetting(db: Database, key: string): string {
-  const row = db
-    .query<{ value: string }, [string]>("SELECT value FROM settings WHERE key = ?")
-    .get(key);
+async function getSetting(db: DbClient, key: string): Promise<string> {
+  const row = await db.queryOne<{ value: string }>(
+    "SELECT value FROM settings WHERE key = $1",
+    [key]
+  );
   return row?.value?.trim() ?? "";
 }
 
@@ -104,21 +105,24 @@ function normalizeParsedPayload(
 
 /** Parses an uploaded receipt image using Gemini or OpenAI Vision if configured. */
 export async function parseReceiptWithAi(
-  db: Database,
+  db: DbClient,
   imageBytes: Uint8Array,
   mimeType: string
 ): Promise<ParsedReceiptResult> {
-  const geminiKey = process.env.GEMINI_API_KEY || getSetting(db, "gemini_api_key");
+  const geminiKey = process.env.GEMINI_API_KEY || (await getSetting(db, "gemini_api_key"));
   const geminiModel =
-    process.env.GEMINI_MODEL || getSetting(db, "gemini_model") || "gemini-2.5-flash";
+    process.env.GEMINI_MODEL || (await getSetting(db, "gemini_model")) || "gemini-2.5-flash";
 
-  const openaiKey = process.env.OPENAI_API_KEY || getSetting(db, "openai_api_key");
+  const openaiKey = process.env.OPENAI_API_KEY || (await getSetting(db, "openai_api_key"));
   const openaiBaseUrl =
-    process.env.OPENAI_BASE_URL || getSetting(db, "openai_base_url") || "https://api.openai.com/v1";
+    process.env.OPENAI_BASE_URL ||
+    (await getSetting(db, "openai_base_url")) ||
+    "https://api.openai.com/v1";
   const openaiModel =
-    process.env.OPENAI_MODEL || getSetting(db, "openai_model") || "gpt-4o-mini";
+    process.env.OPENAI_MODEL || (await getSetting(db, "openai_model")) || "gpt-4o-mini";
 
-  const preferred = getSetting(db, "ai_provider") || (geminiKey ? "gemini" : openaiKey ? "openai" : "");
+  const preferred =
+    (await getSetting(db, "ai_provider")) || (geminiKey ? "gemini" : openaiKey ? "openai" : "");
   const base64 = Buffer.from(imageBytes).toString("base64");
   const today = new Date().toISOString().slice(0, 10);
 

@@ -1,6 +1,16 @@
-import { Database } from "bun:sqlite";
+import { SQL } from "bun";
 import { mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname } from "node:path";
+
+export const DEFAULT_DATABASE_URL = "postgres://budget:budget@localhost:5432/budget";
+
+export interface DbClient {
+  readonly dialect: "postgres" | "sqlite";
+  queryAll<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+  queryOne<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | null>;
+  execute(sql: string, params?: unknown[]): Promise<void>;
+  close(): Promise<void>;
+}
 
 export interface CategoryRow {
   id: string;
@@ -65,88 +75,115 @@ export const DEFAULT_FX_RATES: Record<string, number> = {
 };
 
 /** Adds a column to an existing SQLite table if it does not already exist. */
-function ensureColumn(db: Database, table: string, column: string, definition: string): void {
-  const columns = db
-    .query<{ name: string }, []>(`PRAGMA table_info(${table})`)
-    .all()
-    .map((c) => c.name);
+async function ensureSqliteColumn(
+  db: DbClient,
+  table: string,
+  column: string,
+  definition: string
+): Promise<void> {
+  const columns = (await db.queryAll<{ name: string }>(`PRAGMA table_info(${table})`)).map(
+    (c) => c.name
+  );
   if (!columns.includes(column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+    await db.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 }
 
-/** Opens and initializes the SQLite database with schema and default seed data. */
-export function createDatabase(dbPath?: string): Database {
-  const resolvedPath =
-    dbPath ?? process.env.BUDGET_DB_PATH ?? resolve(import.meta.dir, "../data/budget.db");
+/** Opens and initializes the database (PostgreSQL by default, or SQLite for tests) with schema and default seed data. */
+export async function createDatabase(connectionUrl?: string): Promise<DbClient> {
+  const url = connectionUrl ?? process.env.DATABASE_URL ?? DEFAULT_DATABASE_URL;
+  const dialect: "postgres" | "sqlite" =
+    url.startsWith("sqlite:") || url === ":memory:" ? "sqlite" : "postgres";
+  const resolvedUrl = url === ":memory:" ? "sqlite://:memory:" : url;
 
-  if (resolvedPath !== ":memory:") {
-    mkdirSync(dirname(resolvedPath), { recursive: true });
+  if (dialect === "sqlite" && resolvedUrl.startsWith("sqlite://") && resolvedUrl !== "sqlite://:memory:") {
+    const filePath = resolvedUrl.slice("sqlite://".length);
+    if (filePath) {
+      mkdirSync(dirname(filePath), { recursive: true });
+    }
   }
 
-  const db = new Database(resolvedPath, { create: true });
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec("PRAGMA foreign_keys = ON;");
+  const sql = new SQL(resolvedUrl);
 
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS categories (
+  const db: DbClient = {
+    dialect,
+    async queryAll<T = Record<string, unknown>>(query: string, params: unknown[] = []): Promise<T[]> {
+      const rows = await sql.unsafe(query, params);
+      return Array.from(rows) as T[];
+    },
+    async queryOne<T = Record<string, unknown>>(
+      query: string,
+      params: unknown[] = []
+    ): Promise<T | null> {
+      const rows = await sql.unsafe(query, params);
+      return (rows[0] as T | undefined) ?? null;
+    },
+    async execute(query: string, params: unknown[] = []): Promise<void> {
+      await sql.unsafe(query, params);
+    },
+    async close(): Promise<void> {
+      await sql.close();
+    },
+  };
+
+  if (dialect === "sqlite") {
+    await db.execute("PRAGMA foreign_keys = ON;");
+  }
+
+  const tableStatements = [
+    `CREATE TABLE IF NOT EXISTS categories (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
       color TEXT NOT NULL,
-      monthly_limit_ron REAL NOT NULL DEFAULT 0,
+      monthly_limit_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS fx_rates (
+    )`,
+    `CREATE TABLE IF NOT EXISTS fx_rates (
       currency TEXT PRIMARY KEY,
-      rate_to_ron REAL NOT NULL,
+      rate_to_ron DOUBLE PRECISION NOT NULL,
       updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS settings (
+    )`,
+    `CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS cards (
+    )`,
+    `CREATE TABLE IF NOT EXISTS cards (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       card_type TEXT NOT NULL CHECK (card_type IN ('debit', 'credit')),
       bank_name TEXT NOT NULL DEFAULT '',
       last4 TEXT NOT NULL DEFAULT '',
       currency TEXT NOT NULL DEFAULT 'RON',
-      initial_balance_ron REAL NOT NULL DEFAULT 0,
-      credit_limit_ron REAL,
+      initial_balance_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
+      credit_limit_ron DOUBLE PRECISION,
       color TEXT NOT NULL DEFAULT '#6366f1',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS card_transfers (
+    )`,
+    `CREATE TABLE IF NOT EXISTS card_transfers (
       id TEXT PRIMARY KEY,
       from_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
       to_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
       from_card_name TEXT NOT NULL DEFAULT '',
       to_card_name TEXT NOT NULL DEFAULT '',
       date TEXT NOT NULL,
-      amount_ron REAL NOT NULL,
-      fee_ron REAL NOT NULL DEFAULT 0,
+      amount_ron DOUBLE PRECISION NOT NULL,
+      fee_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
       description TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS receipts (
+    )`,
+    `CREATE TABLE IF NOT EXISTS receipts (
       id TEXT PRIMARY KEY,
       merchant TEXT NOT NULL DEFAULT '',
       receipt_date TEXT NOT NULL,
       currency TEXT NOT NULL DEFAULT 'RON',
-      subtotal REAL,
-      tax REAL,
-      total REAL NOT NULL DEFAULT 0,
-      total_ron REAL NOT NULL DEFAULT 0,
+      subtotal DOUBLE PRECISION,
+      tax DOUBLE PRECISION,
+      total DOUBLE PRECISION NOT NULL DEFAULT 0,
+      total_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
       image_path TEXT NOT NULL,
       original_filename TEXT NOT NULL,
       mime_type TEXT NOT NULL,
@@ -155,19 +192,18 @@ export function createDatabase(dbPath?: string): Database {
       status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved')),
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS receipt_items (
+    )`,
+    `CREATE TABLE IF NOT EXISTS receipt_items (
       id TEXT PRIMARY KEY,
       receipt_id TEXT NOT NULL REFERENCES receipts(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
-      quantity REAL NOT NULL DEFAULT 1,
-      unit_price REAL NOT NULL DEFAULT 0,
-      total_price REAL NOT NULL DEFAULT 0,
-      category_tag TEXT NOT NULL DEFAULT ''
-    );
-
-    CREATE TABLE IF NOT EXISTS bank_imports (
+      quantity DOUBLE PRECISION NOT NULL DEFAULT 1,
+      unit_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+      total_price DOUBLE PRECISION NOT NULL DEFAULT 0,
+      category_tag TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 0
+    )`,
+    `CREATE TABLE IF NOT EXISTS bank_imports (
       id TEXT PRIMARY KEY,
       filename TEXT NOT NULL,
       bank_name TEXT NOT NULL DEFAULT 'Custom CSV',
@@ -177,27 +213,25 @@ export function createDatabase(dbPath?: string): Database {
       stored_filename TEXT NOT NULL DEFAULT '',
       mime_type TEXT NOT NULL DEFAULT 'text/csv',
       file_size INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE IF NOT EXISTS bank_entries (
+    )`,
+    `CREATE TABLE IF NOT EXISTS bank_entries (
       id TEXT PRIMARY KEY,
       import_id TEXT NOT NULL REFERENCES bank_imports(id) ON DELETE CASCADE,
       booking_date TEXT NOT NULL,
       description TEXT NOT NULL,
       direction TEXT NOT NULL CHECK (direction IN ('debit', 'credit')),
-      settled_ron REAL NOT NULL,
-      original_amount REAL,
+      settled_ron DOUBLE PRECISION NOT NULL,
+      original_amount DOUBLE PRECISION,
       original_currency TEXT NOT NULL DEFAULT 'RON',
-      fee_ron REAL NOT NULL DEFAULT 0,
+      fee_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
       is_fee_entry INTEGER NOT NULL DEFAULT 0,
       entry_hash TEXT NOT NULL UNIQUE,
       status TEXT NOT NULL DEFAULT 'unmatched' CHECK (status IN ('unmatched', 'matched', 'ignored')),
       matched_transaction_id TEXT,
       raw_json TEXT,
       created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS transactions (
+    )`,
+    `CREATE TABLE IF NOT EXISTS transactions (
       id TEXT PRIMARY KEY,
       type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
       date TEXT NOT NULL,
@@ -205,12 +239,12 @@ export function createDatabase(dbPath?: string): Database {
       merchant TEXT NOT NULL DEFAULT '',
       category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
       card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
-      original_amount REAL NOT NULL,
+      original_amount DOUBLE PRECISION NOT NULL,
       original_currency TEXT NOT NULL DEFAULT 'RON',
-      amount_ron REAL NOT NULL,
-      exchange_rate REAL NOT NULL DEFAULT 1,
-      commission_ron REAL NOT NULL DEFAULT 0,
-      total_ron REAL NOT NULL,
+      amount_ron DOUBLE PRECISION NOT NULL,
+      exchange_rate DOUBLE PRECISION NOT NULL DEFAULT 1,
+      commission_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
+      total_ron DOUBLE PRECISION NOT NULL,
       source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'receipt', 'bank_import')),
       reconciliation_status TEXT NOT NULL DEFAULT 'unmatched' CHECK (reconciliation_status IN ('unmatched', 'matched')),
       receipt_id TEXT REFERENCES receipts(id) ON DELETE SET NULL,
@@ -218,43 +252,78 @@ export function createDatabase(dbPath?: string): Database {
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    )`,
+  ];
+
+  for (const stmt of tableStatements) {
+    await db.execute(stmt);
+  }
+
+  if (dialect === "postgres") {
+    const alterStatements = [
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS card_id TEXT REFERENCES cards(id) ON DELETE SET NULL",
+      "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS card_id TEXT REFERENCES cards(id) ON DELETE SET NULL",
+      "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS stored_filename TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'text/csv'",
+      "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS file_size INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE receipt_items ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0",
+    ];
+    for (const stmt of alterStatements) {
+      await db.execute(stmt);
+    }
+  } else {
+    await ensureSqliteColumn(
+      db,
+      "transactions",
+      "card_id",
+      "TEXT REFERENCES cards(id) ON DELETE SET NULL"
     );
-  `);
+    await ensureSqliteColumn(
+      db,
+      "bank_imports",
+      "card_id",
+      "TEXT REFERENCES cards(id) ON DELETE SET NULL"
+    );
+    await ensureSqliteColumn(db, "bank_imports", "stored_filename", "TEXT NOT NULL DEFAULT ''");
+    await ensureSqliteColumn(db, "bank_imports", "mime_type", "TEXT NOT NULL DEFAULT 'text/csv'");
+    await ensureSqliteColumn(db, "bank_imports", "file_size", "INTEGER NOT NULL DEFAULT 0");
+    await ensureSqliteColumn(db, "receipt_items", "sort_order", "INTEGER NOT NULL DEFAULT 0");
+  }
 
-  ensureColumn(db, "transactions", "card_id", "TEXT REFERENCES cards(id) ON DELETE SET NULL");
-  ensureColumn(db, "bank_imports", "card_id", "TEXT REFERENCES cards(id) ON DELETE SET NULL");
-  ensureColumn(db, "bank_imports", "stored_filename", "TEXT NOT NULL DEFAULT ''");
-  ensureColumn(db, "bank_imports", "mime_type", "TEXT NOT NULL DEFAULT 'text/csv'");
-  ensureColumn(db, "bank_imports", "file_size", "INTEGER NOT NULL DEFAULT 0");
+  const indexStatements = [
+    "CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date)",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category_id)",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_card ON transactions(card_id)",
+    "CREATE INDEX IF NOT EXISTS idx_bank_imports_card ON bank_imports(card_id)",
+    "CREATE INDEX IF NOT EXISTS idx_bank_entries_date ON bank_entries(booking_date)",
+    "CREATE INDEX IF NOT EXISTS idx_bank_entries_status ON bank_entries(status)",
+    "CREATE INDEX IF NOT EXISTS idx_receipt_items_receipt ON receipt_items(receipt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_card_transfers_date ON card_transfers(date)",
+  ];
 
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date);
-    CREATE INDEX IF NOT EXISTS idx_transactions_category ON transactions(category_id);
-    CREATE INDEX IF NOT EXISTS idx_transactions_card ON transactions(card_id);
-    CREATE INDEX IF NOT EXISTS idx_bank_imports_card ON bank_imports(card_id);
-    CREATE INDEX IF NOT EXISTS idx_bank_entries_date ON bank_entries(booking_date);
-    CREATE INDEX IF NOT EXISTS idx_bank_entries_status ON bank_entries(status);
-    CREATE INDEX IF NOT EXISTS idx_receipt_items_receipt ON receipt_items(receipt_id);
-    CREATE INDEX IF NOT EXISTS idx_card_transfers_date ON card_transfers(date);
-  `);
+  for (const stmt of indexStatements) {
+    await db.execute(stmt);
+  }
 
   const now = new Date().toISOString();
 
-  const categoryCount = db.query<{ count: number }, []>("SELECT COUNT(*) as count FROM categories").get();
+  const categoryCount = await db.queryOne<{ count: number }>(
+    "SELECT CAST(COUNT(*) AS INTEGER) as count FROM categories"
+  );
   if (!categoryCount || categoryCount.count === 0) {
-    const insertCategory = db.prepare(
-      "INSERT INTO categories (id, name, type, color, monthly_limit_ron, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-    );
     for (const cat of DEFAULT_CATEGORIES) {
-      insertCategory.run(cat.id, cat.name, cat.type, cat.color, cat.monthly_limit_ron, now);
+      await db.execute(
+        "INSERT INTO categories (id, name, type, color, monthly_limit_ron, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        [cat.id, cat.name, cat.type, cat.color, cat.monthly_limit_ron, now]
+      );
     }
   }
 
-  const insertRate = db.prepare(
-    "INSERT OR IGNORE INTO fx_rates (currency, rate_to_ron, updated_at) VALUES (?, ?, ?)"
-  );
   for (const [currency, rate] of Object.entries(DEFAULT_FX_RATES)) {
-    insertRate.run(currency, rate, now);
+    await db.execute(
+      "INSERT INTO fx_rates (currency, rate_to_ron, updated_at) VALUES ($1, $2, $3) ON CONFLICT (currency) DO NOTHING",
+      [currency, rate, now]
+    );
   }
 
   return db;

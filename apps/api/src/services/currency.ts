@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { DbClient } from "../db";
 
 /** Rounds a numeric amount to 2 decimal places. */
 export function round2(value: number): number {
@@ -27,25 +27,24 @@ export function computeTotalRon(
 }
 
 /** Looks up the reference rate to RON for a currency code. */
-export function getRateToRon(db: Database, currency: string): number {
+export async function getRateToRon(db: DbClient, currency: string): Promise<number> {
   const code = currency.trim().toUpperCase() || "RON";
   if (code === "RON") return 1;
-  const row = db
-    .query<{ rate_to_ron: number }, [string]>(
-      "SELECT rate_to_ron FROM fx_rates WHERE currency = ?"
-    )
-    .get(code);
-  return row ? row.rate_to_ron : 1;
+  const row = await db.queryOne<{ rate_to_ron: number }>(
+    "SELECT rate_to_ron FROM fx_rates WHERE currency = $1",
+    [code]
+  );
+  return row ? Number(row.rate_to_ron) : 1;
 }
 
 /** Normalizes an amount in any supported currency to RON using provided or stored FX rate. */
-export function normalizeToRon(
-  db: Database,
+export async function normalizeToRon(
+  db: DbClient,
   originalAmount: number,
   originalCurrency: string,
   explicitAmountRon?: number,
   explicitRate?: number
-): { amountRon: number; exchangeRate: number } {
+): Promise<{ amountRon: number; exchangeRate: number }> {
   const code = originalCurrency.trim().toUpperCase() || "RON";
   const safeOriginal = Math.abs(originalAmount);
 
@@ -61,7 +60,8 @@ export function normalizeToRon(
     };
   }
 
-  const rate = explicitRate && explicitRate > 0 ? explicitRate : getRateToRon(db, code);
+  const rate =
+    explicitRate && explicitRate > 0 ? explicitRate : await getRateToRon(db, code);
   return {
     amountRon: round2(safeOriginal * rate),
     exchangeRate: round4(rate),
