@@ -9,17 +9,22 @@ import {
   X,
 } from "lucide-react";
 import { api, formatRon } from "../api";
+import type { BankStatusFilter } from "../router";
 import type { BankEntry, Category, ColumnMapping, Transaction } from "../types";
 
 export function BankReconciliationTab({
   entries,
   unmatchedTransactions,
   categories,
+  statusFilter,
+  onStatusFilterChange,
   onChanged,
 }: {
   entries: BankEntry[];
   unmatchedTransactions: Transaction[];
   categories: Category[];
+  statusFilter: BankStatusFilter;
+  onStatusFilterChange: (status: BankStatusFilter) => void;
   onChanged: () => void;
 }) {
   const [csvText, setCsvText] = useState("");
@@ -30,7 +35,6 @@ export function BankReconciliationTab({
   );
   const [mapping, setMapping] = useState<ColumnMapping | null>(null);
   const [importMessage, setImportMessage] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<"unmatched" | "matched" | "all">("unmatched");
 
   // Match modal state
   const [matchingEntry, setMatchingEntry] = useState<BankEntry | null>(null);
@@ -276,7 +280,7 @@ export function BankReconciliationTab({
             {(["unmatched", "matched", "all"] as const).map((s) => (
               <button
                 key={s}
-                onClick={() => setStatusFilter(s)}
+                onClick={() => onStatusFilterChange(s)}
                 className={`rounded-md px-3 py-1 capitalize transition ${
                   statusFilter === s
                     ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"

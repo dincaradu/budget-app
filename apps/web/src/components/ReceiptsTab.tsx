@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Camera,
@@ -9,6 +9,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, formatRon } from "../api";
+import { isPlainLeftClick } from "../router";
 import type { Category, Receipt } from "../types";
 
 interface EditableItem {
@@ -21,16 +22,25 @@ interface EditableItem {
 
 export function ReceiptsTab({
   receipts,
+  receiptsLoaded,
   categories,
+  selectedReceiptId,
+  hrefForReceipt,
+  onSelectReceipt,
   onChanged,
 }: {
   receipts: Receipt[];
+  receiptsLoaded: boolean;
   categories: Category[];
+  selectedReceiptId: string | null;
+  hrefForReceipt: (id: string) => string;
+  onSelectReceipt: (id: string | null, options?: { replace?: boolean }) => void;
   onChanged: () => void;
 }) {
   const [uploading, setUploading] = useState(false);
   const [selected, setSelected] = useState<Receipt | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
+  const loadedReceiptIdRef = useRef<string | null>(null);
 
   // Editor state
   const [merchant, setMerchant] = useState("");
@@ -44,7 +54,7 @@ export function ReceiptsTab({
 
   const expenseCategories = categories.filter((c) => c.type === "expense");
 
-  function loadIntoEditor(r: Receipt, suggestedCat?: string) {
+  const loadIntoEditor = useCallback((r: Receipt, suggestedCat?: string) => {
     setSelected(r);
     setMerchant(r.merchant);
     setReceiptDate(r.receipt_date);
@@ -61,7 +71,25 @@ export function ReceiptsTab({
         categoryTag: it.categoryTag ?? it.category_tag ?? "",
       }))
     );
-  }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedReceiptId) {
+      loadedReceiptIdRef.current = null;
+      setSelected(null);
+      return;
+    }
+    if (loadedReceiptIdRef.current !== selectedReceiptId) {
+      const match = receipts.find((r) => r.id === selectedReceiptId);
+      if (match) {
+        loadedReceiptIdRef.current = match.id;
+        loadIntoEditor(match);
+      } else if (receiptsLoaded) {
+        loadedReceiptIdRef.current = null;
+        setSelected(null);
+      }
+    }
+  }, [selectedReceiptId, receipts, receiptsLoaded, loadIntoEditor]);
 
   async function handleUpload(file: File) {
     setUploading(true);
@@ -73,7 +101,9 @@ export function ReceiptsTab({
         ...res.receipt,
         items: res.items,
       };
+      loadedReceiptIdRef.current = fullReceipt.id;
       loadIntoEditor(fullReceipt, res.suggestedCategoryId);
+      onSelectReceipt(fullReceipt.id);
       onChanged();
     } finally {
       setUploading(false);
@@ -175,9 +205,17 @@ export function ReceiptsTab({
               </div>
             ) : (
               receipts.map((r) => (
-                <button
+                <a
                   key={r.id}
-                  onClick={() => loadIntoEditor(r)}
+                  href={hrefForReceipt(r.id)}
+                  onClick={(e) => {
+                    if (isPlainLeftClick(e)) {
+                      e.preventDefault();
+                      loadedReceiptIdRef.current = r.id;
+                      loadIntoEditor(r);
+                      onSelectReceipt(r.id);
+                    }
+                  }}
                   className={`w-full text-left p-3.5 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition flex items-start justify-between gap-2 ${
                     selected?.id === r.id ? "bg-indigo-50/70 dark:bg-indigo-950/40" : ""
                   }`}
@@ -208,7 +246,7 @@ export function ReceiptsTab({
                       )}
                     </span>
                   </div>
-                </button>
+                </a>
               ))
             )}
           </div>
@@ -219,7 +257,11 @@ export function ReceiptsTab({
           {!selected ? (
             <div className="flex flex-col items-center justify-center py-20 text-slate-400 dark:text-slate-500 text-sm">
               <ReceiptText className="h-10 w-10 mb-2 text-slate-300 dark:text-slate-600" />
-              Select or upload a receipt to review its total and line items.
+              {selectedReceiptId && !receiptsLoaded
+                ? "Loading receipt..."
+                : selectedReceiptId
+                  ? "Receipt not found. Select or upload a receipt to review its total and line items."
+                  : "Select or upload a receipt to review its total and line items."}
             </div>
           ) : (
             <div className="space-y-5">
@@ -235,7 +277,9 @@ export function ReceiptsTab({
                 <button
                   onClick={async () => {
                     await api.deleteReceipt(selected.id);
+                    loadedReceiptIdRef.current = null;
                     setSelected(null);
+                    onSelectReceipt(null, { replace: true });
                     onChanged();
                   }}
                   className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-800/70 px-2.5 py-1 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"

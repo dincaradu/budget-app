@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { CheckCircle2, Clock, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { api, formatRon } from "../api";
+import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
 import type { Category, FxRate, Transaction } from "../types";
 import { TransactionModal } from "./TransactionModal";
 
@@ -9,17 +10,28 @@ export function TransactionsTab({
   transactions,
   categories,
   fxRates,
+  filterType,
+  filterStatus,
+  search,
+  onFilterChange,
+  hrefForReceipt,
+  onOpenReceipt,
   onChanged,
 }: {
   month: string;
   transactions: Transaction[];
   categories: Category[];
   fxRates: FxRate[];
+  filterType: TxTypeFilter;
+  filterStatus: TxStatusFilter;
+  search: string;
+  onFilterChange: (
+    patch: Partial<{ txType: TxTypeFilter; txStatus: TxStatusFilter; txSearch: string }>
+  ) => void;
+  hrefForReceipt: (id: string) => string;
+  onOpenReceipt: (id: string) => void;
   onChanged: () => void;
 }) {
-  const [filterType, setFilterType] = useState<"all" | "income" | "expense">("all");
-  const [filterStatus, setFilterStatus] = useState<"all" | "matched" | "unmatched">("all");
-  const [search, setSearch] = useState("");
   const [addingTx, setAddingTx] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
 
@@ -56,7 +68,7 @@ export function TransactionsTab({
               type="text"
               placeholder="Search description, merchant, category..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => onFilterChange({ txSearch: e.target.value })}
               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 pl-9 pr-3 py-1.5 text-sm"
             />
           </div>
@@ -64,7 +76,7 @@ export function TransactionsTab({
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <select
               value={filterType}
-              onChange={(e) => setFilterType(e.target.value as "all" | "income" | "expense")}
+              onChange={(e) => onFilterChange({ txType: e.target.value as TxTypeFilter })}
               className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
             >
               <option value="all">All types</option>
@@ -74,7 +86,7 @@ export function TransactionsTab({
 
             <select
               value={filterStatus}
-              onChange={(e) => setFilterStatus(e.target.value as "all" | "matched" | "unmatched")}
+              onChange={(e) => onFilterChange({ txStatus: e.target.value as TxStatusFilter })}
               className="rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
             >
               <option value="all">All statuses</option>
@@ -130,7 +142,24 @@ export function TransactionsTab({
                           {tx.source}
                         </span>
                         {tx.receipt_item_count ? (
-                          <span className="text-indigo-600 dark:text-indigo-400">{tx.receipt_item_count} receipt items</span>
+                          tx.receipt_id ? (
+                            <a
+                              href={hrefForReceipt(tx.receipt_id)}
+                              onClick={(e) => {
+                                if (isPlainLeftClick(e)) {
+                                  e.preventDefault();
+                                  onOpenReceipt(tx.receipt_id!);
+                                }
+                              }}
+                              className="text-indigo-600 dark:text-indigo-400 hover:underline"
+                            >
+                              {tx.receipt_item_count} receipt items
+                            </a>
+                          ) : (
+                            <span className="text-indigo-600 dark:text-indigo-400">
+                              {tx.receipt_item_count} receipt items
+                            </span>
+                          )
                         ) : null}
                       </div>
                     </td>

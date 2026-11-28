@@ -1,0 +1,173 @@
+import { describe, expect, test } from "bun:test";
+import {
+  buildRouteUrl,
+  createDefaultRoute,
+  isValidMonth,
+  parseRoute,
+} from "../src/router";
+
+const DEFAULT_MONTH = "2026-11";
+
+describe("URL router helpers", () => {
+  test("validates YYYY-MM month strings", () => {
+    expect(isValidMonth("2026-11")).toBe(true);
+    expect(isValidMonth("2026-01")).toBe(true);
+    expect(isValidMonth("2026-12")).toBe(true);
+    expect(isValidMonth("2026-00")).toBe(false);
+    expect(isValidMonth("2026-13")).toBe(false);
+    expect(isValidMonth("2026-1")).toBe(false);
+    expect(isValidMonth("")).toBe(false);
+    expect(isValidMonth(null)).toBe(false);
+  });
+
+  test("parses canonical paths and /overview alias", () => {
+    expect(parseRoute("/", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("overview", DEFAULT_MONTH)
+    );
+    expect(parseRoute("/overview", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("overview", DEFAULT_MONTH)
+    );
+    expect(parseRoute("/overview/", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("overview", DEFAULT_MONTH)
+    );
+    expect(parseRoute("/transactions/", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("transactions", DEFAULT_MONTH)
+    );
+    expect(parseRoute("/bank", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("bank", DEFAULT_MONTH)
+    );
+    expect(parseRoute("/receipts", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("receipts", DEFAULT_MONTH)
+    );
+    expect(parseRoute("/settings", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("settings", DEFAULT_MONTH)
+    );
+  });
+
+  test("parses receipt IDs including URL-encoded characters and rejects blank IDs", () => {
+    expect(parseRoute("/receipts/rcp_123", "", DEFAULT_MONTH)).toEqual({
+      ...createDefaultRoute("receipts", DEFAULT_MONTH),
+      receiptId: "rcp_123",
+    });
+
+    expect(parseRoute("/receipts/rcp%201%2B2", "", DEFAULT_MONTH)).toEqual({
+      ...createDefaultRoute("receipts", DEFAULT_MONTH),
+      receiptId: "rcp 1+2",
+    });
+
+    expect(parseRoute("/receipts/%20%20", "", DEFAULT_MONTH)).toEqual({
+      ...createDefaultRoute("receipts", DEFAULT_MONTH),
+      receiptId: null,
+    });
+
+    // Malformed percent-encoding should not throw
+    expect(parseRoute("/receipts/%E0%A4%A", "", DEFAULT_MONTH)).toEqual({
+      ...createDefaultRoute("receipts", DEFAULT_MONTH),
+      receiptId: "%E0%A4%A",
+    });
+  });
+
+  test("falls back to overview for unknown paths while keeping valid month", () => {
+    expect(parseRoute("/unknown/nested/path", "?month=2025-05", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("overview", "2025-05")
+    );
+    expect(parseRoute("/receipts/a/b", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("overview", DEFAULT_MONTH)
+    );
+  });
+
+  test("parses query params, validates values, and isolates cross-tab params", () => {
+    expect(
+      parseRoute(
+        "/transactions",
+        "?month=2026-08&type=expense&status=unmatched&q=coffee%20shop",
+        DEFAULT_MONTH
+      )
+    ).toEqual({
+      tab: "transactions",
+      month: "2026-08",
+      receiptId: null,
+      txType: "expense",
+      txStatus: "unmatched",
+      txSearch: "coffee shop",
+      bankStatus: "unmatched",
+    });
+
+    // Invalid values fall back to defaults
+    expect(
+      parseRoute(
+        "/transactions",
+        "?month=invalid&type=bogus&status=unknown",
+        DEFAULT_MONTH
+      )
+    ).toEqual(createDefaultRoute("transactions", DEFAULT_MONTH));
+
+    // Cross-tab params are ignored on other tabs
+    expect(
+      parseRoute("/bank", "?type=income&q=test&status=matched", DEFAULT_MONTH)
+    ).toEqual({
+      ...createDefaultRoute("bank", DEFAULT_MONTH),
+      bankStatus: "matched",
+    });
+
+    expect(parseRoute("/bank", "?status=all", DEFAULT_MONTH).bankStatus).toBe("all");
+    expect(parseRoute("/bank", "?status=bogus", DEFAULT_MONTH).bankStatus).toBe("unmatched");
+  });
+
+  test("buildRouteUrl omits defaults and preserves non-defaults and spaces in q", () => {
+    expect(buildRouteUrl(createDefaultRoute("overview", DEFAULT_MONTH), DEFAULT_MONTH)).toBe("/");
+    expect(
+      buildRouteUrl(createDefaultRoute("transactions", DEFAULT_MONTH), DEFAULT_MONTH)
+    ).toBe("/transactions");
+    expect(buildRouteUrl(createDefaultRoute("bank", DEFAULT_MONTH), DEFAULT_MONTH)).toBe("/bank");
+    expect(buildRouteUrl(createDefaultRoute("receipts", DEFAULT_MONTH), DEFAULT_MONTH)).toBe(
+      "/receipts"
+    );
+    expect(buildRouteUrl(createDefaultRoute("settings", DEFAULT_MONTH), DEFAULT_MONTH)).toBe(
+      "/settings"
+    );
+
+    expect(
+      buildRouteUrl(
+        {
+          ...createDefaultRoute("transactions", "2026-09"),
+          txType: "income",
+          txStatus: "matched",
+          txSearch: "mega ",
+        },
+        DEFAULT_MONTH
+      )
+    ).toBe("/transactions?month=2026-09&type=income&status=matched&q=mega+");
+
+    expect(
+      buildRouteUrl(
+        {
+          ...createDefaultRoute("receipts", "2026-09"),
+          receiptId: "rcp/1 2",
+        },
+        DEFAULT_MONTH
+      )
+    ).toBe("/receipts/rcp%2F1%202?month=2026-09");
+  });
+
+  test("round-trip idempotence between parseRoute and buildRouteUrl", () => {
+    const urls = [
+      "/",
+      "/?month=2026-03",
+      "/transactions",
+      "/transactions?month=2026-05&type=expense&status=unmatched&q=mega+image",
+      "/bank",
+      "/bank?month=2026-05&status=all",
+      "/receipts",
+      "/receipts/rcp_abc_123?month=2026-04",
+      "/settings?month=2026-01",
+    ];
+
+    for (const url of urls) {
+      const [pathname, search = ""] = url.split("?");
+      const parsed = parseRoute(pathname, search ? `?${search}` : "", DEFAULT_MONTH);
+      const rebuilt = buildRouteUrl(parsed, DEFAULT_MONTH);
+      expect(rebuilt).toBe(url);
+    }
+  });
+});

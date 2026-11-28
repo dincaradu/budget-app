@@ -19,7 +19,8 @@ export function BudgetsSettingsTab({
   const [newCatColor, setNewCatColor] = useState("#0ea5e9");
   const [newCatLimit, setNewCatLimit] = useState("500");
 
-  const [aiProvider, setAiProvider] = useState(settings?.aiProvider ?? "gemini");
+  const [aiProviderOverride, setAiProviderOverride] = useState<string | null>(null);
+  const aiProvider = aiProviderOverride ?? settings?.aiProvider ?? "gemini";
   const [geminiKey, setGeminiKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -180,7 +181,7 @@ export function BudgetsSettingsTab({
               <span className="text-slate-600 dark:text-slate-400">Preferred Provider</span>
               <select
                 value={aiProvider}
-                onChange={(e) => setAiProvider(e.target.value)}
+                onChange={(e) => setAiProviderOverride(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
               >
                 <option value="gemini">Google Gemini ({settings?.geminiModel})</option>

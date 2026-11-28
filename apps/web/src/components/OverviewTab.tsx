@@ -7,6 +7,7 @@ import {
   Scale,
 } from "lucide-react";
 import { formatRon } from "../api";
+import { isPlainLeftClick, type TabId } from "../router";
 import type { OverviewReport } from "../types";
 import {
   CategoryDonutChart,
@@ -16,10 +17,12 @@ import {
 
 export function OverviewTab({
   report,
+  hrefForTab,
   onNavigate,
 }: {
   report: OverviewReport | null;
-  onNavigate: (tab: "transactions" | "bank" | "receipts" | "settings") => void;
+  hrefForTab: (tab: TabId) => string;
+  onNavigate: (tab: TabId) => void;
 }) {
   if (!report) {
     return <div className="py-16 text-center text-slate-500 dark:text-slate-400">Loading reports...</div>;
@@ -86,12 +89,18 @@ export function OverviewTab({
           </div>
           <div className="mt-1 flex items-center justify-between text-xs">
             <span className="text-slate-500 dark:text-slate-400">{summary.unmatchedTxCount} unmatched entries</span>
-            <button
-              onClick={() => onNavigate("bank")}
+            <a
+              href={hrefForTab("bank")}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigate("bank");
+                }
+              }}
               className="font-semibold text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
             >
               Match now →
-            </button>
+            </a>
           </div>
         </div>
       </div>
@@ -127,12 +136,18 @@ export function OverviewTab({
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Category Budgets (RON)
             </h3>
-            <button
-              onClick={() => onNavigate("settings")}
+            <a
+              href={hrefForTab("settings")}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigate("settings");
+                }
+              }}
               className="text-xs font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
             >
               Edit limits
-            </button>
+            </a>
           </div>
           <div className="space-y-3 max-h-60 overflow-y-auto pr-1">
             {report.categoryBreakdown
@@ -226,12 +241,18 @@ export function OverviewTab({
                 Top Receipt Line Items ({report.month})
               </h3>
             </div>
-            <button
-              onClick={() => onNavigate("receipts")}
+            <a
+              href={hrefForTab("receipts")}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onNavigate("receipts");
+                }
+              }}
               className="text-xs font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
             >
               View receipts →
-            </button>
+            </a>
           </div>
           {report.topReceiptItems.length === 0 ? (
             <p className="text-sm text-slate-400 dark:text-slate-500 py-6 text-center">

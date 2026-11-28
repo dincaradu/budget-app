@@ -14,6 +14,12 @@ import { OverviewTab } from "./components/OverviewTab";
 import { ReceiptsTab } from "./components/ReceiptsTab";
 import { ThemeSelector } from "./components/ThemeSelector";
 import { TransactionsTab } from "./components/TransactionsTab";
+import {
+  createDefaultRoute,
+  isPlainLeftClick,
+  useAppRoute,
+  type TabId,
+} from "./router";
 import { useTheme } from "./theme";
 import type {
   BankEntry,
@@ -25,12 +31,21 @@ import type {
   Transaction,
 } from "./types";
 
-type TabId = "overview" | "transactions" | "bank" | "receipts" | "settings";
-
 export function App() {
   const { theme, setTheme } = useTheme();
-  const [tab, setTab] = useState<TabId>("overview");
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const {
+    route,
+    navigate,
+    navigateToTab,
+    setMonth,
+    setReceiptId,
+    setTransactionFilters,
+    setBankStatus,
+    hrefForTab,
+    hrefForReceipt,
+  } = useAppRoute();
+  const tab = route.tab;
+  const month = route.month;
 
   const [report, setReport] = useState<OverviewReport | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -39,6 +54,7 @@ export function App() {
   const [allUnmatchedTx, setAllUnmatchedTx] = useState<Transaction[]>([]);
   const [bankEntries, setBankEntries] = useState<BankEntry[]>([]);
   const [receipts, setReceipts] = useState<ReceiptType[]>([]);
+  const [receiptsLoaded, setReceiptsLoaded] = useState(false);
   const [settings, setSettings] = useState<SettingsStatus | null>(null);
 
   const refreshAll = useCallback(async () => {
@@ -59,6 +75,7 @@ export function App() {
     setAllUnmatchedTx(unmatchedTxs);
     setBankEntries(bank);
     setReceipts(rcps);
+    setReceiptsLoaded(true);
     setSettings(st);
   }, [month]);
 
@@ -81,7 +98,16 @@ export function App() {
       {/* Header */}
       <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xs">
         <div className="mx-auto max-w-7xl px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
+          <a
+            href={hrefForTab("overview")}
+            onClick={(e) => {
+              if (isPlainLeftClick(e)) {
+                e.preventDefault();
+                navigateToTab("overview");
+              }
+            }}
+            className="flex items-center gap-3"
+          >
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
               <Wallet className="h-5 w-5" />
             </div>
@@ -91,7 +117,7 @@ export function App() {
                 Multi-currency tracking · Bank reconciliation · AI receipt items
               </p>
             </div>
-          </div>
+          </a>
 
           <div className="flex flex-wrap items-center gap-3">
             <label className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -108,14 +134,21 @@ export function App() {
         </div>
 
         {/* Navigation Tabs */}
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 flex gap-1 overflow-x-auto">
+        <nav aria-label="Main navigation" className="mx-auto max-w-7xl px-4 sm:px-6 flex gap-1 overflow-x-auto">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
-              <button
+              <a
                 key={item.id}
-                onClick={() => setTab(item.id)}
+                href={hrefForTab(item.id)}
+                aria-current={active ? "page" : undefined}
+                onClick={(e) => {
+                  if (isPlainLeftClick(e)) {
+                    e.preventDefault();
+                    navigateToTab(item.id);
+                  }
+                }}
                 className={`inline-flex items-center gap-2 border-b-2 px-3.5 py-2.5 text-xs font-semibold whitespace-nowrap transition ${
                   active
                     ? "border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-400"
@@ -129,16 +162,20 @@ export function App() {
                     {item.badge}
                   </span>
                 ) : null}
-              </button>
+              </a>
             );
           })}
-        </div>
+        </nav>
       </header>
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 sm:px-6 py-6">
         {tab === "overview" && (
-          <OverviewTab report={report} onNavigate={(next) => setTab(next)} />
+          <OverviewTab
+            report={report}
+            hrefForTab={hrefForTab}
+            onNavigate={navigateToTab}
+          />
         )}
         {tab === "transactions" && (
           <TransactionsTab
@@ -146,6 +183,14 @@ export function App() {
             transactions={transactions}
             categories={categories}
             fxRates={fxRates}
+            filterType={route.txType}
+            filterStatus={route.txStatus}
+            search={route.txSearch}
+            onFilterChange={setTransactionFilters}
+            hrefForReceipt={hrefForReceipt}
+            onOpenReceipt={(id) =>
+              navigate({ ...createDefaultRoute("receipts", month), receiptId: id })
+            }
             onChanged={refreshAll}
           />
         )}
@@ -154,13 +199,19 @@ export function App() {
             entries={bankEntries}
             unmatchedTransactions={allUnmatchedTx}
             categories={categories}
+            statusFilter={route.bankStatus}
+            onStatusFilterChange={setBankStatus}
             onChanged={refreshAll}
           />
         )}
         {tab === "receipts" && (
           <ReceiptsTab
             receipts={receipts}
+            receiptsLoaded={receiptsLoaded}
             categories={categories}
+            selectedReceiptId={route.receiptId}
+            hrefForReceipt={hrefForReceipt}
+            onSelectReceipt={setReceiptId}
             onChanged={refreshAll}
           />
         )}
