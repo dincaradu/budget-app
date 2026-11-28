@@ -610,6 +610,50 @@ export const api = {
     body: {
       amount?: number;
       billedDate?: string;
+      settledDate?: string;
+      settle?: boolean;
+      cardId?: string | null;
+      categoryId?: string | null;
+      amountRon?: number;
+      exchangeRate?: number;
+      commissionRon?: number;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<RecurringExpenseDetail & { transaction: Transaction | null }>(
+      `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+  updateUnsettledRecurringBill: (
+    recurringId: string,
+    occurrenceId: string,
+    body: {
+      amount?: number;
+      billedDate?: string;
+      cardId?: string | null;
+      categoryId?: string | null;
+      commissionRon?: number;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<RecurringExpenseDetail>(
+      `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/bill`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+  settleRecurringOccurrence: (
+    recurringId: string,
+    occurrenceId: string,
+    body: {
+      settledDate?: string;
+      amount?: number;
       cardId?: string | null;
       categoryId?: string | null;
       amountRon?: number;
@@ -619,12 +663,17 @@ export const api = {
     }
   ) =>
     jsonFetch<RecurringExpenseDetail & { transaction: Transaction }>(
-      `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/confirm`,
+      `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/settle`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }
+    ),
+  unsettleRecurringOccurrence: (recurringId: string, occurrenceId: string) =>
+    jsonFetch<RecurringExpenseDetail>(
+      `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/unsettle`,
+      { method: "POST" }
     ),
   unconfirmRecurringOccurrence: (recurringId: string, occurrenceId: string) =>
     jsonFetch<RecurringExpenseDetail>(

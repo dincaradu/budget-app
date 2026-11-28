@@ -76,6 +76,7 @@ describe("TransactionsTab timeline helpers", () => {
     const txs: Transaction[] = [
       makeTx({ id: "tx_dec_1", type: "expense", date: "2026-12-10", total_ron: 250 }),
       makeTx({ id: "tx_dec_2", type: "income", date: "2026-12-05", total_ron: 4000 }),
+      makeTx({ id: "tx_dec_unsettled", type: "expense", date: "2026-12-08", total_ron: 310, is_unsettled: 1 }),
       makeTx({ id: "tx_oct_1", type: "expense", date: "2026-10-20", total_ron: 120.5 }),
       makeTx({ id: "tx_oct_2", type: "expense", date: "2026-10-03", total_ron: 79.5 }),
       makeTx({ id: "tx_sep_ignored", type: "expense", date: "2026-09-30", total_ron: 999 }),
@@ -84,17 +85,23 @@ describe("TransactionsTab timeline helpers", () => {
     const groups = groupTransactionsByMonth(txs, months);
     expect(groups.map((g) => g.month)).toEqual(["2026-12", "2026-11", "2026-10"]);
 
-    expect(groups[0].transactions.map((t) => t.id)).toEqual(["tx_dec_1", "tx_dec_2"]);
+    expect(groups[0].transactions.map((t) => t.id)).toEqual(["tx_dec_1", "tx_dec_2", "tx_dec_unsettled"]);
     expect(groups[0].incomeRon).toBe(4000);
     expect(groups[0].expenseRon).toBe(250);
+    expect(groups[0].unsettledExpenseRon).toBe(310);
+    expect(groups[0].unsettledCount).toBe(1);
 
     expect(groups[1].transactions).toEqual([]);
     expect(groups[1].incomeRon).toBe(0);
     expect(groups[1].expenseRon).toBe(0);
+    expect(groups[1].unsettledExpenseRon).toBe(0);
+    expect(groups[1].unsettledCount).toBe(0);
 
     expect(groups[2].transactions.map((t) => t.id)).toEqual(["tx_oct_1", "tx_oct_2"]);
     expect(groups[2].incomeRon).toBe(0);
     expect(groups[2].expenseRon).toBe(200);
+    expect(groups[2].unsettledExpenseRon).toBe(0);
+    expect(groups[2].unsettledCount).toBe(0);
   });
 
   test("mergeTimelineRanges extends forward when advancing month without resetting earlier loaded months", () => {

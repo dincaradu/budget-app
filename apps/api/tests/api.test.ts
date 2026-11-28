@@ -1917,4 +1917,399 @@ describe("Budget API end-to-end flows", () => {
     expect(items[0].is_planned).toBe(1);
     expect(items[2].is_planned).toBe(1);
   });
+
+  test("supports confirming recurring expenses as billed-unsettled, editing bill details, settling at a later date (same or next month), unsettling, and legacy DB backfill", async () => {
+    const { app } = await makeTestApp();
+
+    // Seed card + cash wallet + November salary on the 25th
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Raiffeisen Debit",
+        cardType: "debit",
+        initialBalanceRon: 200,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    await req(app, "/api/wallet/balances/RON", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initialBalance: 500 }),
+    });
+
+    await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-11-25",
+        description: "November Salary",
+        categoryId: "cat_salary",
+        cardId,
+        originalAmount: 5000,
+        originalCurrency: "RON",
+      }),
+    });
+
+    // Create two recurring expenses billed on Nov 12 and Nov 16, plus a recurring income
+    const orangeRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Abonament Orange",
+        merchant: "Orange",
+        expenseType: "subscription",
+        isVariable: true,
+        amount: 400,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 12,
+        startDate: "2026-11-01",
+        defaultCardId: cardId,
+      }),
+    });
+    const orangeId = orangeRes.data.recurring.id as string;
+    const orangeNovOccId = orangeRes.data.occurrences.find(
+      (o: { period_month: string }) => o.period_month === "2026-11"
+    ).id as string;
+
+    const powerRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Curent Bucuresti",
+        merchant: "Hidroelectrica",
+        expenseType: "utility",
+        isVariable: true,
+        amount: 250,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 16,
+        startDate: "2026-11-01",
+        defaultCardId: null,
+      }),
+    });
+    const powerId = powerRes.data.recurring.id as string;
+    const powerNovOccId = powerRes.data.occurrences.find(
+      (o: { period_month: string }) => o.period_month === "2026-11"
+    ).id as string;
+
+    const incomeRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        name: "Side Retainer",
+        incomeType: "freelance",
+        amount: 1000,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 10,
+        startDate: "2026-11-01",
+        defaultCardId: cardId,
+      }),
+    });
+    const incomeId = incomeRes.data.recurring.id as string;
+    const incomeNovOccId = incomeRes.data.occurrences.find(
+      (o: { period_month: string }) => o.period_month === "2026-11"
+    ).id as string;
+
+    // Income cannot be confirmed as unsettled
+    const invalidIncomeConfirm = await req(
+      app,
+      `/api/recurring-expenses/${incomeId}/occurrences/${incomeNovOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: 1000, billedDate: "2026-11-10", settle: false }),
+      }
+    );
+    expect(invalidIncomeConfirm.status).toBe(400);
+
+    // 1. Confirm Orange Nov bill as billed-only (unsettled) at 431.44 RON on 2026-11-12
+    const confirmUnsettled = await req(
+      app,
+      `/api/recurring-expenses/${orangeId}/occurrences/${orangeNovOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: 431.44,
+          billedDate: "2026-11-12",
+          settle: false,
+          cardId,
+          notes: "Wait for Nov 25 salary",
+        }),
+      }
+    );
+    expect(confirmUnsettled.status).toBe(200);
+    expect(confirmUnsettled.data.transaction).toBeNull();
+    const unsettledOcc = confirmUnsettled.data.occurrences.find(
+      (o: { id: string }) => o.id === orangeNovOccId
+    );
+    expect(unsettledOcc.status).toBe("billed");
+    expect(unsettledOcc.is_settled).toBe(false);
+    expect(unsettledOcc.effective_amount).toBe(431.44);
+    expect(unsettledOcc.billed_date).toBe("2026-11-12");
+    expect(unsettledOcc.settled_date).toBeNull();
+    expect(confirmUnsettled.data.recurring.unsettled_count).toBe(1);
+    expect(confirmUnsettled.data.recurring.settled_count).toBe(0);
+
+    // Verify Timeline shows the unsettled bill with balance_after_ron = null and does NOT deduct from salary/day-to-day balance
+    const txNov1 = await req(app, "/api/transactions?month=2026-11");
+    const orangeRow1 = txNov1.data.find(
+      (t: { recurring_occurrence_id?: string }) => t.recurring_occurrence_id === orangeNovOccId
+    );
+    const salaryRow1 = txNov1.data.find(
+      (t: { description: string }) => t.description === "November Salary"
+    );
+    expect(orangeRow1.is_unsettled).toBe(1);
+    expect(orangeRow1.is_planned).toBe(0);
+    expect(orangeRow1.total_ron).toBe(431.44);
+    expect(orangeRow1.balance_after_ron).toBeNull();
+    // Day-to-day balance at Nov 25 salary: +5000 (salary) + 1000 (sim income) - 250 (sim power) = 5750 (Orange 431.44 NOT deducted!)
+    expect(salaryRow1.balance_after_ron).toBe(5750);
+
+    // Status filter 'unsettled' returns only unsettled bills
+    const unsettledOnly = await req(app, "/api/transactions?month=2026-11&status=unsettled");
+    expect(unsettledOnly.status).toBe(200);
+    expect(unsettledOnly.data.length).toBe(1);
+    expect(unsettledOnly.data[0].recurring_occurrence_id).toBe(orangeNovOccId);
+
+    // Card balance & Cash Wallet & Overview exclude unsettled bill
+    const cards1 = await req(app, "/api/cards");
+    expect(cards1.data[0].current_balance_ron).toBe(5200); // 200 + 5000
+
+    const ov1 = await req(app, "/api/reports/overview?month=2026-11");
+    // Overview expensesRon includes simulated Power (250) ONLY, NOT unsettled Orange (431.44)
+    expect(ov1.data.summary.expensesRon).toBe(250);
+    expect(ov1.data.recurringSummary.unsettledCount).toBe(1);
+    expect(ov1.data.recurringSummary.unsettledRon).toBe(431.44);
+
+    // 2. Edit unsettled bill via PATCH .../bill (preserving Cash Wallet null if changed or amount edit)
+    const editBillRes = await req(
+      app,
+      `/api/recurring-expenses/${orangeId}/occurrences/${orangeNovOccId}/bill`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: 435,
+          billedDate: "2026-11-13",
+          commissionRon: 5,
+          notes: "Updated invoice amount",
+        }),
+      }
+    );
+    expect(editBillRes.status).toBe(200);
+    const editedOcc = editBillRes.data.occurrences.find(
+      (o: { id: string }) => o.id === orangeNovOccId
+    );
+    expect(editedOcc.effective_amount).toBe(435);
+    expect(editedOcc.billed_date).toBe("2026-11-13");
+    expect(editedOcc.billed_commission_ron).toBe(5);
+
+    // 3. Settle Orange on 2026-11-27 (same month after payday) -> creates transaction on 2026-11-27 and deducts balance
+    const settleOrange = await req(
+      app,
+      `/api/recurring-expenses/${orangeId}/occurrences/${orangeNovOccId}/settle`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settledDate: "2026-11-27",
+        }),
+      }
+    );
+    expect(settleOrange.status).toBe(200);
+    expect(settleOrange.data.transaction).toBeTruthy();
+    expect(settleOrange.data.transaction.date).toBe("2026-11-27");
+    expect(settleOrange.data.transaction.total_ron).toBe(440); // 435 + 5 commission
+    expect(settleOrange.data.transaction.recurring_billed_date).toBe("2026-11-13");
+    expect(settleOrange.data.transaction.recurring_settled_date).toBe("2026-11-27");
+    expect(settleOrange.data.transaction.recurring_is_settled).toBe(1);
+
+    const cards2 = await req(app, "/api/cards");
+    expect(cards2.data[0].current_balance_ron).toBe(4760); // 5200 - 440
+
+    const txNov2 = await req(app, "/api/transactions?month=2026-11");
+    const orangeRow2 = txNov2.data.find(
+      (t: { recurring_occurrence_id?: string }) => t.recurring_occurrence_id === orangeNovOccId
+    );
+    const salaryRow2 = txNov2.data.find(
+      (t: { description: string }) => t.description === "November Salary"
+    );
+    // On Nov 25 salary, Orange hasn't settled yet (settles Nov 27)! So Nov 25 balance is STILL 5750, and Nov 27 drops to 5310!
+    expect(salaryRow2.balance_after_ron).toBe(5750);
+    expect(orangeRow2.balance_after_ron).toBe(5310);
+
+    // 4. Confirm Power Nov bill as unsettled (Cash Wallet = null), then settle in NEXT month (2026-12-02)
+    await req(
+      app,
+      `/api/recurring-expenses/${powerId}/occurrences/${powerNovOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: 251.42,
+          billedDate: "2026-11-16",
+          settle: false,
+          cardId: null,
+        }),
+      }
+    );
+
+    // Wallet still has 500 RON before settlement
+    const walletBefore = await req(app, "/api/wallet");
+    expect(walletBefore.data.holdings[0].current_balance).toBe(500);
+
+    const settlePowerDec = await req(
+      app,
+      `/api/recurring-expenses/${powerId}/occurrences/${powerNovOccId}/settle`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          settledDate: "2026-12-02",
+        }),
+      }
+    );
+    expect(settlePowerDec.status).toBe(200);
+    expect(settlePowerDec.data.transaction.date).toBe("2026-12-02");
+    expect(settlePowerDec.data.transaction.card_id).toBeNull();
+    expect(settlePowerDec.data.transaction.recurring_billed_date).toBe("2026-11-16");
+
+    // Wallet now reflects -251.42; Nov overview does NOT include Dec-settled Power; Dec overview DOES include it
+    const walletAfter = await req(app, "/api/wallet");
+    expect(walletAfter.data.holdings[0].current_balance).toBe(248.58);
+
+    const ovNovAfterPower = await req(app, "/api/reports/overview?month=2026-11");
+    expect(ovNovAfterPower.data.summary.expensesRon).toBe(440); // Only Orange settled in Nov
+
+    const ovDecAfterPower = await req(app, "/api/reports/overview?month=2026-12");
+    // Dec has Power settled Dec 2 (251.42) + Dec simulated Orange (400) + Dec simulated Power (250) = 901.42
+    expect(ovDecAfterPower.data.summary.expensesRon).toBe(901.42);
+
+    // 5. Unsettle Orange -> deletes tx, restores card balance to 5200, keeps Orange billed at 435 on 2026-11-13
+    const unsettleOrange = await req(
+      app,
+      `/api/recurring-expenses/${orangeId}/occurrences/${orangeNovOccId}/unsettle`,
+      { method: "POST" }
+    );
+    expect(unsettleOrange.status).toBe(200);
+    const orangeAfterUnsettle = unsettleOrange.data.occurrences.find(
+      (o: { id: string }) => o.id === orangeNovOccId
+    );
+    expect(orangeAfterUnsettle.status).toBe("billed");
+    expect(orangeAfterUnsettle.is_settled).toBe(false);
+    expect(orangeAfterUnsettle.effective_amount).toBe(435);
+    expect(orangeAfterUnsettle.billed_date).toBe("2026-11-13");
+    expect(orangeAfterUnsettle.settled_date).toBeNull();
+
+    const cardsAfterUnsettle = await req(app, "/api/cards");
+    expect(cardsAfterUnsettle.data[0].current_balance_ron).toBe(5200);
+
+    // Unsettle on recurring income must be rejected (400)
+    await req(
+      app,
+      `/api/recurring-expenses/${incomeId}/occurrences/${incomeNovOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: 1000, billedDate: "2026-11-10" }),
+      }
+    );
+    const unsettleIncome = await req(
+      app,
+      `/api/recurring-expenses/${incomeId}/occurrences/${incomeNovOccId}/unsettle`,
+      { method: "POST" }
+    );
+    expect(unsettleIncome.status).toBe(400);
+
+    // 6. Confirm with settle: true and explicit settledDate !== billedDate
+    const orangeDecOcc = orangeRes.data.occurrences.find(
+      (o: { period_month: string }) => o.period_month === "2026-12"
+    );
+    const confirmWithSplitDates = await req(
+      app,
+      `/api/recurring-expenses/${orangeId}/occurrences/${orangeDecOcc.id}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          amount: 410,
+          billedDate: "2026-12-12",
+          settledDate: "2026-12-20",
+          settle: true,
+        }),
+      }
+    );
+    expect(confirmWithSplitDates.status).toBe(200);
+    expect(confirmWithSplitDates.data.transaction.date).toBe("2026-12-20");
+    expect(confirmWithSplitDates.data.transaction.recurring_billed_date).toBe("2026-12-12");
+    expect(confirmWithSplitDates.data.transaction.recurring_settled_date).toBe("2026-12-20");
+
+    // 7. Legacy recurring_occurrences migration adds new columns and backfills settled_date = billed_date
+    const dir = mkdtempSync(join(tmpdir(), "budget-migrate-ro-"));
+    const dbPath = join(dir, "legacy-ro.db");
+    const legacySql = new SQL(`sqlite://${dbPath}`);
+    await legacySql.unsafe(`
+      CREATE TABLE recurring_expenses (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL DEFAULT 'expense',
+        name TEXT NOT NULL,
+        merchant TEXT NOT NULL DEFAULT '',
+        expense_type TEXT NOT NULL DEFAULT 'subscription',
+        income_type TEXT NOT NULL DEFAULT 'salary',
+        is_variable INTEGER NOT NULL DEFAULT 0,
+        amount DOUBLE PRECISION NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'RON',
+        frequency TEXT NOT NULL DEFAULT 'monthly',
+        billing_day INTEGER NOT NULL DEFAULT 1,
+        start_date TEXT NOT NULL,
+        end_date TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        default_category_id TEXT,
+        default_card_id TEXT,
+        color TEXT NOT NULL DEFAULT '#6366f1',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    await legacySql.unsafe(`
+      CREATE TABLE recurring_occurrences (
+        id TEXT PRIMARY KEY,
+        recurring_expense_id TEXT NOT NULL,
+        period_month TEXT NOT NULL,
+        due_date TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'simulated',
+        billed_amount DOUBLE PRECISION,
+        billed_date TEXT,
+        transaction_id TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    await legacySql.unsafe(
+      `INSERT INTO recurring_expenses (id, name, amount, start_date, created_at, updated_at)
+       VALUES ('rec_old', 'Old Sub', 50, '2026-11-01', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')`
+    );
+    await legacySql.unsafe(
+      `INSERT INTO recurring_occurrences (id, recurring_expense_id, period_month, due_date, status, billed_amount, billed_date, transaction_id, created_at, updated_at)
+       VALUES ('ro_old_billed', 'rec_old', '2026-11', '2026-11-05', 'billed', 50, '2026-11-05', 'tx_old_1', '2026-11-01T00:00:00Z', '2026-11-05T00:00:00Z')`
+    );
+    await legacySql.close();
+
+    const migratedDb = await createDatabase(`sqlite://${dbPath}`);
+    openDbs.push(migratedDb);
+    const backfilled = await migratedDb.queryOne<{ settled_date: string | null }>(
+      "SELECT settled_date FROM recurring_occurrences WHERE id = 'ro_old_billed'"
+    );
+    expect(backfilled?.settled_date).toBe("2026-11-05");
+  });
 });

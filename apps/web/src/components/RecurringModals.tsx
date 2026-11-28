@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Info, Lock, Repeat, X } from "lucide-react";
+import { CalendarClock, CheckCircle2, Clock, Info, Lock, Repeat, X } from "lucide-react";
 import { api, formatRon } from "../api";
 import type {
   Card,
@@ -679,10 +679,19 @@ export function RecurringFormModal({
   );
 }
 
-/** Modal to adjust the actual amount (if needed) and confirm a simulated occurrence as billed/received. */
+function getLocalTodayIso(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/** Modal to adjust the actual amount (if needed) and confirm a simulated occurrence as billed/received, or edit an unsettled bill. */
 export function ConfirmRecurringDialog({
   recurringId,
   occurrenceId,
+  mode = "confirm",
   flowType = "expense",
   name,
   merchant,
@@ -693,6 +702,12 @@ export function ConfirmRecurringDialog({
   isVariable,
   defaultCardId,
   defaultCategoryId,
+  initialBilledAmount,
+  initialBilledDate,
+  initialCardId,
+  initialCategoryId,
+  initialCommissionRon,
+  initialNotes,
   cards,
   categories,
   fxRates,
@@ -701,6 +716,7 @@ export function ConfirmRecurringDialog({
 }: {
   recurringId: string;
   occurrenceId: string;
+  mode?: "confirm" | "edit_bill";
   flowType?: RecurringFlowType;
   name: string;
   merchant: string;
@@ -711,12 +727,19 @@ export function ConfirmRecurringDialog({
   isVariable: boolean;
   defaultCardId: string | null;
   defaultCategoryId: string | null;
+  initialBilledAmount?: number;
+  initialBilledDate?: string;
+  initialCardId?: string | null;
+  initialCategoryId?: string | null;
+  initialCommissionRon?: number;
+  initialNotes?: string;
   cards: Card[];
   categories: Category[];
   fxRates: FxRate[];
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const isEditBill = mode === "edit_bill";
   const isIncome = flowType === "income";
   const flowCategories = useMemo(
     () => categories.filter((c) => c.type === flowType),
@@ -731,12 +754,20 @@ export function ConfirmRecurringDialog({
     ? (flowCategories.find((c) => c.id === "cat_other_income")?.id ?? flowCategories[0]?.id ?? "")
     : (flowCategories.find((c) => c.id === "cat_other")?.id ?? flowCategories[0]?.id ?? "");
 
-  const [amount, setAmount] = useState(String(configuredAmount));
-  const [billedDate, setBilledDate] = useState(dueDate);
-  const [cardId, setCardId] = useState(defaultCardId ?? "");
+  const effectiveDefaultCat =
+    initialCategoryId !== undefined ? initialCategoryId : defaultCategoryId;
+  const effectiveDefaultCard =
+    initialCardId !== undefined ? initialCardId : defaultCardId;
+
+  const [amount, setAmount] = useState(String(initialBilledAmount ?? configuredAmount));
+  const [billedDate, setBilledDate] = useState(initialBilledDate ?? dueDate);
+  const [settleNow, setSettleNow] = useState(!isEditBill);
+  const [settledDate, setSettledDate] = useState(initialBilledDate ?? dueDate);
+  const [settledDateTouched, setSettledDateTouched] = useState(false);
+  const [cardId, setCardId] = useState(effectiveDefaultCard ?? "");
   const [categoryId, setCategoryId] = useState(
-    defaultCategoryId && flowCategories.some((c) => c.id === defaultCategoryId)
-      ? defaultCategoryId
+    effectiveDefaultCat && flowCategories.some((c) => c.id === effectiveDefaultCat)
+      ? effectiveDefaultCat
       : fallbackCatId
   );
   const [exchangeRate, setExchangeRate] = useState(String(defaultRate));
@@ -746,16 +777,19 @@ export function ConfirmRecurringDialog({
     rateDate: string | null;
     source: string;
   } | null>(null);
-  const [commissionRon, setCommissionRon] = useState("0");
-  const [notes, setNotes] = useState("");
+  const [commissionRon, setCommissionRon] = useState(String(initialCommissionRon ?? 0));
+  const [notes, setNotes] = useState(initialNotes ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const shouldLookupRate = currency !== "RON" && !isEditBill && (isIncome || settleNow);
+  const rateLookupDate = isIncome ? billedDate : settledDate;
+
   useEffect(() => {
-    if (currency === "RON" || !billedDate) return;
+    if (!shouldLookupRate || !rateLookupDate) return;
     let cancelled = false;
     api
-      .lookupFxRate(currency, billedDate)
+      .lookupFxRate(currency, rateLookupDate)
       .then((res) => {
         if (cancelled) return;
         setRateLookupInfo({
@@ -773,7 +807,7 @@ export function ConfirmRecurringDialog({
     return () => {
       cancelled = true;
     };
-  }, [currency, billedDate, rateTouched]);
+  }, [currency, shouldLookupRate, rateLookupDate, rateTouched]);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -791,6 +825,13 @@ export function ConfirmRecurringDialog({
     : round2(parsedAmount * parsedRate + parsedComm);
   const delta = round2(parsedAmount - configuredAmount);
 
+  function handleBilledDateChange(nextDate: string) {
+    setBilledDate(nextDate);
+    if (!settledDateTouched) {
+      setSettledDate(nextDate);
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
@@ -802,44 +843,79 @@ export function ConfirmRecurringDialog({
       setError(`${isIncome ? "Received" : "Billed"} date is required.`);
       return;
     }
+    if (!isEditBill && !isIncome && settleNow && !settledDate) {
+      setError("Settlement date is required.");
+      return;
+    }
     setSaving(true);
     try {
-      await api.confirmRecurringOccurrence(recurringId, occurrenceId, {
-        amount: round2(parsedAmount),
-        billedDate,
-        cardId: cardId || null,
-        categoryId: categoryId || null,
-        exchangeRate: currency !== "RON" ? parsedRate : undefined,
-        commissionRon: parsedComm,
-        notes: notes.trim(),
-      });
+      if (isEditBill) {
+        await api.updateUnsettledRecurringBill(recurringId, occurrenceId, {
+          amount: round2(parsedAmount),
+          billedDate,
+          cardId: cardId || null,
+          categoryId: categoryId || null,
+          commissionRon: parsedComm,
+          notes: notes.trim(),
+        });
+      } else {
+        await api.confirmRecurringOccurrence(recurringId, occurrenceId, {
+          amount: round2(parsedAmount),
+          billedDate,
+          ...(isIncome
+            ? {}
+            : {
+                settle: settleNow,
+                settledDate: settleNow ? settledDate : undefined,
+              }),
+          cardId: cardId || null,
+          categoryId: categoryId || null,
+          exchangeRate:
+            (isIncome || settleNow) && currency !== "RON" ? parsedRate : undefined,
+          commissionRon: parsedComm,
+          notes: notes.trim(),
+        });
+      }
       onSaved();
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : isIncome
-            ? "Failed to confirm income"
-            : "Failed to confirm bill"
+          : isEditBill
+            ? "Failed to update bill details"
+            : isIncome
+              ? "Failed to confirm income"
+              : "Failed to confirm bill"
       );
     } finally {
       setSaving(false);
     }
   }
 
+  const showSettlementControls = !isEditBill && !isIncome;
+  const isSettlingNow = isIncome || (!isEditBill && settleNow);
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4 overflow-y-auto"
       onClick={(e) => {
         if (e.target === e.currentTarget && !saving) onClose();
       }}
     >
-      <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4">
+      <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4 my-8">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+            {isEditBill || (showSettlementControls && !settleNow) ? (
+              <Clock className="h-4 w-4 text-amber-500" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+            )}
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {isIncome ? `Confirm & Receive (${periodMonth})` : `Confirm & Bill (${periodMonth})`}
+              {isEditBill
+                ? `Edit Billed Expense (${periodMonth})`
+                : isIncome
+                  ? `Confirm & Receive (${periodMonth})`
+                  : `Confirm & Bill (${periodMonth})`}
             </h3>
           </div>
           <button
@@ -863,21 +939,58 @@ export function ConfirmRecurringDialog({
           {merchant && <div className="text-slate-500 dark:text-slate-400">{merchant}</div>}
           <div className="text-slate-500 dark:text-slate-400">
             Simulated baseline: {configuredAmount.toFixed(2)} {currency} ·{" "}
-            {isIncome ? "Net received:" : "Settled:"}{" "}
+            {isIncome ? "Net received:" : isSettlingNow ? "Settled:" : "Est. RON:"}{" "}
             <span className="font-semibold text-slate-900 dark:text-slate-100">
               {formatRon(totalRon)}
             </span>
           </div>
         </div>
 
-        <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
-          <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
-          <span>
-            Confirming creates a real {isIncome ? "income" : "expense"} transaction and locks{" "}
-            {periodMonth} at this {isIncome ? "received" : "billed"} amount so future changes to the
-            rule won&apos;t overwrite it.
-          </span>
-        </div>
+        {showSettlementControls && (
+          <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 p-1">
+            <button
+              type="button"
+              onClick={() => setSettleNow(true)}
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                settleNow
+                  ? "bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 shadow-xs"
+                  : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+              }`}
+            >
+              Bill &amp; Settle Now
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettleNow(false)}
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                !settleNow
+                  ? "bg-white dark:bg-slate-900 text-amber-700 dark:text-amber-300 shadow-xs"
+                  : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+              }`}
+            >
+              Billed Only (Settle Later)
+            </button>
+          </div>
+        )}
+
+        {isSettlingNow ? (
+          <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
+            <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+            <span>
+              Confirming creates a real {isIncome ? "income" : "expense"} transaction on the{" "}
+              {isIncome ? "received" : "settlement"} date, locks {periodMonth} at this amount, and
+              updates your balance.
+            </span>
+          </div>
+        ) : (
+          <div className="flex items-start gap-2 rounded-lg border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/25 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+            <Clock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <span>
+              Locks the billed amount &amp; invoice date for {periodMonth} without deducting from
+              your Timeline balance, cards, wallet, or reports until you settle it later.
+            </span>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -919,11 +1032,29 @@ export function ConfirmRecurringDialog({
               <input
                 type="date"
                 value={billedDate}
-                onChange={(e) => setBilledDate(e.target.value)}
+                onChange={(e) => handleBilledDateChange(e.target.value)}
                 required
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
               />
             </div>
+
+            {showSettlementControls && settleNow && (
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                  Settlement Date (deducts from balance on this date)
+                </label>
+                <input
+                  type="date"
+                  value={settledDate}
+                  onChange={(e) => {
+                    setSettledDateTouched(true);
+                    setSettledDate(e.target.value);
+                  }}
+                  required
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                />
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
@@ -974,7 +1105,7 @@ export function ConfirmRecurringDialog({
               />
             </div>
 
-            {currency !== "RON" && (
+            {isSettlingNow && currency !== "RON" && (
               <div>
                 <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
                   FX Rate ({currency} → RON)
@@ -1035,9 +1166,353 @@ export function ConfirmRecurringDialog({
             <button
               type="submit"
               disabled={saving}
+              className={`rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 ${
+                isEditBill || (showSettlementControls && !settleNow)
+                  ? "bg-amber-600 hover:bg-amber-500"
+                  : "bg-emerald-600 hover:bg-emerald-500"
+              }`}
+            >
+              {saving
+                ? isEditBill || (showSettlementControls && !settleNow)
+                  ? "Saving..."
+                  : "Confirming..."
+                : isEditBill
+                  ? "Save Bill Details"
+                  : isIncome
+                    ? "Confirm & Receive"
+                    : settleNow
+                      ? "Confirm & Settle"
+                      : "Confirm as Billed (Unsettled)"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/** Modal to settle an already-billed unsettled recurring expense on a chosen settlement date. */
+export function SettleRecurringDialog({
+  recurringId,
+  occurrenceId,
+  name,
+  merchant,
+  periodMonth,
+  billedDate,
+  billedAmount,
+  currency,
+  defaultCardId,
+  defaultCategoryId,
+  initialCommissionRon,
+  initialNotes,
+  cards,
+  categories,
+  fxRates,
+  onClose,
+  onSaved,
+}: {
+  recurringId: string;
+  occurrenceId: string;
+  name: string;
+  merchant: string;
+  periodMonth: string;
+  billedDate: string;
+  billedAmount: number;
+  currency: string;
+  defaultCardId: string | null;
+  defaultCategoryId: string | null;
+  initialCommissionRon?: number;
+  initialNotes?: string;
+  cards: Card[];
+  categories: Category[];
+  fxRates: FxRate[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const expenseCategories = useMemo(
+    () => categories.filter((c) => c.type === "expense"),
+    [categories]
+  );
+  const defaultRate = useMemo(() => {
+    if (currency === "RON") return 1;
+    return fxRates.find((r) => r.currency === currency)?.rate_to_ron ?? 1;
+  }, [currency, fxRates]);
+
+  const fallbackCatId =
+    expenseCategories.find((c) => c.id === "cat_other")?.id ?? expenseCategories[0]?.id ?? "";
+
+  const [amount, setAmount] = useState(String(billedAmount));
+  const [settledDate, setSettledDate] = useState(() => {
+    const today = getLocalTodayIso();
+    return billedDate > today ? billedDate : today;
+  });
+  const [cardId, setCardId] = useState(defaultCardId ?? "");
+  const [categoryId, setCategoryId] = useState(
+    defaultCategoryId && expenseCategories.some((c) => c.id === defaultCategoryId)
+      ? defaultCategoryId
+      : fallbackCatId
+  );
+  const [exchangeRate, setExchangeRate] = useState(String(defaultRate));
+  const [rateTouched, setRateTouched] = useState(false);
+  const [rateLookupInfo, setRateLookupInfo] = useState<{
+    rateToRon: number;
+    rateDate: string | null;
+    source: string;
+  } | null>(null);
+  const [commissionRon, setCommissionRon] = useState(String(initialCommissionRon ?? 0));
+  const [notes, setNotes] = useState(initialNotes ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (currency === "RON" || !settledDate) return;
+    let cancelled = false;
+    api
+      .lookupFxRate(currency, settledDate)
+      .then((res) => {
+        if (cancelled) return;
+        setRateLookupInfo({
+          rateToRon: res.rateToRon,
+          rateDate: res.rateDate,
+          source: res.source,
+        });
+        if (!rateTouched && res.rateToRon > 0) {
+          setExchangeRate(String(res.rateToRon));
+        }
+      })
+      .catch(() => {
+        // Fallback to stored rate
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currency, settledDate, rateTouched]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !saving) onClose();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, saving]);
+
+  const parsedAmount = Number(amount) || 0;
+  const parsedRate = currency === "RON" ? 1 : Number(exchangeRate) || 1;
+  const parsedComm = Number(commissionRon) || 0;
+  const totalRon = round2(parsedAmount * parsedRate + parsedComm);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      setError("Amount must be greater than 0.");
+      return;
+    }
+    if (!settledDate) {
+      setError("Settlement date is required.");
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.settleRecurringOccurrence(recurringId, occurrenceId, {
+        settledDate,
+        amount: round2(parsedAmount),
+        cardId: cardId || null,
+        categoryId: categoryId || null,
+        exchangeRate: currency !== "RON" ? parsedRate : undefined,
+        commissionRon: parsedComm,
+        notes: notes.trim(),
+      });
+      onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to settle bill");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4 overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4 my-8">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <CalendarClock className="h-4 w-4 text-emerald-500" />
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Settle Billed Expense ({periodMonth})
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 text-xs space-y-1">
+          <div className="font-semibold text-slate-800 dark:text-slate-200">{name}</div>
+          {merchant && <div className="text-slate-500 dark:text-slate-400">{merchant}</div>}
+          <div className="text-slate-500 dark:text-slate-400">
+            Billed on {billedDate} ({billedAmount.toFixed(2)} {currency}) · Settled:{" "}
+            <span className="font-semibold text-slate-900 dark:text-slate-100">
+              {formatRon(totalRon)}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
+          <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+          <span>
+            Settling creates the real expense transaction on the chosen settlement date and deducts{" "}
+            {formatRon(totalRon)} from your balance and selected card/wallet.
+          </span>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Settled Amount ({currency})
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Settlement Date
+              </label>
+              <input
+                type="date"
+                value={settledDate}
+                onChange={(e) => setSettledDate(e.target.value)}
+                required
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Paid With
+              </label>
+              <select
+                value={cardId}
+                onChange={(e) => setCardId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              >
+                <option value="">Cash Wallet</option>
+                {cards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Category
+              </label>
+              <select
+                value={categoryId}
+                onChange={(e) => setCategoryId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              >
+                {expenseCategories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Commission / Fee (RON)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={commissionRon}
+                onChange={(e) => setCommissionRon(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+              />
+            </div>
+
+            {currency !== "RON" && (
+              <div>
+                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                  FX Rate ({currency} → RON)
+                </label>
+                <input
+                  type="number"
+                  step="0.0001"
+                  min="0.0001"
+                  value={exchangeRate}
+                  onChange={(e) => {
+                    setRateTouched(true);
+                    setExchangeRate(e.target.value);
+                  }}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                />
+                {rateLookupInfo && (
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    Closest {rateLookupInfo.source === "bnr" ? "BNR" : "ref"} rate
+                    {rateLookupInfo.rateDate ? ` (${rateLookupInfo.rateDate})` : ""}:{" "}
+                    {rateLookupInfo.rateToRon}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+              Notes
+            </label>
+            <input
+              type="text"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="e.g., Paid after salary, bank transfer ref"
+              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+            />
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
               className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
             >
-              {saving ? "Confirming..." : isIncome ? "Confirm & Receive" : "Confirm & Bill"}
+              {saving ? "Settling..." : "Settle & Deduct Balance"}
             </button>
           </div>
         </form>

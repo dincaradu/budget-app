@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   CalendarClock,
   CheckCircle2,
+  Clock,
   Lock,
   PauseCircle,
   Pencil,
@@ -33,9 +34,10 @@ import {
   RECURRING_INCOME_TYPE_OPTIONS,
   RECURRING_TYPE_OPTIONS,
   RecurringFormModal,
+  SettleRecurringDialog,
 } from "./RecurringModals";
 
-type OccurrenceFilter = "all" | "simulated" | "billed" | "skipped";
+type OccurrenceFilter = "all" | "simulated" | "unsettled" | "settled" | "skipped";
 
 /** Recurring income & expenses manager with month-by-month simulation and confirmed-occurrence locking. */
 export function RecurringTab({
@@ -73,6 +75,14 @@ export function RecurringTab({
   const [creatingType, setCreatingType] = useState<RecurringFlowType | null>(null);
   const [editingRule, setEditingRule] = useState<RecurringExpense | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<{
+    rule: RecurringExpense;
+    occurrence: RecurringOccurrence;
+  } | null>(null);
+  const [editBillTarget, setEditBillTarget] = useState<{
+    rule: RecurringExpense;
+    occurrence: RecurringOccurrence;
+  } | null>(null);
+  const [settleTarget, setSettleTarget] = useState<{
     rule: RecurringExpense;
     occurrence: RecurringOccurrence;
   } | null>(null);
@@ -117,14 +127,19 @@ export function RecurringTab({
     let monthIncomeTotalRon = 0;
     let monthExpenseTotalRon = 0;
     let monthConfirmedCount = 0;
+    let monthUnsettledCount = 0;
     let monthSimulatedCount = 0;
     for (const r of recurringExpenses) {
       const occ = r.current_month_occurrence;
       if (!occ) continue;
       if (occ.status === "billed") {
-        if (r.type === "income") monthIncomeTotalRon += occ.amount_ron;
-        else monthExpenseTotalRon += occ.amount_ron;
-        monthConfirmedCount++;
+        if (occ.is_settled === false) {
+          monthUnsettledCount++;
+        } else {
+          if (r.type === "income") monthIncomeTotalRon += occ.amount_ron;
+          else monthExpenseTotalRon += occ.amount_ron;
+          monthConfirmedCount++;
+        }
       } else if (occ.status === "simulated" && r.is_active) {
         if (r.type === "income") monthIncomeTotalRon += occ.amount_ron;
         else monthExpenseTotalRon += occ.amount_ron;
@@ -142,6 +157,7 @@ export function RecurringTab({
       monthIncomeTotalRon,
       monthExpenseTotalRon,
       monthConfirmedCount,
+      monthUnsettledCount,
       monthSimulatedCount,
     };
   }, [recurringExpenses]);
@@ -201,6 +217,12 @@ export function RecurringTab({
     onChanged();
   }
 
+  async function handleUnsettle(ruleId: string, occurrenceId: string) {
+    const updated = await api.unsettleRecurringOccurrence(ruleId, occurrenceId);
+    setDetail(updated);
+    onChanged();
+  }
+
   async function handleSkip(ruleId: string, occurrenceId: string) {
     const updated = await api.skipRecurringOccurrence(ruleId, occurrenceId);
     setDetail(updated);
@@ -250,6 +272,8 @@ export function RecurringTab({
     );
     const visibleOccurrences = occurrences.filter((occ) => {
       if (occurrenceFilter === "all") return true;
+      if (occurrenceFilter === "unsettled") return occ.status === "billed" && occ.is_settled === false;
+      if (occurrenceFilter === "settled") return occ.status === "billed" && occ.is_settled !== false;
       return occ.status === occurrenceFilter;
     });
 
@@ -389,9 +413,10 @@ export function RecurringTab({
               Occurrences Status
             </div>
             <div className="mt-1.5 text-xl font-bold text-slate-900 dark:text-slate-100">
-              {recurring.billed_count} {isIncome ? "received" : "billed"}
+              {recurring.settled_count ?? recurring.billed_count} {isIncome ? "received" : "settled"}
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              {recurring.unsettled_count ? `${recurring.unsettled_count} unsettled · ` : ""}
               {recurring.simulated_count} simulated · {recurring.skipped_count} skipped
             </div>
           </div>
@@ -418,7 +443,10 @@ export function RecurringTab({
               </p>
             </div>
             <div className="flex items-center gap-1 text-xs">
-              {(["all", "simulated", "billed", "skipped"] as const).map((f) => (
+              {(isIncome
+                ? (["all", "simulated", "settled", "skipped"] as const)
+                : (["all", "simulated", "unsettled", "settled", "skipped"] as const)
+              ).map((f) => (
                 <button
                   key={f}
                   type="button"
@@ -429,7 +457,7 @@ export function RecurringTab({
                       : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                   }`}
                 >
-                  {f === "billed" && isIncome ? "received" : f}
+                  {f === "settled" && isIncome ? "received" : f}
                 </button>
               ))}
             </div>
@@ -461,6 +489,8 @@ export function RecurringTab({
                 ) : (
                   visibleOccurrences.map((occ) => {
                     const isBilled = occ.status === "billed";
+                    const isSettled = isBilled && occ.is_settled !== false;
+                    const isUnsettled = isBilled && occ.is_settled === false;
                     const isSimulated = occ.status === "simulated";
                     const isSkipped = occ.status === "skipped";
                     const diffFromRule =
@@ -486,17 +516,26 @@ export function RecurringTab({
                         </td>
                         <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
                           {occ.effective_date}
-                          {isBilled && occ.billed_date && occ.billed_date !== occ.due_date && (
+                          {isSettled && occ.billed_date && occ.billed_date !== occ.effective_date ? (
+                            <span className="ml-1.5 text-[10px] text-slate-400">
+                              (billed {occ.billed_date})
+                            </span>
+                          ) : isBilled && occ.effective_date !== occ.due_date ? (
                             <span className="ml-1.5 text-[10px] text-slate-400">
                               (due {occ.due_date})
                             </span>
-                          )}
+                          ) : null}
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap">
-                          {isBilled ? (
+                          {isSettled ? (
                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
                               <Lock className="h-3 w-3" />
-                              {isIncome ? "Received (Locked)" : "Billed (Locked)"}
+                              {isIncome ? "Received (Locked)" : "Settled (Locked)"}
+                            </span>
+                          ) : isUnsettled ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 dark:bg-amber-950/70 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                              <Clock className="h-3 w-3" />
+                              Billed · Unsettled
                             </span>
                           ) : isSkipped ? (
                             <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 px-2.5 py-0.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
@@ -577,15 +616,57 @@ export function RecurringTab({
                               </button>
                             </div>
                           )}
-                          {isBilled && (
-                            <button
-                              type="button"
-                              onClick={() => handleUnconfirm(recurring.id, occ.id)}
-                              className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
-                            >
-                              <RotateCcw className="h-3 w-3" />
-                              Revert to Simulated
-                            </button>
+                          {isUnsettled && (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => setSettleTarget({ rule: recurring, occurrence: occ })}
+                                className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                              >
+                                <CheckCircle2 className="h-3 w-3" />
+                                Settle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditBillTarget({ rule: recurring, occurrence: occ })}
+                                title="Edit billed details"
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleUnconfirm(recurring.id, occ.id)}
+                                className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Revert
+                              </button>
+                            </div>
+                          )}
+                          {isSettled && (
+                            <div className="inline-flex items-center gap-1">
+                              {!isIncome && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleUnsettle(recurring.id, occ.id)}
+                                  title="Mark as unsettled (postpone settlement)"
+                                  className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                                >
+                                  <CalendarClock className="h-3 w-3" />
+                                  Unsettle
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleUnconfirm(recurring.id, occ.id)}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Revert to Simulated
+                              </button>
+                            </div>
                           )}
                           {isSkipped && (
                             <button
@@ -642,6 +723,73 @@ export function RecurringTab({
             onClose={() => setConfirmTarget(null)}
             onSaved={() => {
               setConfirmTarget(null);
+              loadDetail(recurring.id);
+              onChanged();
+            }}
+          />
+        )}
+
+        {editBillTarget && (
+          <ConfirmRecurringDialog
+            mode="edit_bill"
+            recurringId={editBillTarget.rule.id}
+            occurrenceId={editBillTarget.occurrence.id}
+            flowType={editBillTarget.rule.type}
+            name={editBillTarget.rule.name}
+            merchant={editBillTarget.rule.merchant}
+            periodMonth={editBillTarget.occurrence.period_month}
+            dueDate={editBillTarget.occurrence.due_date}
+            configuredAmount={editBillTarget.rule.amount}
+            currency={editBillTarget.rule.currency}
+            isVariable={editBillTarget.rule.is_variable}
+            defaultCardId={editBillTarget.rule.default_card_id}
+            defaultCategoryId={editBillTarget.rule.default_category_id}
+            initialBilledAmount={editBillTarget.occurrence.effective_amount}
+            initialBilledDate={
+              editBillTarget.occurrence.billed_date ?? editBillTarget.occurrence.due_date
+            }
+            initialCardId={editBillTarget.occurrence.billed_card_id}
+            initialCategoryId={editBillTarget.occurrence.billed_category_id}
+            initialCommissionRon={editBillTarget.occurrence.billed_commission_ron}
+            initialNotes={editBillTarget.occurrence.notes}
+            cards={cards}
+            categories={categories}
+            fxRates={fxRates}
+            onClose={() => setEditBillTarget(null)}
+            onSaved={() => {
+              setEditBillTarget(null);
+              loadDetail(recurring.id);
+              onChanged();
+            }}
+          />
+        )}
+
+        {settleTarget && (
+          <SettleRecurringDialog
+            recurringId={settleTarget.rule.id}
+            occurrenceId={settleTarget.occurrence.id}
+            name={settleTarget.rule.name}
+            merchant={settleTarget.rule.merchant}
+            periodMonth={settleTarget.occurrence.period_month}
+            billedDate={settleTarget.occurrence.billed_date ?? settleTarget.occurrence.due_date}
+            billedAmount={settleTarget.occurrence.effective_amount}
+            currency={settleTarget.rule.currency}
+            defaultCardId={
+              settleTarget.occurrence.billed_card_id !== undefined
+                ? settleTarget.occurrence.billed_card_id
+                : settleTarget.rule.default_card_id
+            }
+            defaultCategoryId={
+              settleTarget.occurrence.billed_category_id ?? settleTarget.rule.default_category_id
+            }
+            initialCommissionRon={settleTarget.occurrence.billed_commission_ron}
+            initialNotes={settleTarget.occurrence.notes}
+            cards={cards}
+            categories={categories}
+            fxRates={fxRates}
+            onClose={() => setSettleTarget(null)}
+            onSaved={() => {
+              setSettleTarget(null);
               loadDetail(recurring.id);
               onChanged();
             }}
@@ -707,7 +855,9 @@ export function RecurringTab({
             {formatRon(stats.netMonthlyEquivRon)}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {stats.monthConfirmedCount} confirmed · {stats.monthSimulatedCount} simulated in {month}
+            {stats.monthConfirmedCount} confirmed ·{" "}
+            {stats.monthUnsettledCount ? `${stats.monthUnsettledCount} unsettled · ` : ""}
+            {stats.monthSimulatedCount} simulated in {month}
           </div>
         </div>
       </div>
@@ -970,10 +1120,16 @@ export function RecurringTab({
                     <>
                       <div className="flex items-center gap-2">
                         <span className="text-slate-500 dark:text-slate-400">{month}:</span>
-                        {monthOcc.status === "billed" ? (
+                        {monthOcc.status === "billed" && monthOcc.is_settled === false ? (
+                          <span className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-300">
+                            <Clock className="h-3 w-3" />
+                            Billed · Unsettled {monthOcc.effective_amount.toFixed(2)}{" "}
+                            {monthOcc.currency}
+                          </span>
+                        ) : monthOcc.status === "billed" ? (
                           <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-300">
                             <Lock className="h-3 w-3" />
-                            {isIncome ? "Received" : "Billed"} {monthOcc.effective_amount.toFixed(2)}{" "}
+                            {isIncome ? "Received" : "Settled"} {monthOcc.effective_amount.toFixed(2)}{" "}
                             {monthOcc.currency}
                           </span>
                         ) : monthOcc.status === "skipped" ? (
@@ -1005,6 +1161,16 @@ export function RecurringTab({
                           </span>
                         )}
                       </div>
+                      {monthOcc.status === "billed" && monthOcc.is_settled === false && (
+                        <button
+                          type="button"
+                          onClick={() => setSettleTarget({ rule, occurrence: monthOcc })}
+                          className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                        >
+                          <CheckCircle2 className="h-3 w-3" />
+                          Settle
+                        </button>
+                      )}
                       {monthOcc.status === "simulated" && rule.is_active && (
                         <button
                           type="button"
@@ -1035,7 +1201,9 @@ export function RecurringTab({
                     }}
                     className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
                   >
-                    View schedule ({rule.billed_count} {isIncome ? "received" : "billed"} ·{" "}
+                    View schedule ({rule.settled_count ?? rule.billed_count}{" "}
+                    {isIncome ? "received" : "settled"}
+                    {rule.unsettled_count ? ` · ${rule.unsettled_count} unsettled` : ""} ·{" "}
                     {rule.simulated_count} simulated) →
                   </a>
 
@@ -1124,6 +1292,37 @@ export function RecurringTab({
           onClose={() => setConfirmTarget(null)}
           onSaved={() => {
             setConfirmTarget(null);
+            onChanged();
+          }}
+        />
+      )}
+
+      {settleTarget && (
+        <SettleRecurringDialog
+          recurringId={settleTarget.rule.id}
+          occurrenceId={settleTarget.occurrence.id}
+          name={settleTarget.rule.name}
+          merchant={settleTarget.rule.merchant}
+          periodMonth={settleTarget.occurrence.period_month}
+          billedDate={settleTarget.occurrence.billed_date ?? settleTarget.occurrence.due_date}
+          billedAmount={settleTarget.occurrence.effective_amount}
+          currency={settleTarget.rule.currency}
+          defaultCardId={
+            settleTarget.occurrence.billed_card_id !== undefined
+              ? settleTarget.occurrence.billed_card_id
+              : settleTarget.rule.default_card_id
+          }
+          defaultCategoryId={
+            settleTarget.occurrence.billed_category_id ?? settleTarget.rule.default_category_id
+          }
+          initialCommissionRon={settleTarget.occurrence.billed_commission_ron}
+          initialNotes={settleTarget.occurrence.notes}
+          cards={cards}
+          categories={categories}
+          fxRates={fxRates}
+          onClose={() => setSettleTarget(null)}
+          onSaved={() => {
+            setSettleTarget(null);
             onChanged();
           }}
         />

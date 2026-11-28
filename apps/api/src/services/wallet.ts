@@ -53,6 +53,7 @@ export interface TimelineRowInput {
   created_at: string;
   updated_at: string;
   is_planned: number;
+  is_unsettled?: number;
   loan_installment_status: string | null;
   loan_scheduled_due_date: string | null;
   loan_installment_number: number | null;
@@ -61,6 +62,9 @@ export interface TimelineRowInput {
   recurring_expense_type: string | null;
   recurring_income_type: string | null;
   recurring_period_month: string | null;
+  recurring_billed_date?: string | null;
+  recurring_settled_date?: string | null;
+  recurring_is_settled?: number | null;
   category_name?: string | null;
   category_color?: string | null;
   card_name?: string | null;
@@ -271,7 +275,37 @@ export function applyDynamicSimulationToTimeline(
   for (const input of sorted) {
     const { raw_fee_amount, ...base } = input;
     const isPlanned = Boolean(base.is_planned);
+    const isUnsettled = Boolean(base.is_unsettled);
     const isBenefitCard = isBenefitCardType(base.card_type);
+
+    if (isUnsettled) {
+      const currency = (base.original_currency || "RON").trim().toUpperCase() || "RON";
+      const rateInfo = fxLookup.lookupForDate(currency, base.date);
+      const originalAmount = round2(Number(base.original_amount) || 0);
+      const amountRon = round2(originalAmount * rateInfo.rateToRon);
+      const commissionRon = round2(Number(base.commission_ron) || 0);
+      const totalRon = computeTotalRon(base.type, amountRon, commissionRon);
+
+      result.push({
+        ...base,
+        original_currency: currency,
+        original_amount: originalAmount,
+        amount_ron: amountRon,
+        exchange_rate: rateInfo.rateToRon,
+        exchange_rate_source: rateInfo.source,
+        exchange_rate_date: rateInfo.rateDate,
+        commission_ron: commissionRon,
+        total_ron: totalRon,
+        balance_after_ron: null,
+        card_balance_after_ron: null,
+        wallet_coverage_status: null,
+        wallet_covered_amount: null,
+        wallet_uncovered_amount: null,
+        wallet_available_before: null,
+        uncovered_ron: null,
+      });
+      continue;
+    }
 
     if (!isPlanned) {
       const signed = base.type === "income" ? Number(base.total_ron) : -Number(base.total_ron);

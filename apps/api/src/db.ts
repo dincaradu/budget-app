@@ -371,6 +371,10 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       status TEXT NOT NULL DEFAULT 'simulated' CHECK (status IN ('simulated', 'billed', 'skipped')),
       billed_amount DOUBLE PRECISION,
       billed_date TEXT,
+      settled_date TEXT,
+      billed_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      billed_category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+      billed_commission_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
       transaction_id TEXT,
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
@@ -426,6 +430,10 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recurring_occurrence_id TEXT",
       "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'expense' CHECK (type IN ('income', 'expense'))",
       "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS income_type TEXT NOT NULL DEFAULT 'salary' CHECK (income_type IN ('salary', 'freelance', 'bonus', 'rental', 'dividend', 'pension', 'other'))",
+      "ALTER TABLE recurring_occurrences ADD COLUMN IF NOT EXISTS settled_date TEXT",
+      "ALTER TABLE recurring_occurrences ADD COLUMN IF NOT EXISTS billed_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL",
+      "ALTER TABLE recurring_occurrences ADD COLUMN IF NOT EXISTS billed_category_id TEXT REFERENCES categories(id) ON DELETE SET NULL",
+      "ALTER TABLE recurring_occurrences ADD COLUMN IF NOT EXISTS billed_commission_ron DOUBLE PRECISION NOT NULL DEFAULT 0",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS card_id TEXT REFERENCES cards(id) ON DELETE SET NULL",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS stored_filename TEXT NOT NULL DEFAULT ''",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'text/csv'",
@@ -480,6 +488,25 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "income_type",
       "TEXT NOT NULL DEFAULT 'salary' CHECK (income_type IN ('salary', 'freelance', 'bonus', 'rental', 'dividend', 'pension', 'other'))"
     );
+    await ensureSqliteColumn(db, "recurring_occurrences", "settled_date", "TEXT");
+    await ensureSqliteColumn(
+      db,
+      "recurring_occurrences",
+      "billed_card_id",
+      "TEXT REFERENCES cards(id) ON DELETE SET NULL"
+    );
+    await ensureSqliteColumn(
+      db,
+      "recurring_occurrences",
+      "billed_category_id",
+      "TEXT REFERENCES categories(id) ON DELETE SET NULL"
+    );
+    await ensureSqliteColumn(
+      db,
+      "recurring_occurrences",
+      "billed_commission_ron",
+      "DOUBLE PRECISION NOT NULL DEFAULT 0"
+    );
     await ensureSqliteColumn(
       db,
       "bank_imports",
@@ -527,6 +554,10 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       await db.execute("PRAGMA foreign_keys = ON");
     }
   }
+
+  await db.execute(
+    "UPDATE recurring_occurrences SET settled_date = billed_date WHERE status = 'billed' AND transaction_id IS NOT NULL AND settled_date IS NULL"
+  );
 
   const indexStatements = [
     "CREATE INDEX IF NOT EXISTS idx_fx_rate_history_date ON fx_rate_history(rate_date DESC)",

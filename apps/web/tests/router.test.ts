@@ -121,6 +121,10 @@ describe("URL router helpers", () => {
       bankStatus: "unmatched",
     });
 
+    expect(
+      parseRoute("/timeline", "?status=unsettled", DEFAULT_MONTH).txStatus
+    ).toBe("unsettled");
+
     // Invalid values fall back to defaults
     expect(
       parseRoute(
@@ -195,6 +199,7 @@ describe("URL router helpers", () => {
       "/recurring/rec_abc_123?month=2026-04",
       "/timeline",
       "/timeline?month=2026-05&type=expense&status=unmatched&card=card_1&q=mega+image",
+      "/timeline?status=unsettled",
       "/bank",
       "/bank?month=2026-05&status=all",
       "/receipts",

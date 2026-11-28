@@ -64,6 +64,7 @@ const TRANSACTION_LEDGER_CTE = `
   WITH ledger AS (
     SELECT t.*,
            0 as is_planned,
+           0 as is_unsettled,
            li_paid.status as loan_installment_status,
            li_paid.scheduled_due_date as loan_scheduled_due_date,
            li_paid.installment_number as loan_installment_number,
@@ -72,6 +73,9 @@ const TRANSACTION_LEDGER_CTE = `
            re_billed.expense_type as recurring_expense_type,
            re_billed.income_type as recurring_income_type,
            ro_billed.period_month as recurring_period_month,
+           ro_billed.billed_date as recurring_billed_date,
+           ro_billed.settled_date as recurring_settled_date,
+           CASE WHEN ro_billed.id IS NOT NULL THEN 1 ELSE NULL END as recurring_is_settled,
            CAST(
              ROUND(
                CAST(
@@ -791,6 +795,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
     status: RecurringOccurrenceStatus;
     billed_amount: number | null;
     billed_date: string | null;
+    settled_date: string | null;
+    billed_card_id: string | null;
+    billed_category_id: string | null;
+    billed_commission_ron: number;
     transaction_id: string | null;
     notes: string;
     created_at: string;
@@ -922,6 +930,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
               t.created_at,
               t.updated_at,
               0 as is_planned,
+              0 as is_unsettled,
               li_paid.status as loan_installment_status,
               li_paid.scheduled_due_date as loan_scheduled_due_date,
               li_paid.installment_number as loan_installment_number,
@@ -930,6 +939,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
               re_billed.expense_type as recurring_expense_type,
               re_billed.income_type as recurring_income_type,
               ro_billed.period_month as recurring_period_month,
+              ro_billed.billed_date as recurring_billed_date,
+              ro_billed.settled_date as recurring_settled_date,
+              CASE WHEN ro_billed.id IS NOT NULL THEN 1 ELSE NULL END as recurring_is_settled,
               c.name as category_name,
               c.color as category_color,
               card.name as card_name,
@@ -964,7 +976,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
       };
     }
 
-    const [loanRows, recurringRows] = await Promise.all([
+    const [loanRows, recurringRows, unsettledRecurringRows] = await Promise.all([
       db.queryAll<TimelineRowInput>(
         `SELECT ('plan_' || li.id) as id,
                 'expense' as type,
@@ -995,6 +1007,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 li.created_at as created_at,
                 li.updated_at as updated_at,
                 1 as is_planned,
+                0 as is_unsettled,
                 li.status as loan_installment_status,
                 li.scheduled_due_date as loan_scheduled_due_date,
                 li.installment_number as loan_installment_number,
@@ -1003,6 +1016,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 CAST(NULL AS TEXT) as recurring_expense_type,
                 CAST(NULL AS TEXT) as recurring_income_type,
                 CAST(NULL AS TEXT) as recurring_period_month,
+                CAST(NULL AS TEXT) as recurring_billed_date,
+                CAST(NULL AS TEXT) as recurring_settled_date,
+                CAST(NULL AS INTEGER) as recurring_is_settled,
                 c.name as category_name,
                 c.color as category_color,
                 card.name as card_name,
@@ -1046,6 +1062,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 ro.created_at as created_at,
                 ro.updated_at as updated_at,
                 1 as is_planned,
+                0 as is_unsettled,
                 CAST(NULL AS TEXT) as loan_installment_status,
                 CAST(NULL AS TEXT) as loan_scheduled_due_date,
                 CAST(NULL AS INTEGER) as loan_installment_number,
@@ -1054,6 +1071,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 re.expense_type as recurring_expense_type,
                 re.income_type as recurring_income_type,
                 ro.period_month as recurring_period_month,
+                CAST(NULL AS TEXT) as recurring_billed_date,
+                CAST(NULL AS TEXT) as recurring_settled_date,
+                CAST(NULL AS INTEGER) as recurring_is_settled,
                 c.name as category_name,
                 c.color as category_color,
                 card.name as card_name,
@@ -1067,10 +1087,65 @@ export function createApp(db: DbClient, options?: AppOptions) {
          LEFT JOIN cards card ON card.id = re.default_card_id
          WHERE ro.status = 'simulated' AND re.is_active = 1`
       ),
+      db.queryAll<TimelineRowInput>(
+        `SELECT ('unsettled_' || ro.id) as id,
+                re.type as type,
+                COALESCE(ro.billed_date, ro.due_date) as date,
+                re.name as description,
+                re.merchant as merchant,
+                COALESCE(ro.billed_category_id, re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END) as category_id,
+                ro.billed_card_id as card_id,
+                CAST(ROUND(CAST(COALESCE(ro.billed_amount, re.amount) AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
+                re.currency as original_currency,
+                CAST(0 AS DOUBLE PRECISION) as amount_ron,
+                CAST(1 AS DOUBLE PRECISION) as exchange_rate,
+                'manual' as exchange_rate_source,
+                CAST(NULL AS TEXT) as exchange_rate_date,
+                CAST(ROUND(CAST(COALESCE(ro.billed_commission_ron, 0) AS NUMERIC), 2) AS DOUBLE PRECISION) as commission_ron,
+                CAST(0 AS DOUBLE PRECISION) as total_ron,
+                CAST(0 AS DOUBLE PRECISION) as raw_fee_amount,
+                'manual' as source,
+                'unmatched' as reconciliation_status,
+                CAST(NULL AS TEXT) as receipt_id,
+                CAST(NULL AS TEXT) as bank_entry_id,
+                CAST(NULL AS TEXT) as loan_id,
+                CAST(NULL AS TEXT) as loan_installment_id,
+                CAST(NULL AS TEXT) as loan_prepayment_id,
+                re.id as recurring_expense_id,
+                ro.id as recurring_occurrence_id,
+                ro.notes as notes,
+                ro.created_at as created_at,
+                ro.updated_at as updated_at,
+                0 as is_planned,
+                1 as is_unsettled,
+                CAST(NULL AS TEXT) as loan_installment_status,
+                CAST(NULL AS TEXT) as loan_scheduled_due_date,
+                CAST(NULL AS INTEGER) as loan_installment_number,
+                ro.status as recurring_occurrence_status,
+                re.is_variable as recurring_is_variable,
+                re.expense_type as recurring_expense_type,
+                re.income_type as recurring_income_type,
+                ro.period_month as recurring_period_month,
+                ro.billed_date as recurring_billed_date,
+                ro.settled_date as recurring_settled_date,
+                0 as recurring_is_settled,
+                c.name as category_name,
+                c.color as category_color,
+                card.name as card_name,
+                card.card_type as card_type,
+                card.color as card_color,
+                card.last4 as card_last4,
+                0 as receipt_item_count
+         FROM recurring_occurrences ro
+         JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
+         LEFT JOIN categories c ON c.id = COALESCE(ro.billed_category_id, re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END)
+         LEFT JOIN cards card ON card.id = ro.billed_card_id
+         WHERE ro.status = 'billed' AND ro.transaction_id IS NULL`
+      ),
     ]);
 
     const rows = applyDynamicSimulationToTimeline(
-      [...realRows, ...loanRows, ...recurringRows],
+      [...realRows, ...loanRows, ...recurringRows, ...unsettledRecurringRows],
       walletSummary,
       fxLookup,
       benefitCardInitialBalances
@@ -1083,12 +1158,23 @@ export function createApp(db: DbClient, options?: AppOptions) {
     rule: RecurringExpenseRow,
     fxLookup: FxRateLookup,
     simulatedMap: Map<string, DynamicTimelineRow>,
+    unsettledMap: Map<string, DynamicTimelineRow>,
     billedTxMap: Map<string, { amount_ron: number; exchange_rate: number; exchange_rate_date: string | null; exchange_rate_source: string }>
   ) {
+    const isSettled = occ.status === "billed" && Boolean(occ.transaction_id);
+    const baseExtra = {
+      is_settled: isSettled,
+      settled_date: occ.settled_date ?? null,
+      billed_card_id: occ.billed_card_id ?? null,
+      billed_category_id: occ.billed_category_id ?? null,
+      billed_commission_ron: round2(Number(occ.billed_commission_ron) || 0),
+    };
+
     const sim = simulatedMap.get(occ.id);
     if (occ.status === "simulated" && sim) {
       return {
         ...occ,
+        ...baseExtra,
         effective_amount: sim.original_amount,
         effective_date: sim.date,
         currency: rule.currency,
@@ -1102,17 +1188,47 @@ export function createApp(db: DbClient, options?: AppOptions) {
       };
     }
 
+    if (occ.status === "billed" && !occ.transaction_id) {
+      const unsettled = unsettledMap.get(occ.id);
+      const effectiveAmount =
+        occ.billed_amount !== null ? round2(Number(occ.billed_amount)) : round2(Number(rule.amount));
+      const effectiveDate = occ.billed_date ?? occ.due_date;
+      const rateInfo = fxLookup.lookupForDate(rule.currency, effectiveDate);
+      const fxRateToRon = unsettled ? Number(unsettled.exchange_rate) : rateInfo.rateToRon;
+      const amountRon = unsettled
+        ? round2(Number(unsettled.amount_ron))
+        : round2(effectiveAmount * fxRateToRon);
+      return {
+        ...occ,
+        ...baseExtra,
+        effective_amount: effectiveAmount,
+        effective_date: effectiveDate,
+        currency: rule.currency,
+        fx_rate_to_ron: fxRateToRon,
+        fx_rate_date: unsettled ? unsettled.exchange_rate_date : rateInfo.rateDate,
+        fx_rate_source: unsettled ? unsettled.exchange_rate_source : rateInfo.source,
+        amount_ron: amountRon,
+        wallet_coverage_status: null,
+        wallet_covered_amount: null,
+        wallet_uncovered_amount: null,
+      };
+    }
+
     const effectiveAmount =
       occ.status === "billed" && occ.billed_amount !== null
         ? round2(Number(occ.billed_amount))
         : round2(Number(rule.amount));
-    const effectiveDate = occ.status === "billed" && occ.billed_date ? occ.billed_date : occ.due_date;
+    const effectiveDate =
+      occ.status === "billed"
+        ? (occ.settled_date ?? occ.billed_date ?? occ.due_date)
+        : occ.due_date;
     const billedTx = occ.transaction_id ? billedTxMap.get(occ.transaction_id) : undefined;
     const rateInfo = fxLookup.lookupForDate(rule.currency, effectiveDate);
     const fxRateToRon = billedTx ? Number(billedTx.exchange_rate) : rateInfo.rateToRon;
     const amountRon = billedTx ? round2(Number(billedTx.amount_ron)) : round2(effectiveAmount * fxRateToRon);
     return {
       ...occ,
+      ...baseExtra,
       effective_amount: effectiveAmount,
       effective_date: effectiveDate,
       currency: rule.currency,
@@ -1136,6 +1252,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
     targetMonth: string,
     fxLookup: FxRateLookup,
     simulatedMap: Map<string, DynamicTimelineRow>,
+    unsettledMap: Map<string, DynamicTimelineRow>,
     billedTxMap: Map<string, { amount_ron: number; exchange_rate: number; exchange_rate_date: string | null; exchange_rate_source: string }>
   ) {
     const occurrences = await db.queryAll<RecurringOccurrenceRow>(
@@ -1145,9 +1262,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
     const fxRateToRon = fxLookup.lookupForDate(rule.currency).rateToRon;
 
     const enrichedOccurrences = occurrences.map((occ) =>
-      formatOccurrenceWithRule(occ, rule, fxLookup, simulatedMap, billedTxMap)
+      formatOccurrenceWithRule(occ, rule, fxLookup, simulatedMap, unsettledMap, billedTxMap)
     );
     const billedCount = enrichedOccurrences.filter((o) => o.status === "billed").length;
+    const settledCount = enrichedOccurrences.filter((o) => o.status === "billed" && o.is_settled).length;
+    const unsettledCount = enrichedOccurrences.filter((o) => o.status === "billed" && !o.is_settled).length;
     const simulatedCount = enrichedOccurrences.filter((o) => o.status === "simulated").length;
     const skippedCount = enrichedOccurrences.filter((o) => o.status === "skipped").length;
     const currentMonthOccurrence =
@@ -1176,6 +1295,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
       amount_ron: amountRon,
       monthly_equivalent_ron: monthlyEquivalentRon,
       billed_count: billedCount,
+      settled_count: settledCount,
+      unsettled_count: unsettledCount,
       simulated_count: simulatedCount,
       skipped_count: skippedCount,
       current_month_occurrence: currentMonthOccurrence,
@@ -1186,6 +1307,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
   async function buildRecurringSimulationContext() {
     const { rows, fxLookup } = await loadDynamicTimeline(true);
     const simulatedMap = new Map<string, DynamicTimelineRow>();
+    const unsettledMap = new Map<string, DynamicTimelineRow>();
     const billedTxMap = new Map<
       string,
       {
@@ -1198,7 +1320,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
     for (const r of rows) {
       if (r.is_planned && r.recurring_occurrence_id) {
         simulatedMap.set(r.recurring_occurrence_id, r);
-      } else if (!r.is_planned && r.recurring_occurrence_id) {
+      } else if (r.is_unsettled && r.recurring_occurrence_id) {
+        unsettledMap.set(r.recurring_occurrence_id, r);
+      } else if (!r.is_planned && !r.is_unsettled && r.recurring_occurrence_id) {
         billedTxMap.set(r.id, {
           amount_ron: r.amount_ron,
           exchange_rate: r.exchange_rate,
@@ -1207,7 +1331,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         });
       }
     }
-    return { fxLookup, simulatedMap, billedTxMap };
+    return { fxLookup, simulatedMap, unsettledMap, billedTxMap };
   }
 
   async function listRecurringEnriched(
@@ -1248,7 +1372,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
     return Promise.all(
       rules.map((r) =>
-        buildRecurringSummary(r, targetMonth, ctx.fxLookup, ctx.simulatedMap, ctx.billedTxMap)
+        buildRecurringSummary(
+          r,
+          targetMonth,
+          ctx.fxLookup,
+          ctx.simulatedMap,
+          ctx.unsettledMap,
+          ctx.billedTxMap
+        )
       )
     );
   }
@@ -1294,11 +1425,19 @@ export function createApp(db: DbClient, options?: AppOptions) {
       effectiveTarget,
       ctx.fxLookup,
       ctx.simulatedMap,
+      ctx.unsettledMap,
       ctx.billedTxMap
     );
 
     const occurrences = rawOccurrences.map((occ) =>
-      formatOccurrenceWithRule(occ, ruleRow, ctx.fxLookup, ctx.simulatedMap, ctx.billedTxMap)
+      formatOccurrenceWithRule(
+        occ,
+        ruleRow,
+        ctx.fxLookup,
+        ctx.simulatedMap,
+        ctx.unsettledMap,
+        ctx.billedTxMap
+      )
     );
 
     return { recurring, occurrences };
@@ -3264,6 +3403,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
 
         const flowType: RecurringFlowType = rule.type === "income" ? "income" : "expense";
+        const shouldSettle = body.settle !== false;
+        if (flowType === "income" && !shouldSettle) {
+          set.status = 400;
+          return { error: "Only recurring expenses can be confirmed as unsettled" };
+        }
+
         const cardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : rule.default_card_id;
         if (cardId && !(await cardExists(cardId))) {
@@ -3289,6 +3434,33 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const originalAmount = round2(
           body.amount !== undefined ? body.amount : Number(rule.amount)
         );
+        const commissionRon = round2(body.commissionRon ?? 0);
+        const notes = (body.notes ?? occ.notes ?? rule.notes ?? "").trim();
+
+        if (!shouldSettle) {
+          await db.execute(
+            `UPDATE recurring_occurrences SET
+              status = 'billed',
+              billed_amount = $1,
+              billed_date = $2,
+              settled_date = NULL,
+              transaction_id = NULL,
+              billed_card_id = $3,
+              billed_category_id = $4,
+              billed_commission_ron = $5,
+              notes = $6,
+              updated_at = $7
+             WHERE id = $8`,
+            [originalAmount, billedDate, cardId, categoryId, commissionRon, notes, now, occ.id]
+          );
+
+          return {
+            ...(await getRecurringDetail(rule.id)),
+            transaction: null,
+          };
+        }
+
+        const settledDate = body.settledDate?.trim() || billedDate;
         const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
           await normalizeToRon(
             db,
@@ -3296,12 +3468,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
             rule.currency,
             body.amountRon,
             body.exchangeRate,
-            billedDate
+            settledDate
           );
-        const commissionRon = round2(body.commissionRon ?? 0);
         const totalRon = computeTotalRon(flowType, amountRon, commissionRon);
         const txId = newId("tx");
-        const notes = (body.notes ?? occ.notes ?? rule.notes ?? "").trim();
 
         await db.execute(
           `INSERT INTO transactions (
@@ -3315,7 +3485,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           [
             txId,
             flowType,
-            billedDate,
+            settledDate,
             rule.name,
             rule.merchant,
             categoryId,
@@ -3341,11 +3511,26 @@ export function createApp(db: DbClient, options?: AppOptions) {
             status = 'billed',
             billed_amount = $1,
             billed_date = $2,
-            transaction_id = $3,
-            notes = $4,
-            updated_at = $5
-           WHERE id = $6`,
-          [originalAmount, billedDate, txId, notes, now, occ.id]
+            settled_date = $3,
+            transaction_id = $4,
+            billed_card_id = $5,
+            billed_category_id = $6,
+            billed_commission_ron = $7,
+            notes = $8,
+            updated_at = $9
+           WHERE id = $10`,
+          [
+            originalAmount,
+            billedDate,
+            settledDate,
+            txId,
+            cardId,
+            categoryId,
+            commissionRon,
+            notes,
+            now,
+            occ.id,
+          ]
         );
 
         return {
@@ -3357,6 +3542,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         body: t.Object({
           amount: t.Optional(t.Number({ minimum: 0.01 })),
           billedDate: t.Optional(t.String()),
+          settledDate: t.Optional(t.String()),
+          settle: t.Optional(t.Boolean()),
           cardId: t.Optional(t.Nullable(t.String())),
           categoryId: t.Optional(t.Nullable(t.String())),
           amountRon: t.Optional(t.Number({ minimum: 0 })),
@@ -3364,6 +3551,308 @@ export function createApp(db: DbClient, options?: AppOptions) {
           commissionRon: t.Optional(t.Number({ minimum: 0 })),
           notes: t.Optional(t.String()),
         }),
+      }
+    )
+    .patch(
+      "/api/recurring-expenses/:id/occurrences/:occurrenceId/bill",
+      async ({ params, body, set }) => {
+        const rule = await db.queryOne<RecurringExpenseRow>(
+          "SELECT * FROM recurring_expenses WHERE id = $1",
+          [params.id]
+        );
+        if (!rule) {
+          set.status = 404;
+          return { error: "Recurring rule not found" };
+        }
+        const occ = await db.queryOne<RecurringOccurrenceRow>(
+          "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
+          [params.occurrenceId, params.id]
+        );
+        if (!occ) {
+          set.status = 404;
+          return { error: "Occurrence not found" };
+        }
+        if (occ.status !== "billed" || occ.transaction_id) {
+          set.status = 400;
+          return { error: "Only billed unsettled occurrences can be edited via bill endpoint" };
+        }
+
+        const cardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : occ.billed_card_id;
+        if (cardId && !(await cardExists(cardId))) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId))) {
+          set.status = 400;
+          return { error: "Category not found" };
+        }
+        const categoryId =
+          body.categoryId !== undefined ? body.categoryId : occ.billed_category_id;
+        const originalAmount =
+          body.amount !== undefined
+            ? round2(body.amount)
+            : round2(Number(occ.billed_amount ?? rule.amount));
+        const billedDate = body.billedDate?.trim() || occ.billed_date || occ.due_date;
+        const commissionRon =
+          body.commissionRon !== undefined
+            ? round2(body.commissionRon)
+            : round2(Number(occ.billed_commission_ron ?? 0));
+        const notes = body.notes !== undefined ? body.notes.trim() : occ.notes;
+        const now = new Date().toISOString();
+
+        await db.execute(
+          `UPDATE recurring_occurrences SET
+            billed_amount = $1,
+            billed_date = $2,
+            billed_card_id = $3,
+            billed_category_id = $4,
+            billed_commission_ron = $5,
+            notes = $6,
+            updated_at = $7
+           WHERE id = $8`,
+          [originalAmount, billedDate, cardId, categoryId, commissionRon, notes, now, occ.id]
+        );
+
+        return getRecurringDetail(rule.id);
+      },
+      {
+        body: t.Object({
+          amount: t.Optional(t.Number({ minimum: 0.01 })),
+          billedDate: t.Optional(t.String()),
+          cardId: t.Optional(t.Nullable(t.String())),
+          categoryId: t.Optional(t.Nullable(t.String())),
+          commissionRon: t.Optional(t.Number({ minimum: 0 })),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/recurring-expenses/:id/occurrences/:occurrenceId/settle",
+      async ({ params, body, set }) => {
+        const rule = await db.queryOne<RecurringExpenseRow>(
+          "SELECT * FROM recurring_expenses WHERE id = $1",
+          [params.id]
+        );
+        if (!rule) {
+          set.status = 404;
+          return { error: "Recurring rule not found" };
+        }
+        const occ = await db.queryOne<RecurringOccurrenceRow>(
+          "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
+          [params.occurrenceId, params.id]
+        );
+        if (!occ) {
+          set.status = 404;
+          return { error: "Occurrence not found" };
+        }
+        if (occ.status !== "billed") {
+          set.status = 400;
+          return { error: "Occurrence must be billed before settling" };
+        }
+        if (occ.transaction_id) {
+          set.status = 400;
+          return { error: "Occurrence is already settled" };
+        }
+
+        const flowType: RecurringFlowType = rule.type === "income" ? "income" : "expense";
+        const cardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : occ.billed_card_id;
+        if (cardId && !(await cardExists(cardId))) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId))) {
+          set.status = 400;
+          return { error: "Category not found" };
+        }
+        const categoryId =
+          body.categoryId !== undefined
+            ? body.categoryId
+            : (occ.billed_category_id ??
+              (await resolveRecurringCategoryId(
+                flowType,
+                rule.expense_type,
+                rule.income_type ?? "salary",
+                rule.default_category_id
+              )));
+
+        const now = new Date().toISOString();
+        const settledDate = body.settledDate?.trim() || new Date().toISOString().slice(0, 10);
+        const originalAmount = round2(
+          body.amount !== undefined
+            ? body.amount
+            : Number(occ.billed_amount ?? rule.amount)
+        );
+        const commissionRon = round2(
+          body.commissionRon !== undefined
+            ? body.commissionRon
+            : Number(occ.billed_commission_ron ?? 0)
+        );
+        const notes = (body.notes ?? occ.notes ?? rule.notes ?? "").trim();
+
+        const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+          await normalizeToRon(
+            db,
+            originalAmount,
+            rule.currency,
+            body.amountRon,
+            body.exchangeRate,
+            settledDate
+          );
+        const totalRon = computeTotalRon(flowType, amountRon, commissionRon);
+        const txId = newId("tx");
+
+        await db.execute(
+          `INSERT INTO transactions (
+            id, type, date, description, merchant, category_id, card_id,
+            original_amount, original_currency, amount_ron, exchange_rate,
+            exchange_rate_source, exchange_rate_date,
+            commission_ron, total_ron, source, reconciliation_status,
+            receipt_id, bank_entry_id, recurring_expense_id, recurring_occurrence_id,
+            notes, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'manual', 'unmatched', NULL, NULL, $16, $17, $18, $19, $20)`,
+          [
+            txId,
+            flowType,
+            settledDate,
+            rule.name,
+            rule.merchant,
+            categoryId,
+            cardId,
+            originalAmount,
+            rule.currency,
+            amountRon,
+            exchangeRate,
+            exchangeRateSource,
+            exchangeRateDate,
+            commissionRon,
+            totalRon,
+            rule.id,
+            occ.id,
+            notes,
+            now,
+            now,
+          ]
+        );
+
+        await db.execute(
+          `UPDATE recurring_occurrences SET
+            billed_amount = $1,
+            settled_date = $2,
+            transaction_id = $3,
+            billed_card_id = $4,
+            billed_category_id = $5,
+            billed_commission_ron = $6,
+            notes = $7,
+            updated_at = $8
+           WHERE id = $9`,
+          [
+            originalAmount,
+            settledDate,
+            txId,
+            cardId,
+            categoryId,
+            commissionRon,
+            notes,
+            now,
+            occ.id,
+          ]
+        );
+
+        return {
+          ...(await getRecurringDetail(rule.id)),
+          transaction: await getTransactionById(txId),
+        };
+      },
+      {
+        body: t.Object({
+          settledDate: t.Optional(t.String()),
+          amount: t.Optional(t.Number({ minimum: 0.01 })),
+          cardId: t.Optional(t.Nullable(t.String())),
+          categoryId: t.Optional(t.Nullable(t.String())),
+          amountRon: t.Optional(t.Number({ minimum: 0 })),
+          exchangeRate: t.Optional(t.Number({ minimum: 0 })),
+          commissionRon: t.Optional(t.Number({ minimum: 0 })),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/recurring-expenses/:id/occurrences/:occurrenceId/unsettle",
+      async ({ params, set }) => {
+        const rule = await db.queryOne<RecurringExpenseRow>(
+          "SELECT * FROM recurring_expenses WHERE id = $1",
+          [params.id]
+        );
+        if (!rule) {
+          set.status = 404;
+          return { error: "Recurring rule not found" };
+        }
+        if (rule.type === "income") {
+          set.status = 400;
+          return { error: "Only recurring expenses can be marked as unsettled" };
+        }
+        const occ = await db.queryOne<RecurringOccurrenceRow>(
+          "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
+          [params.occurrenceId, params.id]
+        );
+        if (!occ) {
+          set.status = 404;
+          return { error: "Occurrence not found" };
+        }
+        if (occ.status !== "billed" || !occ.transaction_id) {
+          set.status = 400;
+          return { error: "Occurrence is not currently settled" };
+        }
+
+        const existingTx = await db.queryOne<{
+          original_amount: number;
+          card_id: string | null;
+          category_id: string | null;
+          commission_ron: number;
+          notes: string;
+        }>(
+          "SELECT original_amount, card_id, category_id, commission_ron, notes FROM transactions WHERE id = $1",
+          [occ.transaction_id]
+        );
+
+        await db.execute(
+          "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
+          [occ.transaction_id]
+        );
+        await db.execute("DELETE FROM transactions WHERE id = $1", [occ.transaction_id]);
+
+        const now = new Date().toISOString();
+        const billedAmount =
+          existingTx !== null
+            ? round2(Number(existingTx.original_amount))
+            : occ.billed_amount !== null
+              ? round2(Number(occ.billed_amount))
+              : round2(Number(rule.amount));
+        const billedCardId = existingTx ? existingTx.card_id : occ.billed_card_id;
+        const billedCategoryId = existingTx ? existingTx.category_id : occ.billed_category_id;
+        const billedCommissionRon = existingTx
+          ? round2(Number(existingTx.commission_ron))
+          : round2(Number(occ.billed_commission_ron ?? 0));
+        const notes = existingTx ? existingTx.notes : occ.notes;
+
+        await db.execute(
+          `UPDATE recurring_occurrences SET
+            status = 'billed',
+            billed_amount = $1,
+            settled_date = NULL,
+            transaction_id = NULL,
+            billed_card_id = $2,
+            billed_category_id = $3,
+            billed_commission_ron = $4,
+            notes = $5,
+            updated_at = $6
+           WHERE id = $7`,
+          [billedAmount, billedCardId, billedCategoryId, billedCommissionRon, notes, now, occ.id]
+        );
+
+        return getRecurringDetail(params.id);
       }
     )
     .post(
@@ -3396,6 +3885,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
             status = 'simulated',
             billed_amount = NULL,
             billed_date = NULL,
+            settled_date = NULL,
+            billed_card_id = NULL,
+            billed_category_id = NULL,
+            billed_commission_ron = 0,
             transaction_id = NULL,
             updated_at = $1
            WHERE id = $2`,
@@ -3487,7 +3980,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
             return false;
           }
         }
-        if (
+        if (query.status === "unsettled") {
+          if (!t.is_unsettled) return false;
+        } else if (
           query.status &&
           (query.status === "matched" || query.status === "unmatched") &&
           t.reconciliation_status !== query.status
@@ -3708,13 +4203,25 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
 
         if (existing.recurring_occurrence_id) {
+          const nextCatId =
+            body.categoryId !== undefined ? body.categoryId : existing.category_id;
           await db.execute(
             `UPDATE recurring_occurrences SET
-              billed_amount = $1, billed_date = $2, notes = $3, updated_at = $4
-             WHERE id = $5`,
+              billed_amount = $1,
+              billed_date = CASE WHEN billed_date IS NULL OR billed_date = settled_date THEN $2 ELSE billed_date END,
+              settled_date = $2,
+              billed_card_id = $3,
+              billed_category_id = $4,
+              billed_commission_ron = $5,
+              notes = $6,
+              updated_at = $7
+             WHERE id = $8`,
             [
               nextOriginalAmount,
               nextDate,
+              nextCardId,
+              nextCatId,
+              commissionRon,
               body.notes?.trim() ?? existing.notes,
               now,
               existing.recurring_occurrence_id,
@@ -3768,6 +4275,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
             status = 'simulated',
             billed_amount = NULL,
             billed_date = NULL,
+            settled_date = NULL,
+            billed_card_id = NULL,
+            billed_category_id = NULL,
+            billed_commission_ron = 0,
             transaction_id = NULL,
             updated_at = $1
            WHERE id = $2`,
@@ -4610,7 +5121,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
       const fxLookup = await buildFxRateLookup(db);
       const walletSummary = await getWalletSummary(db, fxLookup);
       const { rows: timeline } = await loadDynamicTimeline(true, fxLookup, walletSummary);
-      const monthFlows = timeline.filter((t) => t.date.startsWith(month));
+      const settledOrPlannedTimeline = timeline.filter((t) => !t.is_unsettled);
+      const monthFlows = settledOrPlannedTimeline.filter((t) => t.date.startsWith(month));
 
       let incomeRonRaw = 0;
       let expensePrincipalRonRaw = 0;
@@ -4706,7 +5218,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         let mIncome = 0;
         let mExpense = 0;
         let mCommission = 0;
-        for (const t of timeline) {
+        for (const t of settledOrPlannedTimeline) {
           if (!t.date.startsWith(m)) continue;
           if (t.type === "income") mIncome += t.total_ron;
           else mExpense += t.total_ron;
@@ -4832,6 +5344,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         active_expense_count: number;
         simulated_count: number;
         billed_count: number;
+        unsettled_count: number;
       }>(
         `SELECT
           (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE is_active = 1) as active_count,
@@ -4847,14 +5360,22 @@ export function createApp(db: DbClient, options?: AppOptions) {
             SELECT CAST(COUNT(*) AS INTEGER)
             FROM recurring_occurrences ro
             WHERE ro.period_month = $1 AND ro.status = 'billed'
-          ), 0) as billed_count`,
+          ), 0) as billed_count,
+          COALESCE((
+            SELECT CAST(COUNT(*) AS INTEGER)
+            FROM recurring_occurrences ro
+            WHERE ro.period_month = $1 AND ro.status = 'billed' AND ro.transaction_id IS NULL
+          ), 0) as unsettled_count`,
         [month]
       ))!;
       let recurringMonthlyIncomeRon = 0;
       let recurringMonthlyExpensesRon = 0;
+      let recurringMonthlyUnsettledRon = 0;
       for (const t of timeline) {
         if (t.recurring_expense_id && t.recurring_period_month === month) {
-          if (t.type === "income") {
+          if (t.is_unsettled) {
+            recurringMonthlyUnsettledRon += t.total_ron;
+          } else if (t.type === "income") {
             recurringMonthlyIncomeRon += t.total_ron;
           } else {
             recurringMonthlyExpensesRon += t.total_ron;
@@ -4872,6 +5393,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         monthlyTotalRon: round2(recurringMonthlyExpensesRon),
         simulatedCount: Number(recurringCountsRow.simulated_count) || 0,
         billedCount: Number(recurringCountsRow.billed_count) || 0,
+        unsettledCount: Number(recurringCountsRow.unsettled_count) || 0,
+        unsettledRon: round2(recurringMonthlyUnsettledRon),
       };
 
       const netRon = round2(incomeRonSummary - expensesTotalSummary);

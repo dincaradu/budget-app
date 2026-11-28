@@ -20,7 +20,7 @@ import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../rou
 import { isBenefitCardType, type Card, type Category, type FxRate, type Loan, type Transaction, type WalletSummary } from "../types";
 import { DelayLoanInstallmentDialog, PayLoanInstallmentDialog } from "./LoanModals";
 import { formatMonthLabel, shiftMonth } from "./MonthPicker";
-import { ConfirmRecurringDialog } from "./RecurringModals";
+import { ConfirmRecurringDialog, SettleRecurringDialog } from "./RecurringModals";
 import { TransactionModal } from "./TransactionModal";
 
 export interface MonthlyTransactionGroup {
@@ -28,6 +28,8 @@ export interface MonthlyTransactionGroup {
   transactions: Transaction[];
   incomeRon: number;
   expenseRon: number;
+  unsettledExpenseRon: number;
+  unsettledCount: number;
 }
 
 export interface TimelineRange {
@@ -81,6 +83,8 @@ export function groupTransactionsByMonth(
       transactions: [],
       incomeRon: 0,
       expenseRon: 0,
+      unsettledExpenseRon: 0,
+      unsettledCount: 0,
     });
   }
 
@@ -89,7 +93,10 @@ export function groupTransactionsByMonth(
     const group = byMonth.get(txMonth);
     if (!group) continue;
     group.transactions.push(tx);
-    if (tx.type === "income") {
+    if (tx.is_unsettled) {
+      group.unsettledExpenseRon += tx.total_ron;
+      group.unsettledCount += 1;
+    } else if (tx.type === "income") {
       group.incomeRon += tx.total_ron;
     } else {
       group.expenseRon += tx.total_ron;
@@ -162,6 +169,8 @@ export function TransactionsTab({
   const [delayTx, setDelayTx] = useState<Transaction | null>(null);
   const [payTx, setPayTx] = useState<Transaction | null>(null);
   const [confirmRecurringTx, setConfirmRecurringTx] = useState<Transaction | null>(null);
+  const [editBillRecurringTx, setEditBillRecurringTx] = useState<Transaction | null>(null);
+  const [settleRecurringTx, setSettleRecurringTx] = useState<Transaction | null>(null);
 
   const defaultRange = getDefaultTimelineRange(month);
   const [fromMonth, setFromMonth] = useState(defaultRange.fromMonth);
@@ -282,6 +291,18 @@ export function TransactionsTab({
     await handleMutated();
   }
 
+  async function handleUnconfirmRecurring(tx: Transaction) {
+    if (!tx.recurring_expense_id || !tx.recurring_occurrence_id) return;
+    await api.unconfirmRecurringOccurrence(tx.recurring_expense_id, tx.recurring_occurrence_id);
+    await handleMutated();
+  }
+
+  async function handleUnsettleRecurring(tx: Transaction) {
+    if (!tx.recurring_expense_id || !tx.recurring_occurrence_id) return;
+    await api.unsettleRecurringOccurrence(tx.recurring_expense_id, tx.recurring_occurrence_id);
+    await handleMutated();
+  }
+
   const selectedFilterCard = cards.find((c) => c.id === filterCardId);
   const filteringBenefitCard = Boolean(
     selectedFilterCard && isBenefitCardType(selectedFilterCard.card_type)
@@ -292,7 +313,11 @@ export function TransactionsTab({
 
   const visibleTransactions = activeTransactions.filter((t) => {
     if (filterType !== "all" && t.type !== filterType) return false;
-    if (filterStatus !== "all" && t.reconciliation_status !== filterStatus) return false;
+    if (filterStatus === "unsettled") {
+      if (!t.is_unsettled) return false;
+    } else if (filterStatus !== "all" && t.reconciliation_status !== filterStatus) {
+      return false;
+    }
     if (filterCardId === "unassigned" && t.card_id !== null) return false;
     if (filterCardId !== "all" && filterCardId !== "unassigned" && t.card_id !== filterCardId) {
       return false;
@@ -349,6 +374,7 @@ export function TransactionsTab({
               <option value="all">All statuses</option>
               <option value="matched">Bank Matched</option>
               <option value="unmatched">Unmatched</option>
+              <option value="unsettled">Unsettled Bills</option>
             </select>
 
             <select
@@ -467,6 +493,14 @@ export function TransactionsTab({
                               -{formatRon(group.expenseRon)}
                             </span>
                           )}
+                          {group.unsettledExpenseRon > 0 && (
+                            <span
+                              className="rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300"
+                              title="Billed expenses not yet deducted from balance"
+                            >
+                              {formatRon(group.unsettledExpenseRon)} unsettled
+                            </span>
+                          )}
                         </div>
                       </div>
                     </td>
@@ -494,12 +528,19 @@ export function TransactionsTab({
                       const isPlanned = Boolean(tx.is_planned);
                       const isDelayed = tx.loan_installment_status === "delayed";
                       const isSimulatedRecurring = Boolean(isPlanned && tx.recurring_expense_id);
-                      const isBilledRecurring = Boolean(!isPlanned && tx.recurring_expense_id);
+                      const isUnsettledRecurring = Boolean(tx.is_unsettled && tx.recurring_expense_id);
+                      const isSettledRecurring = Boolean(
+                        !isPlanned && !isUnsettledRecurring && tx.recurring_expense_id
+                      );
                       return (
                         <tr
                           key={tx.id}
                           className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/60 ${
-                            isPlanned ? "bg-indigo-50/25 dark:bg-indigo-950/15" : ""
+                            isUnsettledRecurring
+                              ? "bg-amber-50/30 dark:bg-amber-950/15"
+                              : isPlanned
+                                ? "bg-indigo-50/25 dark:bg-indigo-950/15"
+                                : ""
                           }`}
                         >
                           <td className="px-4 py-3 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
@@ -509,6 +550,13 @@ export function TransactionsTab({
                                 was {tx.loan_scheduled_due_date}
                               </div>
                             )}
+                            {isSettledRecurring &&
+                              tx.recurring_billed_date &&
+                              tx.recurring_billed_date !== tx.date && (
+                                <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                                  billed {tx.recurring_billed_date}
+                                </div>
+                              )}
                           </td>
                           <td className="px-4 py-3 min-w-[220px] max-w-[360px]">
                             <div className="font-medium text-slate-900 dark:text-slate-100">
@@ -527,6 +575,11 @@ export function TransactionsTab({
                                     </span>
                                   )}
                                 </>
+                              ) : isUnsettledRecurring ? (
+                                <span className="inline-flex items-center gap-1 uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300">
+                                  <Clock className="h-2.5 w-2.5" />
+                                  Billed · Unsettled
+                                </span>
                               ) : isPlanned ? (
                                 <span
                                   className={`uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold ${
@@ -537,10 +590,10 @@ export function TransactionsTab({
                                 >
                                   {isDelayed ? "Delayed Loan" : "Scheduled Loan"}
                                 </span>
-                              ) : isBilledRecurring ? (
+                              ) : isSettledRecurring ? (
                                 <span className="inline-flex items-center gap-1 uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300">
                                   <Lock className="h-2.5 w-2.5" />
-                                  {tx.type === "income" ? "Received" : "Billed"}
+                                  {tx.type === "income" ? "Received" : "Settled"}
                                 </span>
                               ) : (
                                 <span className="uppercase text-[10px] rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
@@ -686,7 +739,11 @@ export function TransactionsTab({
                           </td>
                           <td
                             className={`px-4 py-3 text-right whitespace-nowrap font-semibold ${
-                              tx.type === "income" ? "text-emerald-600 dark:text-emerald-400" : "text-slate-900 dark:text-slate-100"
+                              isUnsettledRecurring
+                                ? "text-amber-700 dark:text-amber-300"
+                                : tx.type === "income"
+                                  ? "text-emerald-600 dark:text-emerald-400"
+                                  : "text-slate-900 dark:text-slate-100"
                             }`}
                           >
                             {isPlanned &&
@@ -731,13 +788,25 @@ export function TransactionsTab({
                             {hasDisplayedBalance ? (
                               formatRon(balanceAfter)
                             ) : (
-                              <span title="Benefit card — excluded from liquid balance">—</span>
+                              <span
+                                title={
+                                  isUnsettledRecurring
+                                    ? "Billed (unsettled) — excluded from balance until settled"
+                                    : "Benefit card — excluded from liquid balance"
+                                }
+                              >
+                                —
+                              </span>
                             )}
                           </td>
                           <td className="px-4 py-3 text-center whitespace-nowrap">
                             {isSimulatedRecurring ? (
                               <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
                                 <CalendarClock className="h-3.5 w-3.5" /> Simulated
+                              </span>
+                            ) : isUnsettledRecurring ? (
+                              <span className="inline-flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400 font-medium">
+                                <Clock className="h-3.5 w-3.5" /> Unsettled
                               </span>
                             ) : isPlanned ? (
                               <span className="inline-flex items-center gap-1 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
@@ -800,8 +869,52 @@ export function TransactionsTab({
                                   Pay
                                 </button>
                               </div>
+                            ) : isUnsettledRecurring && tx.recurring_expense_id && tx.recurring_occurrence_id ? (
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setSettleRecurringTx(tx)}
+                                  title="Settle bill & deduct from balance"
+                                  className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                                >
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  Settle
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditBillRecurringTx(tx)}
+                                  title="Edit billed amount or date"
+                                  aria-label={`Edit ${tx.description}`}
+                                  className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-600 dark:hover:text-indigo-400"
+                                >
+                                  <Pencil className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleUnconfirmRecurring(tx)}
+                                  title="Revert to simulated"
+                                  aria-label={`Revert ${tx.description}`}
+                                  className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-amber-50 dark:hover:bg-amber-950/60 hover:text-amber-600 dark:hover:text-amber-400"
+                                >
+                                  <RotateCcw className="h-4 w-4" />
+                                </button>
+                              </div>
                             ) : (
                               <div className="inline-flex items-center justify-end gap-1">
+                                {isSettledRecurring &&
+                                  tx.type === "expense" &&
+                                  tx.recurring_expense_id &&
+                                  tx.recurring_occurrence_id && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUnsettleRecurring(tx)}
+                                      title="Mark as unsettled (postpone settlement)"
+                                      aria-label={`Unsettle ${tx.description}`}
+                                      className="rounded p-1 text-slate-400 dark:text-slate-500 hover:bg-amber-50 dark:hover:bg-amber-950/60 hover:text-amber-600 dark:hover:text-amber-400"
+                                    >
+                                      <CalendarClock className="h-4 w-4" />
+                                    </button>
+                                  )}
                                 <button
                                   type="button"
                                   onClick={() => setEditingTx(tx)}
@@ -973,6 +1086,71 @@ export function TransactionsTab({
             onClose={() => setConfirmRecurringTx(null)}
             onSaved={() => {
               setConfirmRecurringTx(null);
+              void handleMutated();
+            }}
+          />
+        )}
+
+      {editBillRecurringTx &&
+        editBillRecurringTx.recurring_expense_id &&
+        editBillRecurringTx.recurring_occurrence_id && (
+          <ConfirmRecurringDialog
+            mode="edit_bill"
+            recurringId={editBillRecurringTx.recurring_expense_id}
+            occurrenceId={editBillRecurringTx.recurring_occurrence_id}
+            flowType={editBillRecurringTx.type}
+            name={editBillRecurringTx.description}
+            merchant={editBillRecurringTx.merchant}
+            periodMonth={
+              editBillRecurringTx.recurring_period_month ?? editBillRecurringTx.date.slice(0, 7)
+            }
+            dueDate={editBillRecurringTx.date}
+            configuredAmount={editBillRecurringTx.original_amount}
+            currency={editBillRecurringTx.original_currency}
+            isVariable={Boolean(editBillRecurringTx.recurring_is_variable)}
+            defaultCardId={editBillRecurringTx.card_id}
+            defaultCategoryId={editBillRecurringTx.category_id}
+            initialBilledAmount={editBillRecurringTx.original_amount}
+            initialBilledDate={editBillRecurringTx.recurring_billed_date ?? editBillRecurringTx.date}
+            initialCardId={editBillRecurringTx.card_id}
+            initialCategoryId={editBillRecurringTx.category_id}
+            initialCommissionRon={editBillRecurringTx.commission_ron}
+            initialNotes={editBillRecurringTx.notes}
+            cards={cards}
+            categories={categories}
+            fxRates={fxRates}
+            onClose={() => setEditBillRecurringTx(null)}
+            onSaved={() => {
+              setEditBillRecurringTx(null);
+              void handleMutated();
+            }}
+          />
+        )}
+
+      {settleRecurringTx &&
+        settleRecurringTx.recurring_expense_id &&
+        settleRecurringTx.recurring_occurrence_id && (
+          <SettleRecurringDialog
+            recurringId={settleRecurringTx.recurring_expense_id}
+            occurrenceId={settleRecurringTx.recurring_occurrence_id}
+            name={settleRecurringTx.description}
+            merchant={settleRecurringTx.merchant}
+            periodMonth={
+              settleRecurringTx.recurring_period_month ?? settleRecurringTx.date.slice(0, 7)
+            }
+            billedDate={settleRecurringTx.recurring_billed_date ?? settleRecurringTx.date}
+            billedAmount={settleRecurringTx.original_amount}
+            currency={settleRecurringTx.original_currency}
+            defaultCardId={settleRecurringTx.card_id}
+            defaultCategoryId={settleRecurringTx.category_id}
+            initialCommissionRon={settleRecurringTx.commission_ron}
+            initialNotes={settleRecurringTx.notes}
+            cards={cards}
+            categories={categories}
+            fxRates={fxRates}
+            onClose={() => setSettleRecurringTx(null)}
+            onSaved={() => {
+              setSettleRecurringTx(null);
               void handleMutated();
             }}
           />

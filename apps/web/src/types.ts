@@ -214,6 +214,7 @@ export interface Transaction {
   loan_installment_id?: string | null;
   loan_prepayment_id?: string | null;
   is_planned?: number | boolean;
+  is_unsettled?: number | boolean;
   loan_installment_status?: "scheduled" | "delayed" | "paid" | null;
   loan_scheduled_due_date?: string | null;
   loan_installment_number?: number | null;
@@ -224,6 +225,9 @@ export interface Transaction {
   recurring_expense_type?: RecurringExpenseType | null;
   recurring_income_type?: RecurringIncomeType | null;
   recurring_period_month?: string | null;
+  recurring_billed_date?: string | null;
+  recurring_settled_date?: string | null;
+  recurring_is_settled?: number | boolean | null;
   wallet_coverage_status?: WalletCoverageStatus | null;
   wallet_covered_amount?: number | null;
   wallet_uncovered_amount?: number | null;
@@ -265,6 +269,11 @@ export interface RecurringOccurrence {
   status: RecurringOccurrenceStatus;
   billed_amount: number | null;
   billed_date: string | null;
+  settled_date?: string | null;
+  billed_card_id?: string | null;
+  billed_category_id?: string | null;
+  billed_commission_ron?: number;
+  is_settled?: boolean;
   transaction_id: string | null;
   notes: string;
   effective_amount: number;
@@ -308,6 +317,8 @@ export interface RecurringExpense {
   amount_ron: number;
   monthly_equivalent_ron: number;
   billed_count: number;
+  settled_count?: number;
+  unsettled_count?: number;
   simulated_count: number;
   skipped_count: number;
   current_month_occurrence: RecurringOccurrence | null;
@@ -563,6 +574,8 @@ export interface OverviewReport {
     monthlyTotalRon: number;
     simulatedCount: number;
     billedCount: number;
+    unsettledCount?: number;
+    unsettledRon?: number;
   };
   categoryBreakdown: Array<{
     id: string;

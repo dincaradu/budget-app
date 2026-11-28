@@ -12,7 +12,7 @@ export type TabId =
   | "rates"
   | "settings";
 export type TxTypeFilter = "all" | "income" | "expense";
-export type TxStatusFilter = "all" | "matched" | "unmatched";
+export type TxStatusFilter = "all" | "matched" | "unmatched" | "unsettled";
 export type BankStatusFilter = "unmatched" | "matched" | "all";
 
 export interface AppRoute {
@@ -140,7 +140,7 @@ export function parseRoute(
       route.txType = rawType;
     }
     const rawStatus = params.get("status");
-    if (rawStatus === "matched" || rawStatus === "unmatched") {
+    if (rawStatus === "matched" || rawStatus === "unmatched" || rawStatus === "unsettled") {
       route.txStatus = rawStatus;
     }
     const rawCard = params.get("card");
