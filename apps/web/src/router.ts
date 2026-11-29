@@ -33,7 +33,7 @@ export const TAB_TITLES: Record<TabId, string> = {
   overview: "Charts & Reports",
   transactions: "Timeline",
   recurring: "Recurring",
-  cards: "Cards & Wallet",
+  cards: "Wallet",
   loans: "Loans",
   bank: "Bank Matching",
   receipts: "Receipts & Items",
@@ -112,7 +112,10 @@ export function parseRoute(
       const decoded = safeDecodeSegment(segments[1]);
       recurringId = decoded.trim().length > 0 ? decoded : null;
     }
-  } else if (segments.length === 1 && segments[0] === "cards") {
+  } else if (
+    segments.length === 1 &&
+    (segments[0] === "wallet" || segments[0] === "cards")
+  ) {
     tab = "cards";
   } else if (segments[0] === "loans" && segments.length <= 2) {
     tab = "loans";
@@ -183,7 +186,7 @@ export function buildRouteUrl(route: AppRoute, defaultMonth = getDefaultMonth())
       ? `/recurring/${encodeURIComponent(route.recurringId)}`
       : "/recurring";
   } else if (route.tab === "cards") {
-    pathname = "/cards";
+    pathname = "/wallet";
   } else if (route.tab === "loans") {
     pathname = route.loanId ? `/loans/${encodeURIComponent(route.loanId)}` : "/loans";
   } else if (route.tab === "transactions") {

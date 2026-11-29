@@ -41,6 +41,12 @@ describe("URL router helpers", () => {
     expect(parseRoute("/transactions/", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("transactions", DEFAULT_MONTH)
     );
+    expect(parseRoute("/wallet", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("cards", DEFAULT_MONTH)
+    );
+    expect(parseRoute("/wallet/", "", DEFAULT_MONTH)).toEqual(
+      createDefaultRoute("cards", DEFAULT_MONTH)
+    );
     expect(parseRoute("/cards", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("cards", DEFAULT_MONTH)
     );
@@ -67,6 +73,7 @@ describe("URL router helpers", () => {
       createDefaultRoute("settings", DEFAULT_MONTH)
     );
     expect(TAB_TITLES.transactions).toBe("Timeline");
+    expect(TAB_TITLES.cards).toBe("Wallet");
     expect(TAB_TITLES.settings).toBe("Settings");
   });
 
@@ -150,7 +157,7 @@ describe("URL router helpers", () => {
 
   test("buildRouteUrl omits defaults and preserves non-defaults and spaces in q", () => {
     expect(buildRouteUrl(createDefaultRoute("overview", DEFAULT_MONTH), DEFAULT_MONTH)).toBe("/");
-    expect(buildRouteUrl(createDefaultRoute("cards", DEFAULT_MONTH), DEFAULT_MONTH)).toBe("/cards");
+    expect(buildRouteUrl(createDefaultRoute("cards", DEFAULT_MONTH), DEFAULT_MONTH)).toBe("/wallet");
     expect(
       buildRouteUrl(createDefaultRoute("transactions", DEFAULT_MONTH), DEFAULT_MONTH)
     ).toBe("/timeline");
@@ -193,8 +200,8 @@ describe("URL router helpers", () => {
     const urls = [
       "/",
       "/?month=2026-03",
-      "/cards",
-      "/cards?month=2026-03",
+      "/wallet",
+      "/wallet?month=2026-03",
       "/loans",
       "/loans/loan_abc_123?month=2026-04",
       "/recurring",

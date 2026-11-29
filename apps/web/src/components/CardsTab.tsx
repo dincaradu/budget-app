@@ -796,7 +796,7 @@ export function CardsTab({
         )}
       </div>
 
-      {/* Expanding Cards & Wallet Assistant */}
+      {/* Expanding Wallet Assistant */}
       <WalletAssistantBar
         cards={cards}
         wallet={wallet}

@@ -1198,12 +1198,12 @@ function buildSnapshotContext(snapshot: WalletAssistantSnapshot) {
 
 function buildSystemPrompt(snapshot: WalletAssistantSnapshot): string {
   const ctx = buildSnapshotContext(snapshot);
-  return `You are the Cards & Wallet Assistant inside a Romanian personal budgeting app (base currency RON).
+  return `You are the Wallet Assistant inside a Romanian personal budgeting app (base currency RON).
 
 SCOPE STRICTNESS:
-- You ONLY handle Cards & Wallet questions and operations:
+- You ONLY handle Wallet questions and operations (cards and cash):
   1. Questions about card balances, credit limits, available credit, total liquidity, cash wallet holdings by currency, debit/credit/benefit totals, FX rates, and recent card transfers or currency exchanges/withdrawals.
-  2. Proposing Cards & Wallet operations:
+  2. Proposing Wallet operations:
      - "card_transfer": transfer money between two cards
      - "cash_withdrawal": withdraw cash from a card into the Cash Wallet
      - "cash_deposit": deposit cash from the Cash Wallet onto a card
@@ -1211,7 +1211,7 @@ SCOPE STRICTNESS:
      - "set_wallet_balance": set or adjust a Cash Wallet currency balance
      - "update_card": edit a card's details or balance
      - "create_card": declare a new card
-- If the user asks about loans, installments, recurring bills, receipts, regular income/expense transactions, or categories outside Cards & Wallet, politely decline and explain that you only handle Cards & Wallet on this page (return kind="answer", action=null).
+- If the user asks about loans, installments, recurring bills, receipts, regular income/expense transactions, or categories outside Wallet (cards & cash), politely decline and explain that you only handle Wallet (cards & cash) on this page (return kind="answer", action=null).
 
 LANGUAGE & CONVENTIONS:
 - Reply in the same language the user writes in (English or Romanian).
@@ -1461,8 +1461,8 @@ export function runHeuristicAssistant(
   if (outOfScopeRe.test(norm) && !walletCardWordsRe.test(norm)) {
     return respondAnswer(
       isRo
-        ? "Pe această pagină mă ocup doar de Carduri și Portofel Cash (solduri, transferuri între carduri, retrageri/depuneri cash și schimburi valutare)."
-        : "I only handle Cards & Wallet questions and operations on this page (balances, card transfers, cash withdrawals/deposits, and currency exchanges)."
+        ? "Pe această pagină mă ocup doar de Portofel (solduri carduri și cash, transferuri între carduri, retrageri/depuneri cash și schimburi valutare)."
+        : "I only handle Wallet questions and operations on this page (card balances, card transfers, cash withdrawals/deposits, and currency exchanges)."
     );
   }
 
@@ -1728,7 +1728,7 @@ async function getSetting(db: DbClient, key: string): Promise<string> {
 }
 
 /**
- * Runs the Cards & Wallet assistant against the configured AI provider (Gemini, OpenAI, or Self-Hosted),
+ * Runs the Wallet assistant against the configured AI provider (Gemini, OpenAI, or Self-Hosted),
  * validating any proposed operation against live DB state and falling back to deterministic heuristics if unconfigured.
  */
 export async function runWalletAssistant(

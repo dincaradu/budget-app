@@ -506,7 +506,7 @@ export function WalletAssistantBar({
             onFocus={() => setIsExpanded(true)}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Ask about balances or describe an action (e.g. transfer 54.5 lei from ING to Revolut, withdraw 30 lei cash)..."
-            aria-label="Cards and Wallet Assistant"
+            aria-label="Wallet Assistant"
             className="min-w-0 flex-1 bg-transparent text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none"
           />
 
@@ -799,7 +799,7 @@ export function WalletAssistantBar({
                   {loading && (
                     <div className="flex items-center gap-2 text-xs text-slate-400 dark:text-slate-500 px-1">
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-                      <span>Checking cards &amp; wallet...</span>
+                      <span>Checking wallet...</span>
                     </div>
                   )}
                 </>
@@ -808,7 +808,7 @@ export function WalletAssistantBar({
 
             {/* Footer */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 dark:border-slate-800 px-4 py-2 text-[11px] text-slate-400 dark:text-slate-500">
-              <span>Cards &amp; Wallet scope · {providerLabel}</span>
+              <span>Wallet scope · {providerLabel}</span>
               <span>Enter to send · Esc or click outside to collapse</span>
             </div>
           </div>
