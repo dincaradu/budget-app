@@ -767,3 +767,159 @@ export interface AiUsageSummary {
     dashboardUrl: string | null;
   };
 }
+
+export interface WalletAssistantHistoryItem {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface WalletAssistantBalanceImpact {
+  label: string;
+  color?: string;
+  currency: string;
+  before: number;
+  after: number;
+  delta: number;
+}
+
+export type WalletAssistantAction =
+  | {
+      type: "card_transfer";
+      title: string;
+      summary: string;
+      fromCardId: string;
+      fromCardName: string;
+      fromCardColor?: string;
+      toCardId: string;
+      toCardName: string;
+      toCardColor?: string;
+      amountRon: number;
+      feeRon: number;
+      date: string;
+      description: string;
+      notes: string;
+      impacts: WalletAssistantBalanceImpact[];
+    }
+  | {
+      type: "cash_withdrawal";
+      title: string;
+      summary: string;
+      fromCardId: string;
+      fromCardName: string;
+      fromCardColor?: string;
+      fromCurrency: string;
+      fromAmount: number;
+      toCurrency: string;
+      toAmount: number;
+      feeRon: number;
+      date: string;
+      description: string;
+      notes: string;
+      impacts: WalletAssistantBalanceImpact[];
+    }
+  | {
+      type: "cash_deposit";
+      title: string;
+      summary: string;
+      fromCurrency: string;
+      fromAmount: number;
+      toCardId: string;
+      toCardName: string;
+      toCardColor?: string;
+      toCurrency: string;
+      toAmount: number;
+      feeRon: number;
+      date: string;
+      description: string;
+      notes: string;
+      impacts: WalletAssistantBalanceImpact[];
+    }
+  | {
+      type: "currency_exchange";
+      title: string;
+      summary: string;
+      fromSourceType: "wallet" | "card";
+      fromCardId: string | null;
+      fromCardName: string;
+      fromCardColor?: string;
+      fromCurrency: string;
+      fromAmount: number;
+      toSourceType: "wallet" | "card";
+      toCardId: string | null;
+      toCardName: string;
+      toCardColor?: string;
+      toCurrency: string;
+      toAmount: number;
+      feeRon: number;
+      date: string;
+      description: string;
+      notes: string;
+      impacts: WalletAssistantBalanceImpact[];
+    }
+  | {
+      type: "set_wallet_balance";
+      title: string;
+      summary: string;
+      currency: string;
+      initialBalance: number;
+      previousInitialBalance: number;
+      previousNotes: string;
+      hadOpeningEntry: boolean;
+      notes: string;
+      impacts: WalletAssistantBalanceImpact[];
+    }
+  | {
+      type: "update_card";
+      title: string;
+      summary: string;
+      cardId: string;
+      cardName: string;
+      cardColor?: string;
+      patch: {
+        name?: string;
+        cardType?: CardType;
+        bankName?: string;
+        last4?: string;
+        currency?: string;
+        initialBalanceRon?: number;
+        creditLimitRon?: number | null;
+        color?: string;
+      };
+      previous: {
+        name: string;
+        cardType: CardType;
+        bankName: string;
+        last4: string;
+        currency: string;
+        initialBalanceRon: number;
+        creditLimitRon: number | null;
+        color: string;
+      };
+      impacts: WalletAssistantBalanceImpact[];
+    }
+  | {
+      type: "create_card";
+      title: string;
+      summary: string;
+      payload: {
+        name: string;
+        cardType: CardType;
+        bankName: string;
+        last4: string;
+        currency: string;
+        initialBalanceRon: number;
+        creditLimitRon: number | null;
+        color: string;
+      };
+      impacts: WalletAssistantBalanceImpact[];
+    };
+
+export interface WalletAssistantResponse {
+  kind: "answer" | "propose_action" | "clarify";
+  reply: string;
+  action: WalletAssistantAction | null;
+  quickReplies?: string[];
+  provider: "gemini" | "openai" | "self_hosted" | "heuristic";
+  aiConfigured: boolean;
+  warning?: string | null;
+}

@@ -21,9 +21,11 @@ import {
   type CardType,
   type CurrencyExchange,
   type FxRate,
+  type SettingsStatus,
   type WalletCurrencyHolding,
   type WalletSummary,
 } from "../types";
+import { WalletAssistantBar } from "./WalletAssistantBar";
 import { CurrencyExchangeModal, WalletBalanceModal } from "./WalletModals";
 
 const CARD_COLORS = [
@@ -652,6 +654,7 @@ export function CardsTab({
   wallet,
   exchanges,
   fxRates,
+  settings,
   onViewCardTransactions,
   onChanged,
 }: {
@@ -660,8 +663,9 @@ export function CardsTab({
   wallet: WalletSummary | null;
   exchanges: CurrencyExchange[];
   fxRates: FxRate[];
+  settings?: SettingsStatus | null;
   onViewCardTransactions: (cardId: string) => void;
-  onChanged: () => void;
+  onChanged: () => void | Promise<void>;
 }) {
   const [addingCard, setAddingCard] = useState(false);
   const [editingCard, setEditingCard] = useState<Card | null>(null);
@@ -791,6 +795,14 @@ export function CardsTab({
           </div>
         )}
       </div>
+
+      {/* Expanding Cards & Wallet Assistant */}
+      <WalletAssistantBar
+        cards={cards}
+        wallet={wallet}
+        settings={settings}
+        onChanged={onChanged}
+      />
 
       {/* Cash Wallet Section */}
       <div className="space-y-4">

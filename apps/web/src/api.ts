@@ -34,6 +34,8 @@ import type {
   RecurringIncomeType,
   SettingsStatus,
   Transaction,
+  WalletAssistantHistoryItem,
+  WalletAssistantResponse,
   WalletSummary,
 } from "./types";
 
@@ -248,6 +250,16 @@ export const api = {
   deleteExchange: (id: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/exchanges/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    }),
+  walletAssistant: (body: {
+    message: string;
+    history?: WalletAssistantHistoryItem[];
+    today?: string;
+  }) =>
+    jsonFetch<WalletAssistantResponse>("/api/wallet-assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
     }),
 
   getTransactions: (params: Record<string, string>) => {

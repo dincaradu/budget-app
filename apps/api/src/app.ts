@@ -54,6 +54,13 @@ import { fetchProviderModels } from "./services/aiModels";
 import { getAiUsageSummary } from "./services/aiUsage";
 import { parseReceiptWithAi } from "./services/receiptAi";
 import {
+  runWalletAssistant,
+  type WalletAssistantCardRecord,
+  type WalletAssistantExchangeRecord,
+  type WalletAssistantFxRateRecord,
+  type WalletAssistantTransferRecord,
+} from "./services/walletAssistant";
+import {
   addMonthsYm,
   computeOccurrencesForRule,
   normalizeMonthlyEquivalent,
@@ -69,6 +76,7 @@ export interface AppOptions {
   uploadsDir?: string;
   statementsDir?: string;
   bnrFetch?: typeof fetch;
+  aiFetch?: typeof fetch;
 }
 
 const TRANSACTION_LEDGER_CTE = `
@@ -2394,6 +2402,93 @@ export function createApp(db: DbClient, options?: AppOptions) {
       await db.execute("DELETE FROM currency_exchanges WHERE id = $1", [params.id]);
       return { deleted: true };
     })
+    .post(
+      "/api/wallet-assistant",
+      async ({ body, set }) => {
+        const message = body.message.trim();
+        if (!message) {
+          set.status = 400;
+          return { error: "Message cannot be empty" };
+        }
+        const today =
+          body.today && /^\d{4}-\d{2}-\d{2}$/.test(body.today.trim())
+            ? body.today.trim()
+            : new Date().toISOString().slice(0, 10);
+
+        const fxLookup = await buildFxRateLookup(db);
+        const [cards, wallet, recentTransfers, recentExchanges, fxRates] = await Promise.all([
+          db.queryAll<WalletAssistantCardRecord>(
+            `${CARDS_ENRICHED_SELECT}
+             ORDER BY CASE c.card_type
+               WHEN 'debit' THEN 1
+               WHEN 'credit' THEN 2
+               WHEN 'meal_ticket' THEN 3
+               WHEN 'vacation' THEN 4
+               ELSE 5
+             END, c.name ASC`
+          ),
+          getWalletSummary(db, fxLookup),
+          db.queryAll<WalletAssistantTransferRecord>(
+            `SELECT ct.id, ct.date, ct.from_card_id, ct.to_card_id,
+                    COALESCE(fc.name, ct.from_card_name) as from_card_name,
+                    COALESCE(tc.name, ct.to_card_name) as to_card_name,
+                    ct.amount_ron, ct.fee_ron, ct.description, ct.notes
+             FROM card_transfers ct
+             LEFT JOIN cards fc ON fc.id = ct.from_card_id
+             LEFT JOIN cards tc ON tc.id = ct.to_card_id
+             ORDER BY ct.date DESC, ct.created_at DESC, ct.id DESC
+             LIMIT 20`
+          ),
+          db.queryAll<WalletAssistantExchangeRecord>(
+            `SELECT ce.id, ce.date, ce.from_source_type, ce.from_card_id,
+                    COALESCE(fc.name, ce.from_card_name) as from_card_name,
+                    ce.from_currency, ce.from_amount, ce.from_amount_ron,
+                    ce.to_source_type, ce.to_card_id,
+                    COALESCE(tc.name, ce.to_card_name) as to_card_name,
+                    ce.to_currency, ce.to_amount, ce.to_amount_ron,
+                    ce.exchange_rate, ce.fee_ron, ce.description, ce.notes
+             FROM currency_exchanges ce
+             LEFT JOIN cards fc ON fc.id = ce.from_card_id
+             LEFT JOIN cards tc ON tc.id = ce.to_card_id
+             ORDER BY ce.date DESC, ce.created_at DESC, ce.id DESC
+             LIMIT 20`
+          ),
+          db.queryAll<WalletAssistantFxRateRecord>(
+            "SELECT currency, rate_to_ron, rate_date, source FROM fx_rates ORDER BY currency ASC"
+          ),
+        ]);
+
+        return runWalletAssistant(db, {
+          message,
+          history: body.history,
+          today,
+          snapshot: {
+            today,
+            cards,
+            wallet,
+            recentTransfers,
+            recentExchanges,
+            fxRates,
+            fxLookup,
+          },
+          fetchFn: options?.aiFetch,
+        });
+      },
+      {
+        body: t.Object({
+          message: t.String({ minLength: 1 }),
+          history: t.Optional(
+            t.Array(
+              t.Object({
+                role: t.Union([t.Literal("user"), t.Literal("assistant")]),
+                content: t.String(),
+              })
+            )
+          ),
+          today: t.Optional(t.String()),
+        }),
+      }
+    )
 
     // ---------------- Loans & Amortization ----------------
     .get("/api/loans", async () => {

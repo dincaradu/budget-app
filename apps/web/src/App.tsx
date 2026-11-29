@@ -314,6 +314,7 @@ export function App() {
             wallet={wallet}
             exchanges={exchanges}
             fxRates={fxRates}
+            settings={settings}
             onViewCardTransactions={(cardId) =>
               navigate({ ...createDefaultRoute("transactions", month), txCardId: cardId })
             }
