@@ -644,40 +644,6 @@ export function LoansTab({
   // ---------------- Portfolio List View ----------------
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-            Loans & Amortization Schedules
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Track mortgages, personal loans, and shopping installments. Scheduled payments flow into
-            your monthly timeline & reports automatically.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setImportingLoan(true)}
-            title="Import Loan from Text or Document (AI)"
-            aria-label="Import Loan from Text or Document"
-            className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 hover:border-indigo-300 dark:hover:border-indigo-600 transition"
-          >
-            <Sparkles className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setPrefilledLoan(null);
-              setCreatingLoan(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 transition"
-          >
-            <Plus className="h-4 w-4" />
-            Add Loan
-          </button>
-        </div>
-      </div>
-
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
@@ -724,6 +690,40 @@ export function LoansTab({
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             Rescheduled to custom dates
           </div>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Loans & Amortization Schedules
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Track mortgages, personal loans, and shopping installments. Scheduled payments flow into
+            your monthly timeline & reports automatically.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setImportingLoan(true)}
+            title="Import Loan from Text or Document (AI)"
+            aria-label="Import Loan from Text or Document"
+            className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 hover:border-indigo-300 dark:hover:border-indigo-600 transition"
+          >
+            <Sparkles className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPrefilledLoan(null);
+              setCreatingLoan(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 transition"
+          >
+            <Plus className="h-4 w-4" />
+            Add Loan
+          </button>
         </div>
       </div>
 
