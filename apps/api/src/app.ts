@@ -61,6 +61,13 @@ import {
   type WalletAssistantTransferRecord,
 } from "./services/walletAssistant";
 import {
+  runLoansAssistant,
+  type LoansAssistantInstallmentRecord,
+  type LoansAssistantLoanRecord,
+  type LoansAssistantPrepaymentRecord,
+  type LoansAssistantRateChangeRecord,
+} from "./services/loansAssistant";
+import {
   addMonthsYm,
   computeOccurrencesForRule,
   normalizeMonthlyEquivalent,
@@ -2491,6 +2498,136 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
 
     // ---------------- Loans & Amortization ----------------
+    .post(
+      "/api/loans-assistant",
+      async ({ body, set }) => {
+        const message = body.message.trim();
+        if (!message) {
+          set.status = 400;
+          return { error: "Message cannot be empty" };
+        }
+        const today =
+          body.today && /^\d{4}-\d{2}-\d{2}$/.test(body.today.trim())
+            ? body.today.trim()
+            : new Date().toISOString().slice(0, 10);
+        const month =
+          body.month && /^\d{4}-\d{2}$/.test(body.month.trim())
+            ? body.month.trim()
+            : today.slice(0, 7);
+        const selectedLoanId = body.selectedLoanId?.trim() || null;
+
+        const fxLookup = await buildFxRateLookup(db);
+        const [
+          loansSummary,
+          allInstallments,
+          allRateChanges,
+          allPrepayments,
+          cards,
+          fxRates,
+        ] = await Promise.all([
+          listLoansEnriched(),
+          db.queryAll<LoansAssistantInstallmentRecord>(
+            `SELECT li.id, li.loan_id, li.installment_number, li.scheduled_due_date,
+                    li.delayed_due_date, li.effective_due_date, li.principal_amount,
+                    li.interest_amount, li.fee_amount, li.total_amount, li.remaining_balance,
+                    li.apr_applied, li.status, li.paid_date, li.transaction_id,
+                    tx.card_id as transaction_card_id, li.notes
+             FROM loan_installments li
+             LEFT JOIN transactions tx ON tx.id = li.transaction_id
+             ORDER BY li.installment_number ASC`
+          ),
+          db.queryAll<LoansAssistantRateChangeRecord>(
+            `SELECT id, loan_id, effective_from_installment, effective_date,
+                    previous_apr, new_apr, notes, created_at
+             FROM loan_rate_changes
+             ORDER BY effective_from_installment ASC, created_at ASC`
+          ),
+          db.queryAll<LoansAssistantPrepaymentRecord>(
+            `SELECT lp.id, lp.loan_id, lp.payment_date, lp.amount, lp.fee_amount,
+                    lp.strategy, lp.months_saved, lp.interest_saved, lp.card_id,
+                    c.name as card_name, lp.transaction_id, lp.notes, lp.created_at
+             FROM loan_prepayments lp
+             LEFT JOIN cards c ON c.id = lp.card_id
+             ORDER BY lp.payment_date DESC, lp.created_at DESC`
+          ),
+          db.queryAll<WalletAssistantCardRecord>(
+            `${CARDS_ENRICHED_SELECT}
+             ORDER BY CASE c.card_type
+               WHEN 'debit' THEN 1
+               WHEN 'credit' THEN 2
+               WHEN 'meal_ticket' THEN 3
+               WHEN 'vacation' THEN 4
+               ELSE 5
+             END, c.name ASC`
+          ),
+          db.queryAll<WalletAssistantFxRateRecord>(
+            "SELECT currency, rate_to_ron, rate_date, source FROM fx_rates ORDER BY currency ASC"
+          ),
+        ]);
+
+        const instByLoan = new Map<string, LoansAssistantInstallmentRecord[]>();
+        for (const row of allInstallments) {
+          const list = instByLoan.get(row.loan_id);
+          if (list) list.push(row);
+          else instByLoan.set(row.loan_id, [row]);
+        }
+
+        const rcByLoan = new Map<string, LoansAssistantRateChangeRecord[]>();
+        for (const row of allRateChanges) {
+          const list = rcByLoan.get(row.loan_id);
+          if (list) list.push(row);
+          else rcByLoan.set(row.loan_id, [row]);
+        }
+
+        const ppByLoan = new Map<string, LoansAssistantPrepaymentRecord[]>();
+        for (const row of allPrepayments) {
+          const list = ppByLoan.get(row.loan_id);
+          if (list) list.push(row);
+          else ppByLoan.set(row.loan_id, [row]);
+        }
+
+        const loans: LoansAssistantLoanRecord[] = loansSummary.map((l) => ({
+          ...l,
+          installments: instByLoan.get(l.id) ?? [],
+          rateChanges: rcByLoan.get(l.id) ?? [],
+          prepayments: ppByLoan.get(l.id) ?? [],
+        }));
+
+        return runLoansAssistant(db, {
+          message,
+          history: body.history,
+          today,
+          month,
+          selectedLoanId,
+          snapshot: {
+            today,
+            month,
+            selectedLoanId,
+            loans,
+            cards,
+            fxRates,
+            fxLookup,
+          },
+          fetchFn: options?.aiFetch,
+        });
+      },
+      {
+        body: t.Object({
+          message: t.String({ minLength: 1 }),
+          history: t.Optional(
+            t.Array(
+              t.Object({
+                role: t.Union([t.Literal("user"), t.Literal("assistant")]),
+                content: t.String(),
+              })
+            )
+          ),
+          today: t.Optional(t.String()),
+          month: t.Optional(t.String()),
+          selectedLoanId: t.Optional(t.Nullable(t.String())),
+        }),
+      }
+    )
     .get("/api/loans", async () => {
       return listLoansEnriched();
     })

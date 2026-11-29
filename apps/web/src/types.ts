@@ -923,3 +923,179 @@ export interface WalletAssistantResponse {
   aiConfigured: boolean;
   warning?: string | null;
 }
+
+export interface LoansAssistantHistoryItem {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface LoansAssistantImpact {
+  label: string;
+  color?: string;
+  unit: string;
+  kind: "currency" | "percent" | "months" | "date" | "text";
+  before: number | string;
+  after: number | string;
+  delta?: number | null;
+  sentiment?: "good" | "bad" | "neutral";
+}
+
+export type LoansAssistantAction =
+  | {
+      type: "pay_installment";
+      title: string;
+      summary: string;
+      loanId: string;
+      loanName: string;
+      loanColor?: string;
+      currency: string;
+      installmentId: string;
+      installmentNumber: number;
+      scheduledDueDate: string;
+      effectiveDueDate: string;
+      paidDate: string;
+      principalAmount: number;
+      interestAmount: number;
+      feeAmount: number;
+      totalAmount: number;
+      cardId: string | null;
+      cardName: string | null;
+      cardColor?: string;
+      commissionRon: number;
+      isHistoricalOnly: boolean;
+      notes: string;
+      impacts: LoansAssistantImpact[];
+    }
+  | {
+      type: "unpay_installment";
+      title: string;
+      summary: string;
+      loanId: string;
+      loanName: string;
+      loanColor?: string;
+      currency: string;
+      installmentId: string;
+      installmentNumber: number;
+      previousPaidDate: string | null;
+      previousCardId: string | null;
+      previousNotes: string;
+      totalAmount: number;
+      impacts: LoansAssistantImpact[];
+    }
+  | {
+      type: "delay_installment";
+      title: string;
+      summary: string;
+      loanId: string;
+      loanName: string;
+      loanColor?: string;
+      installmentId: string;
+      installmentNumber: number;
+      scheduledDueDate: string;
+      previousDelayedDueDate: string | null;
+      previousNotes: string;
+      delayedDueDate: string | null;
+      notes: string;
+      impacts: LoansAssistantImpact[];
+    }
+  | {
+      type: "prepay_loan";
+      title: string;
+      summary: string;
+      loanId: string;
+      loanName: string;
+      loanColor?: string;
+      currency: string;
+      amount: number;
+      feeAmount: number;
+      strategy: PrepaymentStrategy;
+      paymentDate: string;
+      cardId: string | null;
+      cardName: string | null;
+      cardColor?: string;
+      isHistoricalOnly: boolean;
+      monthsSaved: number;
+      interestSaved: number;
+      previousMonthlyPayment: number;
+      newMonthlyPayment: number;
+      notes: string;
+      impacts: LoansAssistantImpact[];
+    }
+  | {
+      type: "change_apr";
+      title: string;
+      summary: string;
+      loanId: string;
+      loanName: string;
+      loanColor?: string;
+      currency: string;
+      previousApr: number;
+      newApr: number;
+      effectiveFromInstallment: number;
+      effectiveDate: string;
+      notes: string;
+      impacts: LoansAssistantImpact[];
+    }
+  | {
+      type: "update_loan";
+      title: string;
+      summary: string;
+      loanId: string;
+      loanName: string;
+      loanColor?: string;
+      patch: {
+        name?: string;
+        lender?: string;
+        loanType?: LoanType;
+        dueDay?: number;
+        trackPaymentsFrom?: string | null;
+        defaultCardId?: string | null;
+        color?: string;
+        notes?: string;
+      };
+      previous: {
+        name: string;
+        lender: string;
+        loanType: LoanType;
+        dueDay: number;
+        trackPaymentsFrom: string | null;
+        defaultCardId: string | null;
+        color: string;
+        notes: string;
+      };
+      impacts: LoansAssistantImpact[];
+    }
+  | {
+      type: "create_loan";
+      title: string;
+      summary: string;
+      payload: {
+        name: string;
+        lender: string;
+        loanType: LoanType;
+        scheduleMode: "generated";
+        principal: number;
+        currency: string;
+        annualInterestRate: number;
+        termMonths: number;
+        startDate: string;
+        dueDay: number;
+        trackPaymentsFrom: string | null;
+        defaultCardId: string | null;
+        color: string;
+        notes: string;
+      };
+      estimatedMonthlyPayment: number;
+      estimatedTotalInterest: number;
+      impacts: LoansAssistantImpact[];
+    };
+
+export interface LoansAssistantResponse {
+  kind: "answer" | "propose_action" | "clarify";
+  reply: string;
+  action: LoansAssistantAction | null;
+  quickReplies?: string[];
+  provider: "gemini" | "openai" | "self_hosted" | "heuristic";
+  aiConfigured: boolean;
+  warning?: string | null;
+}

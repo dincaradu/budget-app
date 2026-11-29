@@ -22,7 +22,9 @@ import type {
   LoanDetail,
   LoanInstallment,
   ParsedLoanScheduleResult,
+  SettingsStatus,
 } from "../types";
+import { LoansAssistantBar } from "./LoansAssistantBar";
 import {
   DelayLoanInstallmentDialog,
   LoanFormModal,
@@ -41,6 +43,7 @@ export function LoansTab({
   cards,
   categories,
   fxRates,
+  settings,
   selectedLoanId,
   hrefForLoan,
   onSelectLoan,
@@ -51,10 +54,11 @@ export function LoansTab({
   cards: Card[];
   categories: Category[];
   fxRates: FxRate[];
+  settings?: SettingsStatus | null;
   selectedLoanId: string | null;
   hrefForLoan: (loanId: string) => string;
   onSelectLoan: (loanId: string | null) => void;
-  onChanged: () => void;
+  onChanged: () => void | Promise<void>;
 }) {
   const [detail, setDetail] = useState<LoanDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -320,6 +324,17 @@ export function LoansTab({
             </div>
           </div>
         </div>
+
+        {/* Expanding Loans Assistant (scoped to selected loan) */}
+        <LoansAssistantBar
+          loans={loans}
+          selectedLoan={loan}
+          month={month}
+          settings={settings}
+          onChanged={async () => {
+            await Promise.all([loadDetail(loan.id), onChanged()]);
+          }}
+        />
 
         {/* History panels if any */}
         {(rateChanges.length > 0 || prepayments.length > 0) && (
@@ -692,6 +707,14 @@ export function LoansTab({
           </div>
         </div>
       </div>
+
+      {/* Expanding Loans Assistant */}
+      <LoansAssistantBar
+        loans={loans}
+        month={month}
+        settings={settings}
+        onChanged={onChanged}
+      />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>

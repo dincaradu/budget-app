@@ -327,6 +327,7 @@ export function App() {
             cards={cards}
             categories={categories}
             fxRates={fxRates}
+            settings={settings}
             selectedLoanId={route.loanId}
             hrefForLoan={hrefForLoan}
             onSelectLoan={setLoanId}

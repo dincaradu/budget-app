@@ -21,6 +21,8 @@ import type {
   LoanDetail,
   LoanScheduleMode,
   LoanType,
+  LoansAssistantHistoryItem,
+  LoansAssistantResponse,
   OverviewReport,
   ParsedLoanScheduleResult,
   PrepaymentPreview,
@@ -632,6 +634,18 @@ export const api = {
       `/api/loans/${encodeURIComponent(loanId)}/installments/${encodeURIComponent(installmentId)}/unpay`,
       { method: "POST" }
     ),
+  loansAssistant: (body: {
+    message: string;
+    history?: LoansAssistantHistoryItem[];
+    today?: string;
+    month?: string;
+    selectedLoanId?: string | null;
+  }) =>
+    jsonFetch<LoansAssistantResponse>("/api/loans-assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
 
   getRecurringExpenses: (month?: string) =>
     jsonFetch<RecurringExpense[]>(

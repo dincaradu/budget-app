@@ -270,7 +270,7 @@ const CURRENCY_ALIASES: Record<string, string> = {
   BGN: "BGN",
 };
 
-function normalizeText(value: string): string {
+export function normalizeText(value: string): string {
   return value
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -279,7 +279,7 @@ function normalizeText(value: string): string {
     .trim();
 }
 
-function normalizeCurrency(raw: unknown, fallback = "RON"): string {
+export function normalizeCurrency(raw: unknown, fallback = "RON"): string {
   const cleaned = String(raw ?? "")
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -289,13 +289,13 @@ function normalizeCurrency(raw: unknown, fallback = "RON"): string {
   return CURRENCY_ALIASES[cleaned] ?? cleaned;
 }
 
-function normalizeDate(raw: unknown, fallbackToday: string): string {
+export function normalizeDate(raw: unknown, fallbackToday: string): string {
   const s = String(raw ?? "").trim().slice(0, 10);
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
   return fallbackToday;
 }
 
-function parsePositiveNumber(raw: unknown): number | null {
+export function parsePositiveNumber(raw: unknown): number | null {
   if (typeof raw === "number") {
     return Number.isFinite(raw) && raw > 0 ? round2(raw) : null;
   }
@@ -307,13 +307,13 @@ function parsePositiveNumber(raw: unknown): number | null {
   return null;
 }
 
-function parseNonNegativeNumber(raw: unknown, fallback = 0): number {
+export function parseNonNegativeNumber(raw: unknown, fallback = 0): number {
   if (raw === undefined || raw === null || raw === "") return fallback;
   const num = typeof raw === "string" ? Number(raw.trim().replace(",", ".")) : Number(raw);
   return Number.isFinite(num) && num >= 0 ? round2(num) : fallback;
 }
 
-function parseAnyNumber(raw: unknown): number | null {
+export function parseAnyNumber(raw: unknown): number | null {
   if (typeof raw === "number") {
     return Number.isFinite(raw) ? round2(raw) : null;
   }
@@ -1309,7 +1309,7 @@ function stripJsonFences(text: string): string {
   return match ? match[1].trim() : trimmed;
 }
 
-function parseJsonResponse(rawText: string): {
+export function parseJsonResponse(rawText: string): {
   kind: "answer" | "propose_action" | "clarify";
   reply: string;
   action: unknown;
@@ -1728,19 +1728,31 @@ async function getSetting(db: DbClient, key: string): Promise<string> {
 }
 
 /**
- * Runs the Wallet assistant against the configured AI provider (Gemini, OpenAI, or Self-Hosted),
- * validating any proposed operation against live DB state and falling back to deterministic heuristics if unconfigured.
+ * Shared AI provider dispatcher for page assistants (Wallet, Loans).
+ * Calls the configured Gemini, OpenAI, or Self-Hosted model, logs AI usage,
+ * and returns parsed JSON or falls back cleanly when unconfigured or on error.
  */
-export async function runWalletAssistant(
+export async function requestAssistantModelJson(
   db: DbClient,
   params: {
+    feature: "wallet_assistant" | "loans_assistant";
+    systemPrompt: string;
     message: string;
     history?: WalletAssistantHistoryItem[];
-    today?: string;
-    snapshot: WalletAssistantSnapshot;
     fetchFn?: typeof fetch;
   }
-): Promise<WalletAssistantResponse> {
+): Promise<
+  | {
+      ok: true;
+      provider: "gemini" | "openai" | "self_hosted";
+      parsed: ReturnType<typeof parseJsonResponse>;
+    }
+  | {
+      ok: false;
+      aiConfigured: boolean;
+      warning?: string;
+    }
+> {
   const fetchImpl = params.fetchFn ?? fetch;
   const history = (params.history ?? []).slice(-8);
 
@@ -1768,8 +1780,6 @@ export async function runWalletAssistant(
     (await getSetting(db, "ai_provider")) ||
     (geminiKey ? "gemini" : openaiKey ? "openai" : hasSelfHostedConfig ? "self_hosted" : "");
 
-  const systemPrompt = buildSystemPrompt(params.snapshot);
-
   if (preferred === "gemini" && geminiKey) {
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -1788,7 +1798,7 @@ export async function runWalletAssistant(
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
+          systemInstruction: { parts: [{ text: params.systemPrompt }] },
           contents,
           generationConfig: {
             responseMimeType: "application/json",
@@ -1814,7 +1824,7 @@ export async function runWalletAssistant(
       await recordAiUsage(db, {
         provider: "gemini",
         model: geminiModel,
-        feature: "wallet_assistant",
+        feature: params.feature,
         promptTokens: data.usageMetadata?.promptTokenCount,
         completionTokens: data.usageMetadata?.candidatesTokenCount,
         totalTokens: data.usageMetadata?.totalTokenCount,
@@ -1823,20 +1833,18 @@ export async function runWalletAssistant(
       });
 
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-      const parsed = parseJsonResponse(rawText);
-      return finalizeModelResponse(parsed, params.snapshot, "gemini", true);
+      return { ok: true, provider: "gemini", parsed: parseJsonResponse(rawText) };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : "unknown error";
       await recordAiUsage(db, {
         provider: "gemini",
         model: geminiModel,
-        feature: "wallet_assistant",
+        feature: params.feature,
         status: "error",
         errorMessage: errMsg,
       });
-      const fallback = runHeuristicAssistant(params.message, params.snapshot, history);
       return {
-        ...fallback,
+        ok: false,
         aiConfigured: true,
         warning: `AI assistant error (${errMsg}). Using offline fallback.`,
       };
@@ -1846,7 +1854,7 @@ export async function runWalletAssistant(
   if ((preferred === "openai" || (!geminiKey && openaiKey)) && openaiKey) {
     try {
       const messages = [
-        { role: "system", content: systemPrompt },
+        { role: "system", content: params.systemPrompt },
         ...history.map((h) => ({ role: h.role, content: h.content })),
         { role: "user", content: params.message },
       ];
@@ -1882,7 +1890,7 @@ export async function runWalletAssistant(
       await recordAiUsage(db, {
         provider: "openai",
         model: openaiModel,
-        feature: "wallet_assistant",
+        feature: params.feature,
         promptTokens: data.usage?.prompt_tokens,
         completionTokens: data.usage?.completion_tokens,
         totalTokens: data.usage?.total_tokens,
@@ -1891,20 +1899,18 @@ export async function runWalletAssistant(
       });
 
       const rawText = data.choices?.[0]?.message?.content ?? "";
-      const parsed = parseJsonResponse(rawText);
-      return finalizeModelResponse(parsed, params.snapshot, "openai", true);
+      return { ok: true, provider: "openai", parsed: parseJsonResponse(rawText) };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : "unknown error";
       await recordAiUsage(db, {
         provider: "openai",
         model: openaiModel,
-        feature: "wallet_assistant",
+        feature: params.feature,
         status: "error",
         errorMessage: errMsg,
       });
-      const fallback = runHeuristicAssistant(params.message, params.snapshot, history);
       return {
-        ...fallback,
+        ok: false,
         aiConfigured: true,
         warning: `AI assistant error (${errMsg}). Using offline fallback.`,
       };
@@ -1922,7 +1928,7 @@ export async function runWalletAssistant(
         headers.Authorization = `Bearer ${selfHostedApiKey}`;
       }
       const messages = [
-        { role: "system", content: systemPrompt },
+        { role: "system", content: params.systemPrompt },
         ...history.map((h) => ({ role: h.role, content: h.content })),
         { role: "user", content: params.message },
       ];
@@ -1967,7 +1973,7 @@ export async function runWalletAssistant(
       await recordAiUsage(db, {
         provider: "self_hosted",
         model: selfHostedModel,
-        feature: "wallet_assistant",
+        feature: params.feature,
         promptTokens: data.usage?.prompt_tokens,
         completionTokens: data.usage?.completion_tokens,
         totalTokens: data.usage?.total_tokens,
@@ -1976,25 +1982,60 @@ export async function runWalletAssistant(
       });
 
       const rawText = data.choices?.[0]?.message?.content ?? "";
-      const parsed = parseJsonResponse(rawText);
-      return finalizeModelResponse(parsed, params.snapshot, "self_hosted", true);
+      return { ok: true, provider: "self_hosted", parsed: parseJsonResponse(rawText) };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : "unknown error";
       await recordAiUsage(db, {
         provider: "self_hosted",
         model: selfHostedModel,
-        feature: "wallet_assistant",
+        feature: params.feature,
         status: "error",
         errorMessage: errMsg,
       });
-      const fallback = runHeuristicAssistant(params.message, params.snapshot, history);
       return {
-        ...fallback,
+        ok: false,
         aiConfigured: true,
         warning: `AI assistant error (${errMsg}). Using offline fallback.`,
       };
     }
   }
 
-  return runHeuristicAssistant(params.message, params.snapshot, history);
+  return { ok: false, aiConfigured: false };
+}
+
+/**
+ * Runs the Wallet assistant against the configured AI provider (Gemini, OpenAI, or Self-Hosted),
+ * validating any proposed operation against live DB state and falling back to deterministic heuristics if unconfigured.
+ */
+export async function runWalletAssistant(
+  db: DbClient,
+  params: {
+    message: string;
+    history?: WalletAssistantHistoryItem[];
+    today?: string;
+    snapshot: WalletAssistantSnapshot;
+    fetchFn?: typeof fetch;
+  }
+): Promise<WalletAssistantResponse> {
+  const history = (params.history ?? []).slice(-8);
+  const systemPrompt = buildSystemPrompt(params.snapshot);
+
+  const result = await requestAssistantModelJson(db, {
+    feature: "wallet_assistant",
+    systemPrompt,
+    message: params.message,
+    history,
+    fetchFn: params.fetchFn,
+  });
+
+  if (result.ok) {
+    return finalizeModelResponse(result.parsed, params.snapshot, result.provider, true);
+  }
+
+  const fallback = runHeuristicAssistant(params.message, params.snapshot, history);
+  return {
+    ...fallback,
+    aiConfigured: result.aiConfigured,
+    ...(result.warning ? { warning: result.warning } : {}),
+  };
 }
