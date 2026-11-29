@@ -8,6 +8,7 @@ import {
   Loader2,
   Percent,
   Plus,
+  RotateCcw,
   Sparkles,
   Trash2,
   Upload,
@@ -22,12 +23,25 @@ import type {
   Loan,
   LoanDetail,
   LoanInstallment,
+  LoanPrefillAdjustment,
   LoanScheduleMode,
   LoanType,
   ParsedLoanScheduleResult,
   PrepaymentPreview,
   PrepaymentStrategy,
 } from "../types";
+
+const ADJUSTMENT_FIELD_LABELS: Record<LoanPrefillAdjustment["field"], string> = {
+  lender: "Lender",
+  loanType: "Loan Type",
+  currency: "Currency",
+  dueDay: "Due Day",
+  defaultCardId: "Payment Card",
+  defaultCategoryId: "Category",
+  color: "Color",
+  trackPaymentsFrom: "Budget Cutoff",
+  name: "Loan Name",
+};
 
 const LOAN_COLORS = [
   "#e11d48",
@@ -464,13 +478,18 @@ export function LoanFormModal({
     existingLoan ? String(existingLoan.due_day) : prefill ? String(prefill.dueDay) : "15"
   );
   const [trackPaymentsFrom, setTrackPaymentsFrom] = useState(
-    existingLoan?.track_payments_from ?? ""
+    existingLoan?.track_payments_from ?? prefill?.trackPaymentsFrom ?? ""
   );
   const [markPastAsPaid, setMarkPastAsPaid] = useState(false);
-  const [defaultCardId, setDefaultCardId] = useState(existingLoan?.default_card_id ?? "");
-  const [defaultCategoryId, setDefaultCategoryId] = useState(defaultCatId);
-  const [color, setColor] = useState(existingLoan?.color ?? "#e11d48");
+  const [defaultCardId, setDefaultCardId] = useState(
+    existingLoan?.default_card_id ?? prefill?.defaultCardId ?? ""
+  );
+  const [defaultCategoryId, setDefaultCategoryId] = useState(
+    existingLoan?.default_category_id ?? prefill?.defaultCategoryId ?? defaultCatId
+  );
+  const [color, setColor] = useState(existingLoan?.color ?? prefill?.color ?? "#e11d48");
   const [notes, setNotes] = useState(existingLoan?.notes ?? prefill?.notes ?? "");
+  const [revertedFields, setRevertedFields] = useState<Set<string>>(() => new Set());
 
   const [customRows, setCustomRows] = useState<EditableCustomRow[]>(() => {
     if (loanDetail && loanDetail.loan.schedule_mode === "custom") {
@@ -562,6 +581,47 @@ export function LoanFormModal({
       { principal: 0, interest: 0, fee: 0, total: 0, paidCount: 0, remainingCount: 0 }
     );
   }, [customRows]);
+
+  function handleRevertAdjustment(adj: LoanPrefillAdjustment) {
+    switch (adj.field) {
+      case "lender":
+        setLender(String(adj.previousValue ?? ""));
+        break;
+      case "loanType":
+        if (adj.previousValue) {
+          setLoanType(adj.previousValue as LoanType);
+        }
+        break;
+      case "currency":
+        if (adj.previousValue) {
+          setCurrency(String(adj.previousValue));
+        }
+        break;
+      case "dueDay":
+        setDueDay(String(adj.previousValue ?? "15"));
+        break;
+      case "defaultCardId":
+        setDefaultCardId(adj.previousValue ? String(adj.previousValue) : "");
+        break;
+      case "defaultCategoryId":
+        setDefaultCategoryId(adj.previousValue ? String(adj.previousValue) : defaultCatId);
+        break;
+      case "color":
+        setColor(adj.previousValue ? String(adj.previousValue) : "#e11d48");
+        break;
+      case "trackPaymentsFrom":
+        setTrackPaymentsFrom(adj.previousValue ? String(adj.previousValue) : "");
+        break;
+      case "name":
+        setName(String(adj.previousValue ?? ""));
+        break;
+    }
+    setRevertedFields((prev) => {
+      const next = new Set(prev);
+      next.add(adj.field);
+      return next;
+    });
+  }
 
   function handleAddCustomRow() {
     const lastDate = customRows[customRows.length - 1]?.scheduledDueDate || startDate;
@@ -701,6 +761,7 @@ export function LoanFormModal({
           defaultCategoryId: defaultCategoryId || null,
           color,
           notes: notes.trim(),
+          ...(prefill?.rawPrefill ? { aiPrefillFeedback: prefill.rawPrefill } : {}),
           customInstallments: customInstallmentsPayload,
         });
       }
@@ -759,6 +820,48 @@ export function LoanFormModal({
                         : "Smart Parser"}
                 </span>
               </div>
+              {prefill.adjustments && prefill.adjustments.length > 0 && (
+                <div className="rounded-lg bg-white/75 dark:bg-slate-900/60 border border-indigo-200/80 dark:border-indigo-800/60 px-2.5 py-2 space-y-1.5">
+                  <div className="text-[11px] font-medium text-indigo-800 dark:text-indigo-200">
+                    Smart adjustments from your loan history (installments unchanged):
+                  </div>
+                  <div className="space-y-1">
+                    {prefill.adjustments.map((adj) => {
+                      const isReverted = revertedFields.has(adj.field);
+                      return (
+                        <div
+                          key={adj.field}
+                          className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-semibold text-slate-800 dark:text-slate-100">
+                              {ADJUSTMENT_FIELD_LABELS[adj.field]}:
+                            </span>{" "}
+                            <span className={isReverted ? "line-through opacity-60" : ""}>
+                              {adj.reason}
+                            </span>
+                            {isReverted && (
+                              <span className="ml-1.5 text-[10px] text-amber-600 dark:text-amber-400 font-medium">
+                                (Reverted to raw AI)
+                              </span>
+                            )}
+                          </div>
+                          {!isReverted && (
+                            <button
+                              type="button"
+                              onClick={() => handleRevertAdjustment(adj)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Revert
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               {prefill.warnings.length > 0 && (
                 <div className="space-y-1">
                   {prefill.warnings.map((w, i) => (

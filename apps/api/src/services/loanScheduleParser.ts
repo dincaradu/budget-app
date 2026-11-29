@@ -9,6 +9,14 @@ import {
   generateAmortizationSchedule,
   type LoanType,
 } from "./loans";
+import {
+  applyLoanLearning,
+  getKnownLenders,
+  type FieldConfidence,
+  type LoanAiPrefillSnapshot,
+  type LoanFieldConfidence,
+  type LoanPrefillAdjustment,
+} from "./loanAiLearning";
 
 export interface ParsedLoanInstallment {
   installmentNumber: number;
@@ -47,6 +55,14 @@ export interface ParsedLoanScheduleResult {
   hasEstimatedRows: boolean;
   warnings: string[];
   sourceLabel: string;
+  defaultCardId?: string | null;
+  defaultCategoryId?: string | null;
+  color?: string;
+  trackPaymentsFrom?: string | null;
+  fieldConfidence?: LoanFieldConfidence;
+  adjustments?: LoanPrefillAdjustment[];
+  matchedLenderHistoryCount?: number;
+  rawPrefill?: LoanAiPrefillSnapshot;
 }
 
 const VALID_LOAN_TYPES: LoanType[] = ["mortgage", "personal", "auto", "shopping", "other"];
@@ -1142,11 +1158,19 @@ function buildSourceLabel(files: UploadedScheduleFile[], fallback = "Pasted text
   return `${files.length} files (${preview}${extra})`;
 }
 
-function buildLoanAiPrompt(referenceDate: string, expectedInstallments?: number | null): string {
+function buildLoanAiPrompt(
+  referenceDate: string,
+  expectedInstallments?: number | null,
+  knownLenders?: string[]
+): string {
+  const knownLendersHint =
+    knownLenders && knownLenders.length > 0
+      ? `\nKnown lenders already in the user's app (use exact spelling if the document matches one): ${knownLenders.join(", ")}`
+      : "";
   return `You are a financial loan installment extraction assistant.
 Extract the loan metadata and every month-by-month installment into valid JSON ONLY (no markdown fences, no commentary).
 Reference date (today): ${referenceDate}
-${expectedInstallments ? `User hint - expected total installments: ${expectedInstallments}` : ""}
+${expectedInstallments ? `User hint - expected total installments: ${expectedInstallments}` : ""}${knownLendersHint}
 
 Rules:
 1. Support Romanian and English loan schedules (e.g. "Detalii plan de rate", "Rata 1", "Valoare principal", "Comision de acordare credit", "Dobândă", "Total rămas de plată", "Achitat", "Plătit parțial", CSV tables, bank PDFs).
@@ -1166,6 +1190,13 @@ Schema:
   "dueDay": integer 1..31,
   "notes": "string",
   "warnings": ["string"],
+  "fieldConfidence": {
+    "lender": "high | medium | low",
+    "loanType": "high | medium | low",
+    "currency": "high | medium | low",
+    "annualInterestRate": "high | medium | low",
+    "dueDay": "high | medium | low"
+  },
   "installments": [
     {
       "installmentNumber": integer starting at 1,
@@ -1180,6 +1211,12 @@ Schema:
     }
   ]
 }`;
+}
+
+function normalizeConfidenceValue(val: unknown): FieldConfidence | undefined {
+  const s = typeof val === "string" ? val.trim().toLowerCase() : "";
+  if (s === "high" || s === "medium" || s === "low") return s;
+  return undefined;
 }
 
 function normalizeAiLoanPayload(
@@ -1260,14 +1297,37 @@ function normalizeAiLoanPayload(
   const hasEstimatedRows = expanded.hasEstimatedRows || installments.some((r) => r.isEstimated);
   const rawLoanType = String(raw.loanType ?? "personal").toLowerCase() as LoanType;
   const loanType: LoanType = VALID_LOAN_TYPES.includes(rawLoanType) ? rawLoanType : "personal";
-  const rawCurrency = String(raw.currency ?? "RON").trim().toUpperCase();
-  const currency = rawCurrency === "LEI" ? "RON" : rawCurrency || "RON";
+  const rawCurrencyStr = String(raw.currency ?? "").trim().toUpperCase();
+  const currency = rawCurrencyStr === "LEI" ? "RON" : rawCurrencyStr || "RON";
+  const lenderStr = String(raw.lender ?? "").trim();
   const principal = round2(installments.reduce((s, r) => s + r.principalAmount, 0));
   const apr = round2(Math.max(0, Number(raw.annualInterestRate) || expanded.impliedApr || 0));
 
+  const rawConf =
+    raw.fieldConfidence && typeof raw.fieldConfidence === "object"
+      ? (raw.fieldConfidence as Record<string, unknown>)
+      : {};
+  const fieldConfidence: LoanFieldConfidence = {
+    lender: normalizeConfidenceValue(rawConf.lender) ?? (lenderStr ? "medium" : "low"),
+    loanType:
+      normalizeConfidenceValue(rawConf.loanType) ??
+      (VALID_LOAN_TYPES.includes(rawLoanType) && rawLoanType !== "personal" ? "medium" : "low"),
+    currency: normalizeConfidenceValue(rawConf.currency) ?? (rawCurrencyStr ? "high" : "low"),
+    annualInterestRate:
+      normalizeConfidenceValue(rawConf.annualInterestRate) ??
+      (Number.isFinite(Number(raw.annualInterestRate)) ? "medium" : "low"),
+    dueDay:
+      normalizeConfidenceValue(rawConf.dueDay) ??
+      (Number(raw.dueDay) >= 1 && Number(raw.dueDay) <= 31
+        ? "high"
+        : knownDates.length > 0
+          ? "medium"
+          : "low"),
+  };
+
   return {
-    name: String(raw.name ?? "").trim() || inferLoanName(options.rawTextHint ?? "", options.filename, String(raw.lender ?? ""), loanType),
-    lender: String(raw.lender ?? "").trim(),
+    name: String(raw.name ?? "").trim() || inferLoanName(options.rawTextHint ?? "", options.filename, lenderStr, loanType),
+    lender: lenderStr,
     loanType,
     scheduleMode: "custom",
     currency,
@@ -1283,6 +1343,7 @@ function normalizeAiLoanPayload(
     hasEstimatedRows,
     warnings,
     sourceLabel: options.sourceLabel || options.filename || "Pasted text",
+    fieldConfidence,
   };
 }
 
@@ -1385,7 +1446,8 @@ export async function parseLoanScheduleWithAi(
     (await getSetting(db, "ai_provider")) ||
     (geminiKey ? "gemini" : openaiKey ? "openai" : hasSelfHostedConfig ? "self_hosted" : "");
 
-  const prompt = buildLoanAiPrompt(refDate, input.expectedInstallments);
+  const knownLenders = await getKnownLenders(db, 15);
+  const prompt = buildLoanAiPrompt(refDate, input.expectedInstallments, knownLenders);
   let aiError: string | null = null;
 
   // Try Gemini first if configured & preferred (supports native PDF + multiple images via inline_data)
@@ -1464,7 +1526,7 @@ export async function parseLoanScheduleWithAi(
         rawTextHint: combinedText,
       });
       if (normalized.installments.length > 0) {
-        return normalized;
+        return applyLoanLearning(db, normalized, { fieldConfidence: normalized.fieldConfidence });
       }
       aiError = "AI returned 0 installments";
     } catch (err) {
@@ -1562,7 +1624,7 @@ export async function parseLoanScheduleWithAi(
         rawTextHint: combinedText,
       });
       if (normalized.installments.length > 0) {
-        return normalized;
+        return applyLoanLearning(db, normalized, { fieldConfidence: normalized.fieldConfidence });
       }
       aiError = "AI returned 0 installments";
     } catch (err) {
@@ -1678,7 +1740,7 @@ export async function parseLoanScheduleWithAi(
         rawTextHint: combinedText,
       });
       if (normalized.installments.length > 0) {
-        return normalized;
+        return applyLoanLearning(db, normalized, { fieldConfidence: normalized.fieldConfidence });
       }
       aiError = "AI returned 0 installments";
     } catch (err) {
@@ -1712,6 +1774,16 @@ export async function parseLoanScheduleWithAi(
       heuristic.warnings.push(
         "Parsed locally without an AI API key. Configure GEMINI_API_KEY or OPENAI_API_KEY in Settings for scanned PDFs/images or unstructured documents."
       );
+    }
+    if (heuristic.installments.length > 0) {
+      return applyLoanLearning(db, heuristic, {
+        fieldConfidence: {
+          lender: heuristic.lender ? "medium" : "low",
+          loanType: heuristic.loanType === "personal" ? "low" : "medium",
+          currency: heuristic.currency ? "high" : "low",
+          dueDay: heuristic.hasEstimatedRows ? "low" : "medium",
+        },
+      });
     }
     return heuristic;
   }

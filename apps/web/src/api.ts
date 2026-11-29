@@ -17,6 +17,7 @@ import type {
   FxRateHistoryRow,
   FxRateLookupResult,
   Loan,
+  LoanAiPrefillSnapshot,
   LoanDetail,
   LoanScheduleMode,
   LoanType,
@@ -507,6 +508,7 @@ export const api = {
     defaultCategoryId?: string | null;
     color?: string;
     notes?: string;
+    aiPrefillFeedback?: LoanAiPrefillSnapshot;
     customInstallments?: CustomInstallmentInput[];
   }) =>
     jsonFetch<LoanDetail>("/api/loans", {

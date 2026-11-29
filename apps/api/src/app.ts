@@ -45,6 +45,11 @@ import {
   parseLoanScheduleWithAi,
   type UploadedScheduleFile,
 } from "./services/loanScheduleParser";
+import {
+  clearLoanAiMemory,
+  getLoanAiMemorySummary,
+  recordLoanAiFeedback,
+} from "./services/loanAiLearning";
 import { fetchProviderModels } from "./services/aiModels";
 import { getAiUsageSummary } from "./services/aiUsage";
 import { parseReceiptWithAi } from "./services/receiptAi";
@@ -2494,6 +2499,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
+    .get("/api/loans/ai-memory", async () => {
+      return getLoanAiMemorySummary(db);
+    })
+    .delete("/api/loans/ai-memory", async () => {
+      await clearLoanAiMemory(db);
+      return { ok: true };
+    })
     .get("/api/loans/:id", async ({ params, set }) => {
       const detail = await getLoanDetail(params.id);
       if (!detail) {
@@ -2619,6 +2631,22 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
 
         await insertLoanInstallments(loanId, installments, now);
+        if (body.aiPrefillFeedback) {
+          await recordLoanAiFeedback(db, {
+            prefill: body.aiPrefillFeedback,
+            saved: {
+              name,
+              lender: (body.lender ?? "").trim(),
+              loanType,
+              currency,
+              dueDay,
+              defaultCardId,
+              defaultCategoryId,
+              color,
+              trackPaymentsFrom,
+            },
+          });
+        }
         return getLoanDetail(loanId);
       },
       {
@@ -2647,6 +2675,29 @@ export function createApp(db: DbClient, options?: AppOptions) {
           defaultCategoryId: t.Optional(t.Nullable(t.String())),
           color: t.Optional(t.String({ minLength: 3 })),
           notes: t.Optional(t.String()),
+          aiPrefillFeedback: t.Optional(
+            t.Object({
+              parser: t.Union([
+                t.Literal("gemini"),
+                t.Literal("openai"),
+                t.Literal("self_hosted"),
+                t.Literal("heuristic"),
+              ]),
+              rawLender: t.String(),
+              rawName: t.String(),
+              rawLoanType: t.Union([
+                t.Literal("mortgage"),
+                t.Literal("personal"),
+                t.Literal("auto"),
+                t.Literal("shopping"),
+                t.Literal("other"),
+              ]),
+              rawCurrency: t.String(),
+              rawDueDay: t.Number(),
+              hadPaidInstallments: t.Boolean(),
+              firstUnpaidDueDate: t.Nullable(t.String()),
+            })
+          ),
           customInstallments: t.Optional(
             t.Array(
               t.Object({

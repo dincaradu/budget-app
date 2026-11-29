@@ -429,6 +429,23 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       rate_limit_limit_tokens TEXT,
       created_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS loan_ai_memory (
+      id TEXT PRIMARY KEY,
+      raw_lender_key TEXT NOT NULL,
+      canonical_lender TEXT NOT NULL,
+      loan_type TEXT NOT NULL DEFAULT 'personal',
+      currency TEXT NOT NULL DEFAULT 'RON',
+      due_day INTEGER,
+      default_card_id TEXT,
+      default_category_id TEXT,
+      color TEXT,
+      track_from_mode TEXT NOT NULL DEFAULT 'none',
+      source_parser TEXT NOT NULL DEFAULT 'ai',
+      raw_name TEXT NOT NULL DEFAULT '',
+      saved_name TEXT NOT NULL DEFAULT '',
+      had_paid_installments INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    )`,
   ];
 
   for (const stmt of tableStatements) {
@@ -610,6 +627,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_due ON recurring_occurrences(due_date)",
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_status ON recurring_occurrences(status)",
     "CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_provider_created ON ai_usage_logs(provider, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_loan_ai_memory_lender ON loan_ai_memory(raw_lender_key, canonical_lender)",
   ];
 
   for (const stmt of indexStatements) {

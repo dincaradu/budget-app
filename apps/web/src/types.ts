@@ -381,6 +381,49 @@ export interface ParsedLoanScheduleResult {
   hasEstimatedRows: boolean;
   warnings: string[];
   sourceLabel: string;
+  defaultCardId?: string | null;
+  defaultCategoryId?: string | null;
+  color?: string;
+  trackPaymentsFrom?: string | null;
+  fieldConfidence?: LoanFieldConfidence;
+  adjustments?: LoanPrefillAdjustment[];
+  matchedLenderHistoryCount?: number;
+  rawPrefill?: LoanAiPrefillSnapshot;
+}
+
+export type FieldConfidence = "high" | "medium" | "low";
+
+export type LoanFieldConfidence = Partial<
+  Record<"name" | "lender" | "loanType" | "currency" | "annualInterestRate" | "dueDay", FieldConfidence>
+>;
+
+export type LoanAdjustmentField =
+  | "lender"
+  | "loanType"
+  | "currency"
+  | "dueDay"
+  | "defaultCardId"
+  | "defaultCategoryId"
+  | "color"
+  | "trackPaymentsFrom"
+  | "name";
+
+export interface LoanPrefillAdjustment {
+  field: LoanAdjustmentField;
+  previousValue: string | number | null;
+  adjustedValue: string | number | null;
+  reason: string;
+}
+
+export interface LoanAiPrefillSnapshot {
+  parser: "gemini" | "openai" | "self_hosted" | "heuristic";
+  rawLender: string;
+  rawName: string;
+  rawLoanType: LoanType;
+  rawCurrency: string;
+  rawDueDay: number;
+  hadPaidInstallments: boolean;
+  firstUnpaidDueDate: string | null;
 }
 
 export interface LoanInstallment {

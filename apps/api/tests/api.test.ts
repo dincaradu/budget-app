@@ -7,6 +7,8 @@ import { createApp } from "../src/app";
 import { createDatabase, type DbClient } from "../src/db";
 import { fetchProviderModels } from "../src/services/aiModels";
 import { getAiUsageSummary, recordAiUsage } from "../src/services/aiUsage";
+import { applyLoanLearning, exactLenderKey, normalizeLenderKey } from "../src/services/loanAiLearning";
+import { type ParsedLoanScheduleResult } from "../src/services/loanScheduleParser";
 import { extractForeignCurrencyHint, parseCsvText, parseFlexibleNumber } from "../src/services/csv";
 
 const openDbs: DbClient[] = [];
@@ -3282,5 +3284,348 @@ Dobândă690 lei`;
     expect(routeRes.data.local.todayRequests).toBe(1);
     expect(routeRes.data.local.totalTokens).toBe(330);
     expect(routeRes.data.providerUsage.dashboardUrl).toBe("https://aistudio.google.com/usage");
+  });
+
+  test("loan AI post-processing canonicalizes lender and prefills defaults from existing loans", async () => {
+    const { db, app } = await makeTestApp();
+
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "BT Gold Debit",
+        cardType: "debit",
+        bankName: "Banca Transilvania",
+        initialBalanceRon: 5000,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    const catsRes = await req(app, "/api/categories");
+    expect(catsRes.status).toBe(200);
+    const shoppingCat = (catsRes.data as Array<{ id: string; name: string }>).find(
+      (c) => c.name.toLowerCase().includes("shop") || c.name.toLowerCase().includes("loan")
+    ) ?? catsRes.data[0];
+
+    expect(exactLenderKey("Banca Transilvania S.A.")).toBe("banca transilvania s a");
+    expect(normalizeLenderKey("BANCA TRANSILVANIA S.A.")).toBe("transilvania");
+
+    // Create an existing in-progress loan with Banca Transilvania
+    const createExisting = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Laptop BT 12 Rates",
+        lender: "Banca Transilvania",
+        loanType: "shopping",
+        scheduleMode: "generated",
+        principal: 3600,
+        currency: "RON",
+        annualInterestRate: 0,
+        termMonths: 12,
+        startDate: "2026-08-15",
+        dueDay: 15,
+        trackPaymentsFrom: "2026-11-15",
+        defaultCardId: cardId,
+        defaultCategoryId: shoppingCat.id,
+        color: "#0ea5e9",
+      }),
+    });
+    expect(createExisting.status).toBe(200);
+
+    const parsedInput: ParsedLoanScheduleResult = {
+      name: "Telefon 6 rate",
+      lender: "BANCA TRANSILVANIA S.A.",
+      loanType: "personal",
+      scheduleMode: "custom",
+      currency: "RON",
+      principal: 1800,
+      annualInterestRate: 0,
+      termMonths: 2,
+      startDate: "2026-10-15",
+      dueDay: 15,
+      notes: "",
+      installments: [
+        {
+          installmentNumber: 1,
+          scheduledDueDate: "2026-10-15",
+          principalAmount: 900,
+          interestAmount: 0,
+          feeAmount: 0,
+          totalAmount: 900,
+          status: "paid",
+          paidDate: "2026-10-15",
+          isEstimated: false,
+          notes: "",
+        },
+        {
+          installmentNumber: 2,
+          scheduledDueDate: "2026-11-15",
+          principalAmount: 900,
+          interestAmount: 0,
+          feeAmount: 0,
+          totalAmount: 900,
+          status: "scheduled",
+          paidDate: null,
+          isEstimated: false,
+          notes: "",
+        },
+      ],
+      parser: "gemini",
+      aiConfigured: true,
+      hasEstimatedRows: false,
+      warnings: [],
+      sourceLabel: "schedule.png",
+    };
+
+    const adjusted = await applyLoanLearning(db, parsedInput, {
+      fieldConfidence: {
+        lender: "medium",
+        loanType: "low",
+        currency: "high",
+        dueDay: "high",
+      },
+    });
+
+    expect(adjusted.lender).toBe("Banca Transilvania");
+    expect(adjusted.loanType).toBe("shopping");
+    expect(adjusted.defaultCardId).toBe(cardId);
+    expect(adjusted.defaultCategoryId).toBe(shoppingCat.id);
+    expect(adjusted.color).toBe("#0ea5e9");
+    expect(adjusted.trackPaymentsFrom).toBe("2026-11-15");
+    expect(adjusted.matchedLenderHistoryCount).toBe(1);
+    expect(adjusted.installments).toEqual(parsedInput.installments);
+    expect(adjusted.rawPrefill?.rawLender).toBe("BANCA TRANSILVANIA S.A.");
+    expect(adjusted.adjustments?.map((a) => a.field)).toContain("lender");
+    expect(adjusted.adjustments?.map((a) => a.field)).toContain("loanType");
+  });
+
+  test("loan AI confidence gating never overwrites high-confidence document currency or loanType and preserves installments", async () => {
+    const { db, app } = await makeTestApp();
+
+    await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "ING Shopping",
+        lender: "ING",
+        loanType: "shopping",
+        scheduleMode: "generated",
+        principal: 1200,
+        currency: "RON",
+        annualInterestRate: 0,
+        termMonths: 6,
+        startDate: "2026-06-10",
+        dueDay: 10,
+      }),
+    });
+
+    const highConfInput: ParsedLoanScheduleResult = {
+      name: "ING Car Lease",
+      lender: "ING Bank",
+      loanType: "auto",
+      scheduleMode: "custom",
+      currency: "EUR",
+      principal: 15000,
+      annualInterestRate: 6.5,
+      termMonths: 2,
+      startDate: "2026-11-20",
+      dueDay: 20,
+      notes: "",
+      installments: [
+        {
+          installmentNumber: 1,
+          scheduledDueDate: "2026-11-20",
+          principalAmount: 500,
+          interestAmount: 80,
+          feeAmount: 5,
+          totalAmount: 585,
+          status: "scheduled",
+          paidDate: null,
+          isEstimated: false,
+          notes: "",
+        },
+        {
+          installmentNumber: 2,
+          scheduledDueDate: "2026-12-20",
+          principalAmount: 505,
+          interestAmount: 75,
+          feeAmount: 5,
+          totalAmount: 585,
+          status: "scheduled",
+          paidDate: null,
+          isEstimated: false,
+          notes: "",
+        },
+      ],
+      parser: "gemini",
+      aiConfigured: true,
+      hasEstimatedRows: false,
+      warnings: [],
+      sourceLabel: "car_lease.pdf",
+    };
+
+    const result = await applyLoanLearning(db, highConfInput, {
+      fieldConfidence: {
+        lender: "medium",
+        loanType: "high",
+        currency: "high",
+        dueDay: "high",
+      },
+    });
+
+    expect(result.lender).toBe("ING");
+    expect(result.loanType).toBe("auto");
+    expect(result.currency).toBe("EUR");
+    expect(result.dueDay).toBe(20);
+    expect(result.installments).toEqual(highConfInput.installments);
+  });
+
+  test("loan AI end-to-end feedback loop persists learned alias and clears on DELETE /api/loans/ai-memory", async () => {
+    const { app } = await makeTestApp();
+
+    const catRes = await req(app, "/api/categories");
+    const shoppingCat = (catRes.data as Array<{ id: string }>)[0];
+
+    // Save a loan with aiPrefillFeedback where rawLender was messy and user normalized it to "tbi bank"
+    const saveRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Phone tbi 12m",
+        lender: "tbi bank",
+        loanType: "shopping",
+        scheduleMode: "generated",
+        principal: 2400,
+        currency: "RON",
+        annualInterestRate: 0,
+        termMonths: 12,
+        startDate: "2026-09-05",
+        dueDay: 5,
+        trackPaymentsFrom: "2026-11-05",
+        defaultCategoryId: shoppingCat.id,
+        color: "#10b981",
+        aiPrefillFeedback: {
+          parser: "gemini",
+          rawLender: "TBI CREDIT IFN SA",
+          rawName: "Credit 12 rate",
+          rawLoanType: "personal",
+          rawCurrency: "RON",
+          rawDueDay: 5,
+          hadPaidInstallments: true,
+          firstUnpaidDueDate: "2026-11-05",
+        },
+      }),
+    });
+    expect(saveRes.status).toBe(200);
+
+    const memRes = await req(app, "/api/loans/ai-memory");
+    expect(memRes.status).toBe(200);
+    expect(memRes.data.totalRecords).toBe(1);
+    expect(memRes.data.learnedLenders[0].canonicalLender).toBe("tbi bank");
+
+    // Configure OpenAI with mocked fetch to verify knownLenders prompt injection + post-processing
+    await req(app, "/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        aiProvider: "openai",
+        openaiApiKey: "sk-test-loan-learn",
+        openaiModel: "gpt-4o-mini",
+      }),
+    });
+
+    const originalFetch = globalThis.fetch;
+    let capturedPrompt = "";
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const parsedBody = JSON.parse(String(init?.body ?? "{}")) as {
+        messages?: Array<{ content?: Array<{ text?: string }> }>;
+      };
+      capturedPrompt = parsedBody.messages?.[0]?.content?.[0]?.text ?? "";
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  name: "TV 6 rate",
+                  lender: "TBI CREDIT IFN SA",
+                  loanType: "personal",
+                  currency: "RON",
+                  annualInterestRate: 0,
+                  dueDay: 5,
+                  notes: "",
+                  warnings: [],
+                  fieldConfidence: {
+                    lender: "medium",
+                    loanType: "low",
+                    currency: "high",
+                    dueDay: "high",
+                  },
+                  installments: [
+                    {
+                      installmentNumber: 1,
+                      scheduledDueDate: "2026-10-05",
+                      principalAmount: 500,
+                      interestAmount: 0,
+                      feeAmount: 0,
+                      status: "paid",
+                      paidDate: "2026-10-05",
+                      isEstimated: false,
+                      notes: "",
+                    },
+                    {
+                      installmentNumber: 2,
+                      scheduledDueDate: "2026-11-05",
+                      principalAmount: 500,
+                      interestAmount: 0,
+                      feeAmount: 0,
+                      status: "scheduled",
+                      paidDate: null,
+                      isEstimated: false,
+                      notes: "",
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 60, total_tokens: 160 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }) as unknown as typeof fetch;
+
+    try {
+      const form = new FormData();
+      form.append("text", "TBI CREDIT IFN SA schedule");
+      const parseRes = await app.handle(
+        new Request("http://localhost/api/loans/parse-schedule", {
+          method: "POST",
+          body: form,
+        })
+      );
+      expect(parseRes.status).toBe(200);
+      const parseData = (await parseRes.json()) as ParsedLoanScheduleResult;
+
+      expect(capturedPrompt).toContain("tbi bank");
+      expect(parseData.lender).toBe("tbi bank");
+      expect(parseData.loanType).toBe("shopping");
+      expect(parseData.defaultCategoryId).toBe(shoppingCat.id);
+      expect(parseData.color).toBe("#10b981");
+      expect(parseData.trackPaymentsFrom).toBe("2026-11-05");
+      expect(parseData.installments.length).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    const delRes = await req(app, "/api/loans/ai-memory", { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+    expect(delRes.data.ok).toBe(true);
+
+    const afterClear = await req(app, "/api/loans/ai-memory");
+    expect(afterClear.status).toBe(200);
+    expect(afterClear.data.totalRecords).toBe(0);
   });
 });
