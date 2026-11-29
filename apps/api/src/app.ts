@@ -45,6 +45,8 @@ import {
   parseLoanScheduleWithAi,
   type UploadedScheduleFile,
 } from "./services/loanScheduleParser";
+import { fetchProviderModels } from "./services/aiModels";
+import { getAiUsageSummary } from "./services/aiUsage";
 import { parseReceiptWithAi } from "./services/receiptAi";
 import {
   addMonthsYm,
@@ -1742,23 +1744,44 @@ export function createApp(db: DbClient, options?: AppOptions) {
         "SELECT key, value FROM settings"
       );
       const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-      const hasGeminiKey = Boolean(process.env.GEMINI_API_KEY || map.gemini_api_key);
-      const hasOpenaiKey = Boolean(process.env.OPENAI_API_KEY || map.openai_api_key);
+      const hasGeminiKey = Boolean(map.gemini_api_key || process.env.GEMINI_API_KEY);
+      const hasOpenaiKey = Boolean(map.openai_api_key || process.env.OPENAI_API_KEY);
+      const selfHostedBaseUrl =
+        map.self_hosted_base_url || process.env.SELF_HOSTED_BASE_URL || "";
+      const selfHostedModel =
+        map.self_hosted_model || process.env.SELF_HOSTED_MODEL || "";
+      const hasSelfHostedKey = Boolean(
+        map.self_hosted_api_key || process.env.SELF_HOSTED_API_KEY
+      );
+      const hasSelfHostedConfig = Boolean(selfHostedBaseUrl && selfHostedModel);
       return {
-        aiConfigured: hasGeminiKey || hasOpenaiKey,
-        aiProvider: map.ai_provider || (hasGeminiKey ? "gemini" : hasOpenaiKey ? "openai" : "gemini"),
+        aiConfigured: hasGeminiKey || hasOpenaiKey || hasSelfHostedConfig,
+        aiProvider:
+          map.ai_provider ||
+          (hasGeminiKey
+            ? "gemini"
+            : hasOpenaiKey
+              ? "openai"
+              : hasSelfHostedConfig
+                ? "self_hosted"
+                : "gemini"),
         hasGeminiKey,
         hasOpenaiKey,
-        geminiModel: process.env.GEMINI_MODEL || map.gemini_model || "gemini-2.5-flash",
-        openaiModel: process.env.OPENAI_MODEL || map.openai_model || "gpt-4o-mini",
+        hasSelfHostedKey,
+        hasSelfHostedConfig,
+        geminiModel: map.gemini_model || process.env.GEMINI_MODEL || "gemini-2.5-flash",
+        openaiModel: map.openai_model || process.env.OPENAI_MODEL || "gpt-4o-mini",
         openaiBaseUrl:
-          process.env.OPENAI_BASE_URL || map.openai_base_url || "https://api.openai.com/v1",
+          map.openai_base_url || process.env.OPENAI_BASE_URL || "https://api.openai.com/v1",
+        selfHostedBaseUrl,
+        selfHostedModel,
       };
     })
     .put(
       "/api/settings",
       async ({ body }) => {
         const now = new Date().toISOString();
+        const keyFields = new Set(["gemini_api_key", "openai_api_key", "self_hosted_api_key"]);
         const fields: Array<[string, string | undefined]> = [
           ["ai_provider", body.aiProvider],
           ["gemini_api_key", body.geminiApiKey],
@@ -1766,14 +1789,19 @@ export function createApp(db: DbClient, options?: AppOptions) {
           ["openai_api_key", body.openaiApiKey],
           ["openai_model", body.openaiModel],
           ["openai_base_url", body.openaiBaseUrl],
+          ["self_hosted_base_url", body.selfHostedBaseUrl],
+          ["self_hosted_api_key", body.selfHostedApiKey],
+          ["self_hosted_model", body.selfHostedModel],
         ];
         for (const [key, val] of fields) {
           if (val !== undefined) {
+            const trimmed = val.trim();
+            if (keyFields.has(key) && trimmed.length === 0) continue;
             await db.execute(
               `INSERT INTO settings (key, value, updated_at)
                VALUES ($1, $2, $3)
                ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-              [key, val.trim(), now]
+              [key, trimmed, now]
             );
           }
         }
@@ -1787,6 +1815,43 @@ export function createApp(db: DbClient, options?: AppOptions) {
           openaiApiKey: t.Optional(t.String()),
           openaiModel: t.Optional(t.String()),
           openaiBaseUrl: t.Optional(t.String()),
+          selfHostedBaseUrl: t.Optional(t.String()),
+          selfHostedApiKey: t.Optional(t.String()),
+          selfHostedModel: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/settings/ai-models",
+      async ({ body }) => {
+        return fetchProviderModels(db, {
+          provider: body.provider,
+          apiKey: body.apiKey,
+          baseUrl: body.baseUrl,
+        });
+      },
+      {
+        body: t.Object({
+          provider: t.Union([t.Literal("gemini"), t.Literal("openai"), t.Literal("self_hosted")]),
+          apiKey: t.Optional(t.String()),
+          baseUrl: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/settings/ai-usage",
+      async ({ body }) => {
+        return getAiUsageSummary(db, {
+          provider: body.provider,
+          apiKey: body.apiKey,
+          baseUrl: body.baseUrl,
+        });
+      },
+      {
+        body: t.Object({
+          provider: t.Union([t.Literal("gemini"), t.Literal("openai"), t.Literal("self_hosted")]),
+          apiKey: t.Optional(t.String()),
+          baseUrl: t.Optional(t.String()),
         }),
       }
     )

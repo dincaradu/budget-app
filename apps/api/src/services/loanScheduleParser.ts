@@ -1,5 +1,7 @@
 import { inflateSync } from "node:zlib";
 import type { DbClient } from "../db";
+import { resolveSelfHostedUrls } from "./aiModels";
+import { extractRateLimitHeaders, recordAiUsage } from "./aiUsage";
 import { parseCsvText, parseFlexibleNumber } from "./csv";
 import { round2 } from "./currency";
 import {
@@ -40,7 +42,7 @@ export interface ParsedLoanScheduleResult {
   dueDay: number;
   notes: string;
   installments: ParsedLoanInstallment[];
-  parser: "gemini" | "openai" | "heuristic";
+  parser: "gemini" | "openai" | "self_hosted" | "heuristic";
   aiConfigured: boolean;
   hasEstimatedRows: boolean;
   warnings: string[];
@@ -1182,7 +1184,7 @@ Schema:
 
 function normalizeAiLoanPayload(
   raw: Record<string, unknown>,
-  provider: "gemini" | "openai",
+  provider: "gemini" | "openai" | "self_hosted",
   options: {
     filename?: string;
     sourceLabel?: string;
@@ -1359,20 +1361,29 @@ export async function parseLoanScheduleWithAi(
   const extractedDocTexts = preparedFiles.map((f) => f.extractedText).filter(Boolean);
   const combinedText = [pastedText, ...extractedDocTexts].filter(Boolean).join("\n\n").trim();
 
-  const geminiKey = process.env.GEMINI_API_KEY || (await getSetting(db, "gemini_api_key"));
+  const geminiKey = (await getSetting(db, "gemini_api_key")) || process.env.GEMINI_API_KEY;
   const geminiModel =
-    process.env.GEMINI_MODEL || (await getSetting(db, "gemini_model")) || "gemini-2.5-flash";
+    (await getSetting(db, "gemini_model")) || process.env.GEMINI_MODEL || "gemini-2.5-flash";
 
-  const openaiKey = process.env.OPENAI_API_KEY || (await getSetting(db, "openai_api_key"));
+  const openaiKey = (await getSetting(db, "openai_api_key")) || process.env.OPENAI_API_KEY;
   const openaiBaseUrl =
-    process.env.OPENAI_BASE_URL ||
     (await getSetting(db, "openai_base_url")) ||
+    process.env.OPENAI_BASE_URL ||
     "https://api.openai.com/v1";
   const openaiModel =
-    process.env.OPENAI_MODEL || (await getSetting(db, "openai_model")) || "gpt-4o-mini";
+    (await getSetting(db, "openai_model")) || process.env.OPENAI_MODEL || "gpt-4o-mini";
+
+  const selfHostedBaseUrl =
+    (await getSetting(db, "self_hosted_base_url")) || process.env.SELF_HOSTED_BASE_URL || "";
+  const selfHostedApiKey =
+    (await getSetting(db, "self_hosted_api_key")) || process.env.SELF_HOSTED_API_KEY || "";
+  const selfHostedModel =
+    (await getSetting(db, "self_hosted_model")) || process.env.SELF_HOSTED_MODEL || "";
+  const hasSelfHostedConfig = Boolean(selfHostedBaseUrl && selfHostedModel);
 
   const preferred =
-    (await getSetting(db, "ai_provider")) || (geminiKey ? "gemini" : openaiKey ? "openai" : "");
+    (await getSetting(db, "ai_provider")) ||
+    (geminiKey ? "gemini" : openaiKey ? "openai" : hasSelfHostedConfig ? "self_hosted" : "");
 
   const prompt = buildLoanAiPrompt(refDate, input.expectedInstallments);
   let aiError: string | null = null;
@@ -1427,7 +1438,22 @@ export async function parseLoanScheduleWithAi(
 
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
       };
+      await recordAiUsage(db, {
+        provider: "gemini",
+        model: geminiModel,
+        feature: "loan_schedule",
+        promptTokens: data.usageMetadata?.promptTokenCount,
+        completionTokens: data.usageMetadata?.candidatesTokenCount,
+        totalTokens: data.usageMetadata?.totalTokenCount,
+        status: "success",
+        rateLimits: extractRateLimitHeaders(res.headers),
+      });
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
       const parsed = JSON.parse(stripJsonFences(rawText)) as Record<string, unknown>;
       const normalized = normalizeAiLoanPayload(parsed, "gemini", {
@@ -1443,6 +1469,13 @@ export async function parseLoanScheduleWithAi(
       aiError = "AI returned 0 installments";
     } catch (err) {
       aiError = err instanceof Error ? err.message : "Gemini extraction failed";
+      await recordAiUsage(db, {
+        provider: "gemini",
+        model: geminiModel,
+        feature: "loan_schedule",
+        status: "error",
+        errorMessage: aiError,
+      });
     }
   }
 
@@ -1503,7 +1536,22 @@ export async function parseLoanScheduleWithAi(
 
       const data = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
       };
+      await recordAiUsage(db, {
+        provider: "openai",
+        model: openaiModel,
+        feature: "loan_schedule",
+        promptTokens: data.usage?.prompt_tokens,
+        completionTokens: data.usage?.completion_tokens,
+        totalTokens: data.usage?.total_tokens,
+        status: "success",
+        rateLimits: extractRateLimitHeaders(res.headers),
+      });
       const rawText = data.choices?.[0]?.message?.content ?? "";
       const parsed = JSON.parse(stripJsonFences(rawText)) as Record<string, unknown>;
       const normalized = normalizeAiLoanPayload(parsed, "openai", {
@@ -1519,10 +1567,133 @@ export async function parseLoanScheduleWithAi(
       aiError = "AI returned 0 installments";
     } catch (err) {
       aiError = err instanceof Error ? err.message : "OpenAI extraction failed";
+      await recordAiUsage(db, {
+        provider: "openai",
+        model: openaiModel,
+        feature: "loan_schedule",
+        status: "error",
+        errorMessage: aiError,
+      });
     }
   }
 
-  const aiConfigured = Boolean(geminiKey || openaiKey);
+  // Try Self-Hosted OpenAI-compatible server if configured
+  if (
+    (preferred === "self_hosted" || (!geminiKey && !openaiKey && hasSelfHostedConfig)) &&
+    hasSelfHostedConfig
+  ) {
+    try {
+      const content: Array<Record<string, unknown>> = [{ type: "text", text: prompt }];
+      if (pastedText) {
+        content.push({ type: "text", text: `Pasted schedule text:\n${pastedText}` });
+      }
+      let hasVisionOrTextContent = Boolean(pastedText);
+      for (const [idx, f] of preparedFiles.entries()) {
+        if (f.isImage) {
+          hasVisionOrTextContent = true;
+          const imageMime = f.mimeType || "image/png";
+          if (preparedFiles.length > 1) {
+            content.push({ type: "text", text: `Image ${idx + 1} (${f.filename}):` });
+          }
+          content.push({
+            type: "image_url",
+            image_url: {
+              url: `data:${imageMime};base64,${Buffer.from(f.bytes).toString("base64")}`,
+            },
+          });
+        } else if (f.extractedText) {
+          hasVisionOrTextContent = true;
+          content.push({
+            type: "text",
+            text: `Uploaded file ${idx + 1} (${f.filename}):\n${f.extractedText}`,
+          });
+        }
+      }
+
+      if (!hasVisionOrTextContent && hasAnyPdf) {
+        throw new Error(
+          "Could not extract text from scanned PDF for self-hosted text input. Try pasting text or uploading screenshots."
+        );
+      }
+
+      const { chatCompletionsUrl } = resolveSelfHostedUrls(selfHostedBaseUrl);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (selfHostedApiKey) {
+        headers.Authorization = `Bearer ${selfHostedApiKey}`;
+      }
+
+      let res = await fetch(chatCompletionsUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: selfHostedModel,
+          temperature: 0.1,
+          response_format: { type: "json_object" },
+          messages: [{ role: "user", content }],
+        }),
+      });
+
+      if (res.status === 400 || res.status === 422) {
+        res = await fetch(chatCompletionsUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            model: selfHostedModel,
+            temperature: 0.1,
+            messages: [{ role: "user", content }],
+          }),
+        });
+      }
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Self-hosted AI returned ${res.status}: ${errText.slice(0, 200)}`);
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
+      };
+      await recordAiUsage(db, {
+        provider: "self_hosted",
+        model: selfHostedModel,
+        feature: "loan_schedule",
+        promptTokens: data.usage?.prompt_tokens,
+        completionTokens: data.usage?.completion_tokens,
+        totalTokens: data.usage?.total_tokens,
+        status: "success",
+        rateLimits: extractRateLimitHeaders(res.headers),
+      });
+      const rawText = data.choices?.[0]?.message?.content ?? "";
+      const parsed = JSON.parse(stripJsonFences(rawText)) as Record<string, unknown>;
+      const normalized = normalizeAiLoanPayload(parsed, "self_hosted", {
+        filename: primaryFilename,
+        sourceLabel,
+        expectedInstallments: input.expectedInstallments,
+        referenceDate: refDate,
+        rawTextHint: combinedText,
+      });
+      if (normalized.installments.length > 0) {
+        return normalized;
+      }
+      aiError = "AI returned 0 installments";
+    } catch (err) {
+      aiError = err instanceof Error ? err.message : "Self-hosted extraction failed";
+      await recordAiUsage(db, {
+        provider: "self_hosted",
+        model: selfHostedModel,
+        feature: "loan_schedule",
+        status: "error",
+        errorMessage: aiError,
+      });
+    }
+  }
+
+  const aiConfigured = Boolean(geminiKey || openaiKey || hasSelfHostedConfig);
 
   // Heuristic fallback for text / CSV / extracted PDF text
   if (combinedText.length > 0) {

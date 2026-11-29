@@ -1,4 +1,6 @@
 import type { DbClient } from "../db";
+import { resolveSelfHostedUrls } from "./aiModels";
+import { extractRateLimitHeaders, recordAiUsage } from "./aiUsage";
 
 export interface ParsedReceiptItem {
   name: string;
@@ -17,7 +19,7 @@ export interface ParsedReceiptResult {
   total: number;
   suggestedCategory: string;
   items: ParsedReceiptItem[];
-  aiProvider: "gemini" | "openai" | "manual";
+  aiProvider: "gemini" | "openai" | "self_hosted" | "manual";
   aiConfigured: boolean;
   warning?: string;
   rawJson?: string;
@@ -61,7 +63,7 @@ function stripJsonFences(text: string): string {
 
 function normalizeParsedPayload(
   raw: Record<string, unknown>,
-  provider: "gemini" | "openai",
+  provider: "gemini" | "openai" | "self_hosted",
   rawJson: string
 ): ParsedReceiptResult {
   const itemsRaw = Array.isArray(raw.items) ? raw.items : [];
@@ -109,20 +111,29 @@ export async function parseReceiptWithAi(
   imageBytes: Uint8Array,
   mimeType: string
 ): Promise<ParsedReceiptResult> {
-  const geminiKey = process.env.GEMINI_API_KEY || (await getSetting(db, "gemini_api_key"));
+  const geminiKey = (await getSetting(db, "gemini_api_key")) || process.env.GEMINI_API_KEY;
   const geminiModel =
-    process.env.GEMINI_MODEL || (await getSetting(db, "gemini_model")) || "gemini-2.5-flash";
+    (await getSetting(db, "gemini_model")) || process.env.GEMINI_MODEL || "gemini-2.5-flash";
 
-  const openaiKey = process.env.OPENAI_API_KEY || (await getSetting(db, "openai_api_key"));
+  const openaiKey = (await getSetting(db, "openai_api_key")) || process.env.OPENAI_API_KEY;
   const openaiBaseUrl =
-    process.env.OPENAI_BASE_URL ||
     (await getSetting(db, "openai_base_url")) ||
+    process.env.OPENAI_BASE_URL ||
     "https://api.openai.com/v1";
   const openaiModel =
-    process.env.OPENAI_MODEL || (await getSetting(db, "openai_model")) || "gpt-4o-mini";
+    (await getSetting(db, "openai_model")) || process.env.OPENAI_MODEL || "gpt-4o-mini";
+
+  const selfHostedBaseUrl =
+    (await getSetting(db, "self_hosted_base_url")) || process.env.SELF_HOSTED_BASE_URL || "";
+  const selfHostedApiKey =
+    (await getSetting(db, "self_hosted_api_key")) || process.env.SELF_HOSTED_API_KEY || "";
+  const selfHostedModel =
+    (await getSetting(db, "self_hosted_model")) || process.env.SELF_HOSTED_MODEL || "";
+  const hasSelfHostedConfig = Boolean(selfHostedBaseUrl && selfHostedModel);
 
   const preferred =
-    (await getSetting(db, "ai_provider")) || (geminiKey ? "gemini" : openaiKey ? "openai" : "");
+    (await getSetting(db, "ai_provider")) ||
+    (geminiKey ? "gemini" : openaiKey ? "openai" : hasSelfHostedConfig ? "self_hosted" : "");
   const base64 = Buffer.from(imageBytes).toString("base64");
   const today = new Date().toISOString().slice(0, 10);
 
@@ -158,12 +169,34 @@ export async function parseReceiptWithAi(
 
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
       };
+      await recordAiUsage(db, {
+        provider: "gemini",
+        model: geminiModel,
+        feature: "receipt",
+        promptTokens: data.usageMetadata?.promptTokenCount,
+        completionTokens: data.usageMetadata?.candidatesTokenCount,
+        totalTokens: data.usageMetadata?.totalTokenCount,
+        status: "success",
+        rateLimits: extractRateLimitHeaders(res.headers),
+      });
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
       const jsonText = stripJsonFences(rawText);
       const parsed = JSON.parse(jsonText) as Record<string, unknown>;
       return normalizeParsedPayload(parsed, "gemini", jsonText);
     } catch (err) {
+      await recordAiUsage(db, {
+        provider: "gemini",
+        model: geminiModel,
+        feature: "receipt",
+        status: "error",
+        errorMessage: err instanceof Error ? err.message : "unknown error",
+      });
       return {
         merchant: "",
         receiptDate: today,
@@ -214,12 +247,131 @@ export async function parseReceiptWithAi(
 
       const data = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
       };
+      await recordAiUsage(db, {
+        provider: "openai",
+        model: openaiModel,
+        feature: "receipt",
+        promptTokens: data.usage?.prompt_tokens,
+        completionTokens: data.usage?.completion_tokens,
+        totalTokens: data.usage?.total_tokens,
+        status: "success",
+        rateLimits: extractRateLimitHeaders(res.headers),
+      });
       const rawText = data.choices?.[0]?.message?.content ?? "";
       const jsonText = stripJsonFences(rawText);
       const parsed = JSON.parse(jsonText) as Record<string, unknown>;
       return normalizeParsedPayload(parsed, "openai", jsonText);
     } catch (err) {
+      await recordAiUsage(db, {
+        provider: "openai",
+        model: openaiModel,
+        feature: "receipt",
+        status: "error",
+        errorMessage: err instanceof Error ? err.message : "unknown error",
+      });
+      return {
+        merchant: "",
+        receiptDate: today,
+        currency: "RON",
+        subtotal: null,
+        tax: null,
+        total: 0,
+        suggestedCategory: "Groceries",
+        items: [],
+        aiProvider: "manual",
+        aiConfigured: true,
+        warning: `AI parsing failed (${err instanceof Error ? err.message : "unknown error"}). Please fill or edit the receipt manually.`,
+      };
+    }
+  }
+
+  if (
+    (preferred === "self_hosted" || (!geminiKey && !openaiKey && hasSelfHostedConfig)) &&
+    hasSelfHostedConfig
+  ) {
+    try {
+      const { chatCompletionsUrl } = resolveSelfHostedUrls(selfHostedBaseUrl);
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (selfHostedApiKey) {
+        headers.Authorization = `Bearer ${selfHostedApiKey}`;
+      }
+      const messages = [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: RECEIPT_PROMPT },
+            {
+              type: "image_url",
+              image_url: { url: `data:${mimeType};base64,${base64}` },
+            },
+          ],
+        },
+      ];
+
+      let res = await fetch(chatCompletionsUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: selfHostedModel,
+          temperature: 0.1,
+          response_format: { type: "json_object" },
+          messages,
+        }),
+      });
+
+      if (res.status === 400 || res.status === 422) {
+        res = await fetch(chatCompletionsUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            model: selfHostedModel,
+            temperature: 0.1,
+            messages,
+          }),
+        });
+      }
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Self-hosted AI returned ${res.status}: ${errText.slice(0, 200)}`);
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
+      };
+      await recordAiUsage(db, {
+        provider: "self_hosted",
+        model: selfHostedModel,
+        feature: "receipt",
+        promptTokens: data.usage?.prompt_tokens,
+        completionTokens: data.usage?.completion_tokens,
+        totalTokens: data.usage?.total_tokens,
+        status: "success",
+        rateLimits: extractRateLimitHeaders(res.headers),
+      });
+      const rawText = data.choices?.[0]?.message?.content ?? "";
+      const jsonText = stripJsonFences(rawText);
+      const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      return normalizeParsedPayload(parsed, "self_hosted", jsonText);
+    } catch (err) {
+      await recordAiUsage(db, {
+        provider: "self_hosted",
+        model: selfHostedModel,
+        feature: "receipt",
+        status: "error",
+        errorMessage: err instanceof Error ? err.message : "unknown error",
+      });
       return {
         merchant: "",
         receiptDate: today,
@@ -248,6 +400,6 @@ export async function parseReceiptWithAi(
     aiProvider: "manual",
     aiConfigured: false,
     warning:
-      "No AI Vision API key is configured yet. Add GEMINI_API_KEY or OPENAI_API_KEY in Settings (or .env) for automatic extraction, or enter the receipt items below.",
+      "No AI provider is configured yet. Add an API key or Self-Hosted server in Settings (or .env) for automatic extraction, or enter the receipt items below.",
   };
 }

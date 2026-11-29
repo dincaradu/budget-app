@@ -1,7 +1,50 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, KeyRound, Plus, Save, Tag, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  Check,
+  ChevronDown,
+  ExternalLink,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  Save,
+  Tag,
+  Trash2,
+  X,
+} from "lucide-react";
 import { api, formatRon } from "../api";
-import type { Category, SettingsStatus } from "../types";
+import type {
+  AiModelOption,
+  AiModelTier,
+  AiProvider,
+  AiUsageSummary,
+  Category,
+  SettingsStatus,
+} from "../types";
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+function formatGb(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 GB";
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function formatTierSuffix(tier?: AiModelTier): string {
+  switch (tier) {
+    case "free":
+      return " — Free tier";
+    case "paid":
+      return " — Paid";
+    case "local":
+      return " — Free (Local)";
+    default:
+      return "";
+  }
+}
 
 const COLOR_PRESETS = [
   "#10b981",
@@ -181,11 +224,193 @@ export function BudgetsSettingsTab({
   const [catNotice, setCatNotice] = useState<string | null>(null);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const [aiProviderOverride, setAiProviderOverride] = useState<string | null>(null);
-  const aiProvider = aiProviderOverride ?? settings?.aiProvider ?? "gemini";
+  const [aiProviderOverride, setAiProviderOverride] = useState<AiProvider | null>(null);
+  const rawProvider = aiProviderOverride ?? settings?.aiProvider ?? "gemini";
+  const activeProvider: AiProvider =
+    rawProvider === "openai" || rawProvider === "self_hosted" ? rawProvider : "gemini";
+
+  const [geminiModelOverride, setGeminiModelOverride] = useState<string | null>(null);
+  const [openaiModelOverride, setOpenaiModelOverride] = useState<string | null>(null);
+  const [selfHostedModelOverride, setSelfHostedModelOverride] = useState<string | null>(null);
+  const [selfHostedBaseUrlOverride, setSelfHostedBaseUrlOverride] = useState<string | null>(null);
+  const [customModelModeByProvider, setCustomModelModeByProvider] = useState<
+    Record<AiProvider, boolean>
+  >({
+    gemini: false,
+    openai: false,
+    self_hosted: false,
+  });
+
+  const geminiModel = geminiModelOverride ?? settings?.geminiModel ?? "gemini-2.5-flash";
+  const openaiModel = openaiModelOverride ?? settings?.openaiModel ?? "gpt-4o-mini";
+  const selfHostedModel = selfHostedModelOverride ?? settings?.selfHostedModel ?? "";
+  const selfHostedBaseUrl = selfHostedBaseUrlOverride ?? settings?.selfHostedBaseUrl ?? "";
+  const activeModel =
+    activeProvider === "gemini"
+      ? geminiModel
+      : activeProvider === "openai"
+        ? openaiModel
+        : selfHostedModel;
+
   const [geminiKey, setGeminiKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
+  const [selfHostedKey, setSelfHostedKey] = useState("");
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const [modelsByProvider, setModelsByProvider] = useState<Record<AiProvider, AiModelOption[]>>({
+    gemini: [],
+    openai: [],
+    self_hosted: [],
+  });
+  const [modelsSource, setModelsSource] = useState<
+    Record<AiProvider, "provider" | "fallback" | null>
+  >({
+    gemini: null,
+    openai: null,
+    self_hosted: null,
+  });
+  const [modelsNotice, setModelsNotice] = useState<Record<AiProvider, string | null>>({
+    gemini: null,
+    openai: null,
+    self_hosted: null,
+  });
+  const [loadingModels, setLoadingModels] = useState(false);
+
+  const [usageByProvider, setUsageByProvider] = useState<
+    Record<AiProvider, AiUsageSummary | null>
+  >({
+    gemini: null,
+    openai: null,
+    self_hosted: null,
+  });
+  const [loadingUsage, setLoadingUsage] = useState(false);
+
+  const geminiKeyRef = useRef("");
+  const openaiKeyRef = useRef("");
+  const selfHostedKeyRef = useRef("");
+  const selfHostedBaseUrlRef = useRef(selfHostedBaseUrl);
+  geminiKeyRef.current = geminiKey;
+  openaiKeyRef.current = openaiKey;
+  selfHostedKeyRef.current = selfHostedKey;
+  selfHostedBaseUrlRef.current = selfHostedBaseUrl;
+
+  const getKeyAndBaseForProvider = useCallback(
+    (provider: AiProvider, overrideKey?: string, overrideBaseUrl?: string) => {
+      const keyToSend =
+        overrideKey !== undefined
+          ? overrideKey
+          : provider === "gemini"
+            ? geminiKeyRef.current.trim()
+            : provider === "openai"
+              ? openaiKeyRef.current.trim()
+              : selfHostedKeyRef.current.trim();
+      const baseUrlToSend =
+        provider === "self_hosted"
+          ? (overrideBaseUrl !== undefined ? overrideBaseUrl : selfHostedBaseUrlRef.current).trim()
+          : undefined;
+      return {
+        apiKey: keyToSend || undefined,
+        baseUrl: baseUrlToSend || undefined,
+      };
+    },
+    []
+  );
+
+  const loadProviderModels = useCallback(
+    async (provider: AiProvider, overrideKey?: string, overrideBaseUrl?: string) => {
+      setLoadingModels(true);
+      try {
+        const { apiKey, baseUrl } = getKeyAndBaseForProvider(
+          provider,
+          overrideKey,
+          overrideBaseUrl
+        );
+        const res = await api.listAiModels({ provider, apiKey, baseUrl });
+        setModelsByProvider((prev) => ({ ...prev, [provider]: res.models }));
+        setModelsSource((prev) => ({ ...prev, [provider]: res.source }));
+        setModelsNotice((prev) => ({ ...prev, [provider]: res.warning }));
+      } catch (err) {
+        setModelsNotice((prev) => ({
+          ...prev,
+          [provider]: err instanceof Error ? err.message : "Failed to load models from provider",
+        }));
+      } finally {
+        setLoadingModels(false);
+      }
+    },
+    [getKeyAndBaseForProvider]
+  );
+
+  const loadProviderUsage = useCallback(
+    async (provider: AiProvider, overrideKey?: string, overrideBaseUrl?: string) => {
+      setLoadingUsage(true);
+      try {
+        const { apiKey, baseUrl } = getKeyAndBaseForProvider(
+          provider,
+          overrideKey,
+          overrideBaseUrl
+        );
+        const res = await api.getAiUsage({ provider, apiKey, baseUrl });
+        setUsageByProvider((prev) => ({ ...prev, [provider]: res }));
+      } catch {
+        // Keep previous usage snapshot if probe fails
+      } finally {
+        setLoadingUsage(false);
+      }
+    },
+    [getKeyAndBaseForProvider]
+  );
+
+  useEffect(() => {
+    void loadProviderModels(activeProvider);
+    void loadProviderUsage(activeProvider);
+  }, [
+    activeProvider,
+    settings?.hasGeminiKey,
+    settings?.hasOpenaiKey,
+    settings?.hasSelfHostedKey,
+    settings?.selfHostedBaseUrl,
+    loadProviderModels,
+    loadProviderUsage,
+  ]);
+
+  const activeUsage = usageByProvider[activeProvider];
+
+  const activeModelOptions = useMemo(() => {
+    const list = modelsByProvider[activeProvider];
+    if (!activeModel || list.some((m) => m.id === activeModel)) {
+      return list;
+    }
+    return [
+      {
+        id: activeModel,
+        label: `${activeModel} (current)`,
+        tier: activeProvider === "self_hosted" ? ("local" as const) : ("unknown" as const),
+      },
+      ...list,
+    ];
+  }, [modelsByProvider, activeProvider, activeModel]);
+
+  const groupedModelOptions = useMemo(() => {
+    const free = activeModelOptions.filter((m) => m.tier === "free");
+    const paid = activeModelOptions.filter((m) => m.tier === "paid");
+    const local = activeModelOptions.filter((m) => m.tier === "local");
+    const other = activeModelOptions.filter(
+      (m) => m.tier !== "free" && m.tier !== "paid" && m.tier !== "local"
+    );
+    return { free, paid, local, other };
+  }, [activeModelOptions]);
+
+  const selectedModelTier: AiModelTier | undefined = useMemo(() => {
+    const found = activeModelOptions.find((m) => m.id === activeModel);
+    if (found?.tier) return found.tier;
+    if (activeProvider === "self_hosted" && activeModel.trim()) return "local";
+    return undefined;
+  }, [activeModelOptions, activeModel, activeProvider]);
+
+  const isCustomModelInputVisible =
+    customModelModeByProvider[activeProvider] ||
+    (activeProvider === "self_hosted" && activeModelOptions.length === 0);
 
   useEffect(() => {
     return () => {
@@ -247,16 +472,54 @@ export function BudgetsSettingsTab({
     }
   }
 
+  function setActiveModel(nextVal: string) {
+    if (activeProvider === "gemini") {
+      setGeminiModelOverride(nextVal);
+    } else if (activeProvider === "openai") {
+      setOpenaiModelOverride(nextVal);
+    } else {
+      setSelfHostedModelOverride(nextVal);
+    }
+  }
+
   async function handleSaveAi(e: React.FormEvent) {
     e.preventDefault();
-    const payload: Record<string, string> = { aiProvider };
-    if (geminiKey.trim()) payload.geminiApiKey = geminiKey.trim();
-    if (openaiKey.trim()) payload.openaiApiKey = openaiKey.trim();
+    const enteredGeminiKey = geminiKey.trim();
+    const enteredOpenaiKey = openaiKey.trim();
+    const enteredSelfHostedKey = selfHostedKey.trim();
+    const payload: Record<string, string> = {
+      aiProvider: activeProvider,
+      geminiModel: geminiModel.trim() || "gemini-2.5-flash",
+      openaiModel: openaiModel.trim() || "gpt-4o-mini",
+      selfHostedBaseUrl: selfHostedBaseUrl.trim(),
+      selfHostedModel: selfHostedModel.trim(),
+    };
+    if (enteredGeminiKey) payload.geminiApiKey = enteredGeminiKey;
+    if (enteredOpenaiKey) payload.openaiApiKey = enteredOpenaiKey;
+    if (enteredSelfHostedKey) payload.selfHostedApiKey = enteredSelfHostedKey;
     await api.saveSettings(payload);
     setGeminiKey("");
     setOpenaiKey("");
+    setSelfHostedKey("");
+    setCustomModelModeByProvider((prev) => ({ ...prev, [activeProvider]: false }));
     setSavedNotice("AI settings saved.");
     onChanged();
+    if (
+      enteredGeminiKey ||
+      enteredOpenaiKey ||
+      enteredSelfHostedKey ||
+      (activeProvider === "self_hosted" && payload.selfHostedBaseUrl)
+    ) {
+      const nextKey =
+        activeProvider === "gemini"
+          ? enteredGeminiKey || undefined
+          : activeProvider === "openai"
+            ? enteredOpenaiKey || undefined
+            : enteredSelfHostedKey || undefined;
+      const nextBase = activeProvider === "self_hosted" ? payload.selfHostedBaseUrl : undefined;
+      void loadProviderModels(activeProvider, nextKey, nextBase);
+      void loadProviderUsage(activeProvider, nextKey, nextBase);
+    }
   }
 
   return (
@@ -523,7 +786,7 @@ export function BudgetsSettingsTab({
         <div className="flex items-center gap-2">
           <KeyRound className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            AI Receipt Vision Configuration
+            AI Configuration (Receipts &amp; Loans)
           </h3>
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -537,40 +800,382 @@ export function BudgetsSettingsTab({
           <label className="block">
             <span className="text-slate-600 dark:text-slate-400">Preferred Provider</span>
             <select
-              value={aiProvider}
-              onChange={(e) => setAiProviderOverride(e.target.value)}
+              value={activeProvider}
+              onChange={(e) => setAiProviderOverride(e.target.value as AiProvider)}
               className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
             >
-              <option value="gemini">Google Gemini ({settings?.geminiModel})</option>
-              <option value="openai">OpenAI / Compatible ({settings?.openaiModel})</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="openai">OpenAI</option>
+              <option value="self_hosted">
+                Self-Hosted (Ollama / LM Studio / OpenAI-compatible)
+              </option>
             </select>
           </label>
 
-          <label className="block">
-            <span className="text-slate-600 dark:text-slate-400">
-              Gemini API Key {settings?.hasGeminiKey ? "(saved)" : ""}
-            </span>
-            <input
-              type="password"
-              placeholder="Paste new GEMINI_API_KEY..."
-              value={geminiKey}
-              onChange={(e) => setGeminiKey(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
-            />
-          </label>
+          {activeProvider === "gemini" && (
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400">
+                Gemini API Key {settings?.hasGeminiKey ? "(saved)" : ""}
+              </span>
+              <input
+                type="password"
+                placeholder="Paste new GEMINI_API_KEY..."
+                value={geminiKey}
+                onChange={(e) => setGeminiKey(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
+              />
+            </label>
+          )}
 
-          <label className="block">
-            <span className="text-slate-600 dark:text-slate-400">
-              OpenAI API Key {settings?.hasOpenaiKey ? "(saved)" : ""}
-            </span>
-            <input
-              type="password"
-              placeholder="Paste new OPENAI_API_KEY..."
-              value={openaiKey}
-              onChange={(e) => setOpenaiKey(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
-            />
-          </label>
+          {activeProvider === "openai" && (
+            <label className="block">
+              <span className="text-slate-600 dark:text-slate-400">
+                OpenAI API Key {settings?.hasOpenaiKey ? "(saved)" : ""}
+              </span>
+              <input
+                type="password"
+                placeholder="Paste new OPENAI_API_KEY..."
+                value={openaiKey}
+                onChange={(e) => setOpenaiKey(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
+              />
+            </label>
+          )}
+
+          {activeProvider === "self_hosted" && (
+            <>
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="settings-self-hosted-url"
+                    className="text-slate-600 dark:text-slate-400"
+                  >
+                    Server Base URL
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = "http://localhost:11434/v1";
+                        setSelfHostedBaseUrlOverride(url);
+                        void loadProviderModels("self_hosted", undefined, url);
+                        void loadProviderUsage("self_hosted", undefined, url);
+                      }}
+                      className="rounded border border-slate-200 dark:border-slate-700 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      Ollama
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = "http://localhost:1234/v1";
+                        setSelfHostedBaseUrlOverride(url);
+                        void loadProviderModels("self_hosted", undefined, url);
+                        void loadProviderUsage("self_hosted", undefined, url);
+                      }}
+                      className="rounded border border-slate-200 dark:border-slate-700 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      LM Studio
+                    </button>
+                  </div>
+                </div>
+                <input
+                  id="settings-self-hosted-url"
+                  type="url"
+                  placeholder="http://localhost:11434/v1"
+                  value={selfHostedBaseUrl}
+                  onChange={(e) => setSelfHostedBaseUrlOverride(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+
+              <label className="block">
+                <span className="text-slate-600 dark:text-slate-400">
+                  API Key / Bearer Token (Optional){" "}
+                  {settings?.hasSelfHostedKey ? "(saved)" : ""}
+                </span>
+                <input
+                  type="password"
+                  placeholder="Leave blank if your local server does not require auth"
+                  value={selfHostedKey}
+                  onChange={(e) => setSelfHostedKey(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 px-3 py-2"
+                />
+              </label>
+            </>
+          )}
+
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="settings-ai-model"
+                  className="text-slate-600 dark:text-slate-400"
+                >
+                  Model (
+                  {activeProvider === "gemini"
+                    ? "Gemini"
+                    : activeProvider === "openai"
+                      ? "OpenAI"
+                      : "Self-Hosted"}
+                  )
+                </label>
+                {selectedModelTier === "free" && (
+                  <span className="rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    Free tier
+                  </span>
+                )}
+                {selectedModelTier === "paid" && (
+                  <span className="rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                    Paid
+                  </span>
+                )}
+                {selectedModelTier === "local" && (
+                  <span className="rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    Free · Local
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadProviderModels(activeProvider)}
+                disabled={loadingModels}
+                title="Query provider for available models"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingModels ? "animate-spin" : ""}`} />
+                {loadingModels ? "Loading..." : "Refresh models"}
+              </button>
+            </div>
+            <select
+              id="settings-ai-model"
+              value={isCustomModelInputVisible ? "__custom__" : activeModel}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === "__custom__") {
+                  setCustomModelModeByProvider((prev) => ({ ...prev, [activeProvider]: true }));
+                  return;
+                }
+                setCustomModelModeByProvider((prev) => ({ ...prev, [activeProvider]: false }));
+                setActiveModel(val);
+              }}
+              className="mt-1 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+            >
+              {groupedModelOptions.free.length > 0 && (
+                <optgroup label="Free Tier (rate-limited)">
+                  {groupedModelOptions.free.map((m) => (
+                    <option key={m.id} value={m.id} title={m.description}>
+                      {m.label}
+                      {formatTierSuffix(m.tier)}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {groupedModelOptions.paid.length > 0 && (
+                <optgroup label="Paid Tier (billing required)">
+                  {groupedModelOptions.paid.map((m) => (
+                    <option key={m.id} value={m.id} title={m.description}>
+                      {m.label}
+                      {formatTierSuffix(m.tier)}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {groupedModelOptions.local.length > 0 && (
+                <optgroup label="Free · Local Server">
+                  {groupedModelOptions.local.map((m) => (
+                    <option key={m.id} value={m.id} title={m.description}>
+                      {m.label}
+                      {formatTierSuffix(m.tier)}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {groupedModelOptions.other.length > 0 &&
+                (groupedModelOptions.free.length > 0 ||
+                groupedModelOptions.paid.length > 0 ||
+                groupedModelOptions.local.length > 0 ? (
+                  <optgroup label="Other">
+                    {groupedModelOptions.other.map((m) => (
+                      <option key={m.id} value={m.id} title={m.description}>
+                        {m.label}
+                        {formatTierSuffix(m.tier)}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : (
+                  groupedModelOptions.other.map((m) => (
+                    <option key={m.id} value={m.id} title={m.description}>
+                      {m.label}
+                      {formatTierSuffix(m.tier)}
+                    </option>
+                  ))
+                ))}
+              <option value="__custom__">Custom model ID...</option>
+            </select>
+
+            {isCustomModelInputVisible && (
+              <input
+                type="text"
+                placeholder={
+                  activeProvider === "gemini"
+                    ? "Enter Gemini model ID (e.g. gemini-2.5-pro)"
+                    : activeProvider === "openai"
+                      ? "Enter OpenAI model ID (e.g. gpt-4.1)"
+                      : "Enter model ID (e.g. qwen2.5:14b, llama3.2-vision)"
+                }
+                value={activeModel}
+                onChange={(e) => setActiveModel(e.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2 font-mono text-xs"
+              />
+            )}
+
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              {modelsSource[activeProvider] === "provider"
+                ? `Loaded ${modelsByProvider[activeProvider].length} models from ${
+                    activeProvider === "gemini"
+                      ? "Google Gemini"
+                      : activeProvider === "openai"
+                        ? "OpenAI"
+                        : "your self-hosted server"
+                  }.`
+                : modelsNotice[activeProvider] ||
+                  "Select a model or refresh to load models from your provider."}
+              {activeProvider !== "self_hosted" &&
+                " Free-tier indicators reflect standard provider tiers and are subject to rate limits & region."}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                <Activity className="h-3.5 w-3.5 text-indigo-500" />
+                <span>Usage &amp; Limits</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadProviderUsage(activeProvider)}
+                disabled={loadingUsage}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:text-indigo-500 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingUsage ? "animate-spin" : ""}`} />
+                {loadingUsage ? "Checking..." : "Refresh"}
+              </button>
+            </div>
+
+            {activeUsage ? (
+              <>
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white dark:bg-slate-900/70 px-2.5 py-1.5">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">Today</div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {activeUsage.local.todayRequests} req
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {formatCompactTokens(activeUsage.local.todayTokens)} tok
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white dark:bg-slate-900/70 px-2.5 py-1.5">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Last 30 days
+                    </div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {activeUsage.local.last30DaysRequests} req
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {formatCompactTokens(activeUsage.local.last30DaysTokens)} tok
+                    </div>
+                  </div>
+                  <div
+                    title={`Input: ${activeUsage.local.totalPromptTokens.toLocaleString()} tokens · Output: ${activeUsage.local.totalCompletionTokens.toLocaleString()} tokens`}
+                    className="rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white dark:bg-slate-900/70 px-2.5 py-1.5"
+                  >
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">All time</div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {activeUsage.local.totalRequests} req
+                    </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {formatCompactTokens(activeUsage.local.totalTokens)} tok
+                    </div>
+                  </div>
+                </div>
+
+                {activeUsage.rateLimits && (
+                  <div className="rounded-lg border border-indigo-200/70 dark:border-indigo-900/60 bg-indigo-50/60 dark:bg-indigo-950/30 px-2.5 py-1.5 text-[11px] text-indigo-800 dark:text-indigo-200">
+                    <span className="font-medium">Latest rate limits: </span>
+                    {activeUsage.rateLimits.remainingRequests && (
+                      <span>
+                        {activeUsage.rateLimits.remainingRequests}
+                        {activeUsage.rateLimits.limitRequests
+                          ? `/${activeUsage.rateLimits.limitRequests}`
+                          : ""}{" "}
+                        req remaining
+                      </span>
+                    )}
+                    {activeUsage.rateLimits.remainingRequests &&
+                      activeUsage.rateLimits.remainingTokens && <span> · </span>}
+                    {activeUsage.rateLimits.remainingTokens && (
+                      <span>
+                        {activeUsage.rateLimits.remainingTokens}
+                        {activeUsage.rateLimits.limitTokens
+                          ? `/${activeUsage.rateLimits.limitTokens}`
+                          : ""}{" "}
+                        tokens remaining
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {activeUsage.providerUsage.available && activeUsage.providerUsage.summary && (
+                  <div className="rounded-lg border border-emerald-200/70 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/30 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-200 space-y-1">
+                    <div className="font-medium">{activeUsage.providerUsage.summary}</div>
+                    {activeUsage.providerUsage.loadedModels &&
+                      activeUsage.providerUsage.loadedModels.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {activeUsage.providerUsage.loadedModels.map((lm) => (
+                            <span
+                              key={lm.name}
+                              className="rounded bg-white/80 dark:bg-slate-900/70 px-1.5 py-0.5 font-mono text-[10px] border border-emerald-200 dark:border-emerald-800"
+                            >
+                              {lm.name}
+                              {lm.sizeVramBytes > 0
+                                ? ` (${formatGb(lm.sizeVramBytes)} VRAM)`
+                                : lm.sizeBytes > 0
+                                  ? ` (${formatGb(lm.sizeBytes)})`
+                                  : ""}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>
+                    {activeUsage.providerUsage.note ??
+                      (activeUsage.local.lastModel
+                        ? `Last used: ${activeUsage.local.lastModel}`
+                        : "Tracked locally from AI requests in this app.")}
+                  </span>
+                  {activeUsage.providerUsage.dashboardUrl && (
+                    <a
+                      href={activeUsage.providerUsage.dashboardUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 hover:underline shrink-0"
+                    >
+                      Usage dashboard
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Loading usage metrics...
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center justify-between pt-1">

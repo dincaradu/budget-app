@@ -1,4 +1,7 @@
 import type {
+  AiModelsResponse,
+  AiProvider,
+  AiUsageSummary,
   BankEntry,
   BankImport,
   BnrSyncResult,
@@ -128,6 +131,18 @@ export const api = {
   saveSettings: (body: Record<string, string>) =>
     jsonFetch<{ saved: boolean }>("/api/settings", {
       method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  listAiModels: (body: { provider: AiProvider; apiKey?: string; baseUrl?: string }) =>
+    jsonFetch<AiModelsResponse>("/api/settings/ai-models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  getAiUsage: (body: { provider: AiProvider; apiKey?: string; baseUrl?: string }) =>
+    jsonFetch<AiUsageSummary>("/api/settings/ai-usage", {
+      method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),

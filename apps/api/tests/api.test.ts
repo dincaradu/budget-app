@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
 import { createDatabase, type DbClient } from "../src/db";
+import { fetchProviderModels } from "../src/services/aiModels";
+import { getAiUsageSummary, recordAiUsage } from "../src/services/aiUsage";
 import { extractForeignCurrencyHint, parseCsvText, parseFlexibleNumber } from "../src/services/csv";
 
 const openDbs: DbClient[] = [];
@@ -2941,5 +2943,344 @@ Dobândă690 lei`;
       "SELECT track_payments_from FROM loans WHERE id = 'loan_legacy'"
     );
     expect(migratedLoan?.track_payments_from).toBeNull();
+  });
+
+  test("discovers AI models from Gemini and OpenAI providers, falls back gracefully, and persists model selection", async () => {
+    const { db, app } = await makeTestApp();
+
+    // 1. Gemini model discovery filters generateContent and strips models/ prefix
+    const geminiRes = await fetchProviderModels(db, {
+      provider: "gemini",
+      apiKey: "test-gemini-key",
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: "models/embedding-001",
+                displayName: "Embedding 001",
+                supportedGenerationMethods: ["embedContent"],
+              },
+              {
+                name: "models/gemini-2.0-flash",
+                displayName: "Gemini 2.0 Flash",
+                supportedGenerationMethods: ["generateContent"],
+              },
+              {
+                name: "models/gemini-2.5-pro",
+                displayName: "Gemini 2.5 Pro",
+                supportedGenerationMethods: ["generateContent"],
+              },
+              {
+                name: "models/gemma-3-27b-it",
+                displayName: "Gemma 3 27B",
+                supportedGenerationMethods: ["generateContent"],
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )) as unknown as typeof fetch,
+    });
+    expect(geminiRes.source).toBe("provider");
+    expect(geminiRes.warning).toBeNull();
+    expect(geminiRes.models.map((m) => m.id)).toEqual([
+      "gemini-2.5-pro",
+      "gemini-2.0-flash",
+      "gemma-3-27b-it",
+    ]);
+    expect(geminiRes.models.find((m) => m.id === "gemini-2.5-pro")?.tier).toBe("paid");
+    expect(geminiRes.models.find((m) => m.id === "gemini-2.0-flash")?.tier).toBe("free");
+    expect(geminiRes.models.find((m) => m.id === "gemma-3-27b-it")?.tier).toBe("free");
+
+    // 2. OpenAI discovery filters utility models on api.openai.com, keeps all on custom baseUrl
+    const openaiOfficial = await fetchProviderModels(db, {
+      provider: "openai",
+      apiKey: "test-openai-key",
+      baseUrl: "https://api.openai.com/v1",
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              { id: "gpt-4o-mini" },
+              { id: "gpt-4.1" },
+              { id: "text-embedding-3-small" },
+              { id: "whisper-1" },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )) as unknown as typeof fetch,
+    });
+    expect(openaiOfficial.source).toBe("provider");
+    expect(openaiOfficial.models.map((m) => m.id)).toEqual(["gpt-4.1", "gpt-4o-mini"]);
+    expect(openaiOfficial.models.every((m) => m.tier === "paid")).toBe(true);
+
+    const customOpenAi = await fetchProviderModels(db, {
+      provider: "openai",
+      apiKey: "test-local-key",
+      baseUrl: "http://localhost:11434/v1",
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            data: [{ id: "qwen2.5:14b" }, { id: "nomic-embed-text" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )) as unknown as typeof fetch,
+    });
+    expect(customOpenAi.source).toBe("provider");
+    expect(customOpenAi.models.map((m) => m.id)).toEqual(["nomic-embed-text", "qwen2.5:14b"]);
+
+    // 3. Error from provider falls back cleanly to curated defaults
+    const failedRes = await fetchProviderModels(db, {
+      provider: "gemini",
+      apiKey: "bad-key",
+      fetchFn: (async () => new Response("Unauthorized", { status: 401 })) as unknown as typeof fetch,
+    });
+    expect(failedRes.source).toBe("fallback");
+    expect(failedRes.models.length).toBeGreaterThan(0);
+    expect(failedRes.warning).toContain("401");
+
+    // 4. POST /api/settings/ai-models returns fallback cleanly when no key is set
+    const routeFallback = await req(app, "/api/settings/ai-models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "gemini" }),
+    });
+    expect(routeFallback.status).toBe(200);
+    expect(routeFallback.data.source).toBe("fallback");
+    expect(routeFallback.data.models.some((m: { id: string }) => m.id === "gemini-2.5-flash")).toBe(
+      true
+    );
+
+    // 5. PUT /api/settings persists chosen geminiModel & openaiModel and GET /api/settings returns them
+    const saveRes = await req(app, "/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        aiProvider: "gemini",
+        geminiModel: "gemini-2.5-pro",
+        openaiModel: "gpt-4.1",
+      }),
+    });
+    expect(saveRes.status).toBe(200);
+
+    const getRes = await req(app, "/api/settings");
+    expect(getRes.status).toBe(200);
+    expect(getRes.data.aiProvider).toBe("gemini");
+    expect(getRes.data.geminiModel).toBe("gemini-2.5-pro");
+    expect(getRes.data.openaiModel).toBe("gpt-4.1");
+
+    // 6. Self-hosted provider works without an API key (OpenAI-compatible /models + Ollama /api/tags fallback)
+    const selfHostedOpenAiCompat = await fetchProviderModels(db, {
+      provider: "self_hosted",
+      baseUrl: "http://localhost:1234/v1",
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        expect(url).toBe("http://localhost:1234/v1/models");
+        expect((init?.headers as Record<string, string>)?.Authorization).toBeUndefined();
+        return new Response(
+          JSON.stringify({ data: [{ id: "qwen2.5-vl-7b" }, { id: "llama-3.2-11b-vision" }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }) as unknown as typeof fetch,
+    });
+    expect(selfHostedOpenAiCompat.source).toBe("provider");
+    expect(selfHostedOpenAiCompat.models.map((m) => m.id)).toEqual([
+      "llama-3.2-11b-vision",
+      "qwen2.5-vl-7b",
+    ]);
+    expect(selfHostedOpenAiCompat.models.every((m) => m.tier === "local")).toBe(true);
+
+    const selfHostedOllamaFallback = await fetchProviderModels(db, {
+      provider: "self_hosted",
+      baseUrl: "http://localhost:11434",
+      fetchFn: (async (url: string) => {
+        if (url.endsWith("/api/tags")) {
+          return new Response(
+            JSON.stringify({ models: [{ name: "llama3.2-vision:latest" }, { name: "gemma3:12b" }] }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+    expect(selfHostedOllamaFallback.source).toBe("provider");
+    expect(selfHostedOllamaFallback.models.map((m) => m.id)).toEqual([
+      "gemma3:12b",
+      "llama3.2-vision:latest",
+    ]);
+
+    // 7. Saving self-hosted config marks aiConfigured=true without keys, and switching providers preserves all saved keys/fields
+    const saveKeysAndSelfHosted = await req(app, "/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        aiProvider: "self_hosted",
+        geminiApiKey: "g-secret",
+        openaiApiKey: "o-secret",
+        selfHostedBaseUrl: "http://localhost:11434/v1",
+        selfHostedModel: "gemma3:12b",
+      }),
+    });
+    expect(saveKeysAndSelfHosted.status).toBe(200);
+
+    const statusSelfHosted = await req(app, "/api/settings");
+    expect(statusSelfHosted.data.aiConfigured).toBe(true);
+    expect(statusSelfHosted.data.aiProvider).toBe("self_hosted");
+    expect(statusSelfHosted.data.hasSelfHostedConfig).toBe(true);
+    expect(statusSelfHosted.data.hasGeminiKey).toBe(true);
+    expect(statusSelfHosted.data.hasOpenaiKey).toBe(true);
+    expect(statusSelfHosted.data.selfHostedBaseUrl).toBe("http://localhost:11434/v1");
+    expect(statusSelfHosted.data.selfHostedModel).toBe("gemma3:12b");
+
+    // Switching back to gemini with empty key fields must NOT wipe saved keys or self-hosted config
+    await req(app, "/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        aiProvider: "gemini",
+        geminiApiKey: "",
+        openaiApiKey: "",
+        selfHostedApiKey: "",
+      }),
+    });
+    const statusAfterSwitch = await req(app, "/api/settings");
+    expect(statusAfterSwitch.data.aiProvider).toBe("gemini");
+    expect(statusAfterSwitch.data.hasGeminiKey).toBe(true);
+    expect(statusAfterSwitch.data.hasOpenaiKey).toBe(true);
+    expect(statusAfterSwitch.data.hasSelfHostedConfig).toBe(true);
+    expect(statusAfterSwitch.data.selfHostedBaseUrl).toBe("http://localhost:11434/v1");
+    expect(statusAfterSwitch.data.selfHostedModel).toBe("gemma3:12b");
+  });
+
+  test("tracks app AI token usage and queries live provider usage/rate-limits", async () => {
+    const { db, app } = await makeTestApp();
+    const nowIso = new Date().toISOString();
+    const tenDaysAgoIso = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+    const fortyDaysAgoIso = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString();
+
+    await recordAiUsage(db, {
+      provider: "openai",
+      model: "gpt-4o-mini",
+      feature: "receipt",
+      promptTokens: 500,
+      completionTokens: 120,
+      totalTokens: 620,
+      status: "success",
+      rateLimits: {
+        remainingRequests: "499",
+        limitRequests: "500",
+        remainingTokens: "199380",
+        limitTokens: "200000",
+      },
+      createdAt: nowIso,
+    });
+    await recordAiUsage(db, {
+      provider: "openai",
+      model: "gpt-4o-mini",
+      feature: "loan_schedule",
+      promptTokens: 800,
+      completionTokens: 200,
+      totalTokens: 1000,
+      status: "error",
+      errorMessage: "timeout",
+      createdAt: tenDaysAgoIso,
+    });
+    await recordAiUsage(db, {
+      provider: "openai",
+      model: "gpt-4o",
+      feature: "receipt",
+      promptTokens: 300,
+      completionTokens: 100,
+      totalTokens: 400,
+      status: "success",
+      createdAt: fortyDaysAgoIso,
+    });
+
+    // 1. OpenAI live spend (200) + aggregated local metrics & latest rate-limit headers
+    const openaiWithSpend = await getAiUsageSummary(db, {
+      provider: "openai",
+      apiKey: "sk-admin-test",
+      baseUrl: "https://api.openai.com/v1",
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              { results: [{ amount: { value: 0.125, currency: "usd" } }] },
+              { results: [{ amount: { value: 0.375, currency: "usd" } }] },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )) as unknown as typeof fetch,
+    });
+    expect(openaiWithSpend.local.todayRequests).toBe(1);
+    expect(openaiWithSpend.local.todayTokens).toBe(620);
+    expect(openaiWithSpend.local.last30DaysRequests).toBe(2);
+    expect(openaiWithSpend.local.last30DaysTokens).toBe(1620);
+    expect(openaiWithSpend.local.totalRequests).toBe(3);
+    expect(openaiWithSpend.local.totalPromptTokens).toBe(1600);
+    expect(openaiWithSpend.local.totalCompletionTokens).toBe(420);
+    expect(openaiWithSpend.local.totalTokens).toBe(2020);
+    expect(openaiWithSpend.local.errorCount30Days).toBe(1);
+    expect(openaiWithSpend.rateLimits?.remainingRequests).toBe("499");
+    expect(openaiWithSpend.rateLimits?.limitRequests).toBe("500");
+    expect(openaiWithSpend.providerUsage.available).toBe(true);
+    expect(openaiWithSpend.providerUsage.summary).toBe("Last 30 days spend: $0.5000 USD");
+
+    // 2. OpenAI 403 Admin-key required falls back cleanly
+    const openaiForbidden = await getAiUsageSummary(db, {
+      provider: "openai",
+      apiKey: "sk-standard-test",
+      baseUrl: "https://api.openai.com/v1",
+      fetchFn: (async () => new Response("Forbidden", { status: 403 })) as unknown as typeof fetch,
+    });
+    expect(openaiForbidden.providerUsage.available).toBe(false);
+    expect(openaiForbidden.providerUsage.dashboardUrl).toBe("https://platform.openai.com/usage");
+    expect(openaiForbidden.local.totalRequests).toBe(3);
+
+    // 3. Self-hosted Ollama /api/ps probe returns loaded models & VRAM usage
+    const selfHostedPs = await getAiUsageSummary(db, {
+      provider: "self_hosted",
+      baseUrl: "http://localhost:11434/v1",
+      fetchFn: (async (url: string) => {
+        expect(url).toBe("http://localhost:11434/api/ps");
+        return new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: "llama3.2-vision:11b",
+                size: 7500000000,
+                size_vram: 7200000000,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }) as unknown as typeof fetch,
+    });
+    expect(selfHostedPs.providerUsage.available).toBe(true);
+    expect(selfHostedPs.providerUsage.summary).toBe("1 model loaded in memory");
+    expect(selfHostedPs.providerUsage.loadedModels?.[0].name).toBe("llama3.2-vision:11b");
+    expect(selfHostedPs.providerUsage.loadedModels?.[0].sizeVramBytes).toBe(7200000000);
+
+    // 4. POST /api/settings/ai-usage route works for Gemini
+    await recordAiUsage(db, {
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      feature: "receipt",
+      promptTokens: 250,
+      completionTokens: 80,
+      totalTokens: 330,
+      status: "success",
+      createdAt: nowIso,
+    });
+    const routeRes = await req(app, "/api/settings/ai-usage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "gemini" }),
+    });
+    expect(routeRes.status).toBe(200);
+    expect(routeRes.data.provider).toBe("gemini");
+    expect(routeRes.data.local.todayRequests).toBe(1);
+    expect(routeRes.data.local.totalTokens).toBe(330);
+    expect(routeRes.data.providerUsage.dashboardUrl).toBe("https://aistudio.google.com/usage");
   });
 });

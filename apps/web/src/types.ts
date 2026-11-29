@@ -376,7 +376,7 @@ export interface ParsedLoanScheduleResult {
   dueDay: number;
   notes: string;
   installments: ParsedLoanInstallment[];
-  parser: "gemini" | "openai" | "heuristic";
+  parser: "gemini" | "openai" | "self_hosted" | "heuristic";
   aiConfigured: boolean;
   hasEstimatedRows: boolean;
   warnings: string[];
@@ -659,12 +659,68 @@ export interface OverviewReport {
   }>;
 }
 
+export type AiProvider = "gemini" | "openai" | "self_hosted";
+export type AiModelTier = "free" | "paid" | "local" | "unknown";
+
 export interface SettingsStatus {
   aiConfigured: boolean;
   aiProvider: string;
   hasGeminiKey: boolean;
   hasOpenaiKey: boolean;
+  hasSelfHostedKey: boolean;
+  hasSelfHostedConfig: boolean;
   geminiModel: string;
   openaiModel: string;
   openaiBaseUrl: string;
+  selfHostedBaseUrl: string;
+  selfHostedModel: string;
+}
+
+export interface AiModelOption {
+  id: string;
+  label: string;
+  tier?: AiModelTier;
+  description?: string;
+}
+
+export interface AiModelsResponse {
+  provider: AiProvider;
+  source: "provider" | "fallback";
+  models: AiModelOption[];
+  warning: string | null;
+}
+
+export interface AiUsageSummary {
+  provider: AiProvider;
+  local: {
+    todayRequests: number;
+    todayTokens: number;
+    last30DaysRequests: number;
+    last30DaysTokens: number;
+    totalRequests: number;
+    totalPromptTokens: number;
+    totalCompletionTokens: number;
+    totalTokens: number;
+    errorCount30Days: number;
+    lastRequestAt: string | null;
+    lastModel: string | null;
+  };
+  rateLimits: {
+    remainingRequests: string | null;
+    limitRequests: string | null;
+    remainingTokens: string | null;
+    limitTokens: string | null;
+    observedAt: string;
+  } | null;
+  providerUsage: {
+    available: boolean;
+    summary: string | null;
+    loadedModels?: Array<{
+      name: string;
+      sizeBytes: number;
+      sizeVramBytes: number;
+    }>;
+    note: string | null;
+    dashboardUrl: string | null;
+  };
 }

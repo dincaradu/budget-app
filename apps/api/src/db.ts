@@ -413,6 +413,22 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS ai_usage_logs (
+      id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      feature TEXT NOT NULL,
+      prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'success',
+      error_message TEXT NOT NULL DEFAULT '',
+      rate_limit_remaining_requests TEXT,
+      rate_limit_limit_requests TEXT,
+      rate_limit_remaining_tokens TEXT,
+      rate_limit_limit_tokens TEXT,
+      created_at TEXT NOT NULL
+    )`,
   ];
 
   for (const stmt of tableStatements) {
@@ -593,6 +609,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_expense ON recurring_occurrences(recurring_expense_id)",
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_due ON recurring_occurrences(due_date)",
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_status ON recurring_occurrences(status)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_provider_created ON ai_usage_logs(provider, created_at)",
   ];
 
   for (const stmt of indexStatements) {

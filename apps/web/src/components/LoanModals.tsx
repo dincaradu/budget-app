@@ -754,7 +754,9 @@ export function LoanFormModal({
                     ? "Gemini AI"
                     : prefill.parser === "openai"
                       ? "OpenAI"
-                      : "Smart Parser"}
+                      : prefill.parser === "self_hosted"
+                        ? "Self-Hosted AI"
+                        : "Smart Parser"}
                 </span>
               </div>
               {prefill.warnings.length > 0 && (
