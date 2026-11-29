@@ -290,6 +290,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       term_months INTEGER NOT NULL DEFAULT 1,
       start_date TEXT NOT NULL,
       due_day INTEGER NOT NULL DEFAULT 1,
+      track_payments_from TEXT,
       default_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
       default_category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
       color TEXT NOT NULL DEFAULT '#e11d48',
@@ -443,6 +444,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS mime_type TEXT NOT NULL DEFAULT 'text/csv'",
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS file_size INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE receipt_items ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE loans ADD COLUMN IF NOT EXISTS track_payments_from TEXT",
       "ALTER TABLE cards DROP CONSTRAINT IF EXISTS cards_card_type_check",
       "ALTER TABLE cards ADD CONSTRAINT cards_card_type_check CHECK (card_type IN ('debit', 'credit', 'meal_ticket', 'vacation'))",
     ];
@@ -523,6 +525,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     await ensureSqliteColumn(db, "bank_imports", "mime_type", "TEXT NOT NULL DEFAULT 'text/csv'");
     await ensureSqliteColumn(db, "bank_imports", "file_size", "INTEGER NOT NULL DEFAULT 0");
     await ensureSqliteColumn(db, "receipt_items", "sort_order", "INTEGER NOT NULL DEFAULT 0");
+    await ensureSqliteColumn(db, "loans", "track_payments_from", "TEXT");
 
     const cardsSchema = await db.queryOne<{ sql: string }>(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cards'"

@@ -486,6 +486,8 @@ export const api = {
     termMonths?: number;
     startDate: string;
     dueDay?: number;
+    trackPaymentsFrom?: string | null;
+    markPastAsPaid?: boolean;
     defaultCardId?: string | null;
     defaultCategoryId?: string | null;
     color?: string;
@@ -504,6 +506,7 @@ export const api = {
       lender?: string;
       loanType?: LoanType;
       dueDay?: number;
+      trackPaymentsFrom?: string | null;
       defaultCardId?: string | null;
       defaultCategoryId?: string | null;
       color?: string;
@@ -587,7 +590,7 @@ export const api = {
       notes?: string;
     }
   ) =>
-    jsonFetch<LoanDetail & { transaction: Transaction }>(
+    jsonFetch<LoanDetail & { transaction: Transaction | null }>(
       `/api/loans/${encodeURIComponent(loanId)}/installments/${encodeURIComponent(installmentId)}/pay`,
       {
         method: "POST",

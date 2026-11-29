@@ -190,6 +190,7 @@ const TIMELINE_LEDGER_CTE = `
     JOIN loans l ON l.id = li.loan_id
     LEFT JOIN fx_rates fx ON fx.currency = l.currency
     WHERE li.status IN ('scheduled', 'delayed')
+      AND (l.track_payments_from IS NULL OR li.effective_due_date >= l.track_payments_from)
     UNION ALL
     SELECT ('rec_' || ro.id) as id,
            re.type as type,
@@ -284,6 +285,7 @@ const OVERVIEW_FLOWS_CTE = `
     JOIN loans l ON l.id = li.loan_id
     LEFT JOIN fx_rates fx ON fx.currency = l.currency
     WHERE li.status IN ('scheduled', 'delayed')
+      AND (l.track_payments_from IS NULL OR li.effective_due_date >= l.track_payments_from)
     UNION ALL
     SELECT ('rec_' || ro.id) as id,
            re.type as type,
@@ -547,12 +549,23 @@ export function createApp(db: DbClient, options?: AppOptions) {
     term_months: number;
     start_date: string;
     due_day: number;
+    track_payments_from: string | null;
     default_card_id: string | null;
     default_category_id: string | null;
     color: string;
     notes: string;
     created_at: string;
     updated_at: string;
+  }
+
+  function normalizeOptionalIsoDate(raw: string | null | undefined): string | null {
+    if (raw === null || raw === undefined) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      throw new Error("Invalid date format (expected YYYY-MM-DD)");
+    }
+    return trimmed;
   }
 
   interface LoanInstallmentRow {
@@ -1044,7 +1057,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
          JOIN loans l ON l.id = li.loan_id
          LEFT JOIN categories c ON c.id = COALESCE(l.default_category_id, 'cat_loans')
          LEFT JOIN cards card ON card.id = l.default_card_id
-         WHERE li.status IN ('scheduled', 'delayed')`
+         WHERE li.status IN ('scheduled', 'delayed')
+           AND (l.track_payments_from IS NULL OR li.effective_due_date >= l.track_payments_from)`
       ),
       db.queryAll<TimelineRowInput>(
         `SELECT ('rec_' || ro.id) as id,
@@ -2446,6 +2460,18 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const currency = (body.currency ?? "RON").trim().toUpperCase() || "RON";
         const dueDay = Math.min(31, Math.max(1, Math.floor(body.dueDay ?? 1)));
         const startDate = body.startDate;
+        let trackPaymentsFrom: string | null = null;
+        try {
+          trackPaymentsFrom = normalizeOptionalIsoDate(body.trackPaymentsFrom);
+        } catch (err) {
+          set.status = 400;
+          return {
+            error:
+              err instanceof Error
+                ? err.message
+                : "Invalid trackPaymentsFrom date (expected YYYY-MM-DD)",
+          };
+        }
         const annualInterestRate = round2(Math.max(0, body.annualInterestRate ?? 0));
         const loanType: LoanType = body.loanType ?? "personal";
         const color = (body.color ?? "#e11d48").trim();
@@ -2486,12 +2512,25 @@ export function createApp(db: DbClient, options?: AppOptions) {
           }
         }
 
+        if (body.markPastAsPaid && trackPaymentsFrom) {
+          installments = installments.map((inst) =>
+            inst.status !== "paid" && inst.effectiveDueDate < trackPaymentsFrom!
+              ? {
+                  ...inst,
+                  status: "paid",
+                  paidDate: inst.effectiveDueDate,
+                  transactionId: null,
+                }
+              : inst
+          );
+        }
+
         await db.execute(
           `INSERT INTO loans (
             id, name, lender, loan_type, schedule_mode, principal, currency,
-            annual_interest_rate, term_months, start_date, due_day,
+            annual_interest_rate, term_months, start_date, due_day, track_payments_from,
             default_card_id, default_category_id, color, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
           [
             loanId,
             name,
@@ -2504,6 +2543,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             termMonths,
             startDate,
             dueDay,
+            trackPaymentsFrom,
             defaultCardId,
             defaultCategoryId,
             color,
@@ -2536,6 +2576,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
           termMonths: t.Optional(t.Integer({ minimum: 1 })),
           startDate: t.String({ minLength: 10 }),
           dueDay: t.Optional(t.Integer({ minimum: 1, maximum: 31 })),
+          trackPaymentsFrom: t.Optional(t.Nullable(t.String())),
+          markPastAsPaid: t.Optional(t.Boolean()),
           defaultCardId: t.Optional(t.Nullable(t.String())),
           defaultCategoryId: t.Optional(t.Nullable(t.String())),
           color: t.Optional(t.String({ minLength: 3 })),
@@ -2596,6 +2638,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
           body.dueDay !== undefined
             ? Math.min(31, Math.max(1, Math.floor(body.dueDay)))
             : existing.due_day;
+        let nextTrackPaymentsFrom = existing.track_payments_from ?? null;
+        if (body.trackPaymentsFrom !== undefined) {
+          try {
+            nextTrackPaymentsFrom = normalizeOptionalIsoDate(body.trackPaymentsFrom);
+          } catch (err) {
+            set.status = 400;
+            return {
+              error:
+                err instanceof Error
+                  ? err.message
+                  : "Invalid trackPaymentsFrom date (expected YYYY-MM-DD)",
+            };
+          }
+        }
         let nextTermMonths = existing.term_months;
 
         if (body.customInstallments && existing.schedule_mode === "custom") {
@@ -2646,17 +2702,62 @@ export function createApp(db: DbClient, options?: AppOptions) {
           }
         }
 
+        if (nextTrackPaymentsFrom) {
+          // Detach & delete any previously created budget transactions before the cutoff date,
+          // keeping the paid installments and advance repayments in this loan's own history.
+          const preCutoffInsts = await db.queryAll<{ id: string; transaction_id: string }>(
+            `SELECT id, transaction_id
+             FROM loan_installments
+             WHERE loan_id = $1
+               AND transaction_id IS NOT NULL
+               AND COALESCE(paid_date, effective_due_date) < $2`,
+            [params.id, nextTrackPaymentsFrom]
+          );
+          for (const row of preCutoffInsts) {
+            await db.execute(
+              "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
+              [row.transaction_id]
+            );
+            await db.execute("DELETE FROM transactions WHERE id = $1", [row.transaction_id]);
+            await db.execute(
+              "UPDATE loan_installments SET transaction_id = NULL, updated_at = $1 WHERE id = $2",
+              [now, row.id]
+            );
+          }
+
+          const preCutoffPrepays = await db.queryAll<{ id: string; transaction_id: string }>(
+            `SELECT id, transaction_id
+             FROM loan_prepayments
+             WHERE loan_id = $1
+               AND transaction_id IS NOT NULL
+               AND payment_date < $2`,
+            [params.id, nextTrackPaymentsFrom]
+          );
+          for (const row of preCutoffPrepays) {
+            await db.execute(
+              "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
+              [row.transaction_id]
+            );
+            await db.execute("DELETE FROM transactions WHERE id = $1", [row.transaction_id]);
+            await db.execute(
+              "UPDATE loan_prepayments SET card_id = NULL, transaction_id = NULL WHERE id = $1",
+              [row.id]
+            );
+          }
+        }
+
         await db.execute(
           `UPDATE loans SET
-            name = $1, lender = $2, loan_type = $3, due_day = $4,
-            default_card_id = $5, default_category_id = $6, color = $7, notes = $8,
-            term_months = $9, updated_at = $10
-           WHERE id = $11`,
+            name = $1, lender = $2, loan_type = $3, due_day = $4, track_payments_from = $5,
+            default_card_id = $6, default_category_id = $7, color = $8, notes = $9,
+            term_months = $10, updated_at = $11
+           WHERE id = $12`,
           [
             body.name?.trim() ?? existing.name,
             body.lender !== undefined ? body.lender.trim() : existing.lender,
             body.loanType ?? existing.loan_type,
             nextDueDay,
+            nextTrackPaymentsFrom,
             nextCardId,
             nextCategoryId,
             body.color?.trim() ?? existing.color,
@@ -2683,6 +2784,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             ])
           ),
           dueDay: t.Optional(t.Integer({ minimum: 1, maximum: 31 })),
+          trackPaymentsFrom: t.Optional(t.Nullable(t.String())),
           defaultCardId: t.Optional(t.Nullable(t.String())),
           defaultCategoryId: t.Optional(t.Nullable(t.String())),
           color: t.Optional(t.String({ minLength: 3 })),
@@ -2877,6 +2979,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const paymentDate = body.paymentDate || now.slice(0, 10);
         const prepayAmount = round2(body.amount);
         const feeAmount = round2(body.feeAmount ?? 0);
+        const isHistoricalOnly = Boolean(
+          loan.track_payments_from && paymentDate < loan.track_payments_from
+        );
 
         for (const removedId of result.removedInstallmentIds) {
           await db.execute("DELETE FROM loan_installments WHERE id = $1", [removedId]);
@@ -2903,46 +3008,49 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
 
         const prepayId = newId("lp");
-        const txId = newId("tx");
-        const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
-          await normalizeToRon(db, prepayAmount, loan.currency, undefined, undefined, paymentDate);
-        const commissionRon = round2(feeAmount * exchangeRate);
-        const totalRon = computeTotalRon("expense", amountRon, commissionRon);
-        const description = `${loan.name} — Advance Repayment (${
-          strategy === "reduce_term" ? "Reduce Term" : "Reduce Installment"
-        })`;
+        let txId: string | null = null;
+        if (!isHistoricalOnly) {
+          txId = newId("tx");
+          const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+            await normalizeToRon(db, prepayAmount, loan.currency, undefined, undefined, paymentDate);
+          const commissionRon = round2(feeAmount * exchangeRate);
+          const totalRon = computeTotalRon("expense", amountRon, commissionRon);
+          const description = `${loan.name} — Advance Repayment (${
+            strategy === "reduce_term" ? "Reduce Term" : "Reduce Installment"
+          })`;
 
-        await db.execute(
-          `INSERT INTO transactions (
-            id, type, date, description, merchant, category_id, card_id,
-            original_amount, original_currency, amount_ron, exchange_rate,
-            exchange_rate_source, exchange_rate_date,
-            commission_ron, total_ron, source, reconciliation_status,
-            receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
-            notes, created_at, updated_at
-          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'manual', 'unmatched', NULL, NULL, $15, NULL, $16, $17, $18, $19)`,
-          [
-            txId,
-            paymentDate,
-            description,
-            loan.lender,
-            categoryId,
-            cardId,
-            prepayAmount,
-            loan.currency,
-            amountRon,
-            exchangeRate,
-            exchangeRateSource,
-            exchangeRateDate,
-            commissionRon,
-            totalRon,
-            loan.id,
-            prepayId,
-            (body.notes ?? "").trim(),
-            now,
-            now,
-          ]
-        );
+          await db.execute(
+            `INSERT INTO transactions (
+              id, type, date, description, merchant, category_id, card_id,
+              original_amount, original_currency, amount_ron, exchange_rate,
+              exchange_rate_source, exchange_rate_date,
+              commission_ron, total_ron, source, reconciliation_status,
+              receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
+              notes, created_at, updated_at
+            ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'manual', 'unmatched', NULL, NULL, $15, NULL, $16, $17, $18, $19)`,
+            [
+              txId,
+              paymentDate,
+              description,
+              loan.lender,
+              categoryId,
+              cardId,
+              prepayAmount,
+              loan.currency,
+              amountRon,
+              exchangeRate,
+              exchangeRateSource,
+              exchangeRateDate,
+              commissionRon,
+              totalRon,
+              loan.id,
+              prepayId,
+              (body.notes ?? "").trim(),
+              now,
+              now,
+            ]
+          );
+        }
 
         await db.execute(
           `INSERT INTO loan_prepayments (
@@ -2958,7 +3066,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             strategy,
             result.monthsSaved,
             result.interestSaved,
-            cardId,
+            isHistoricalOnly ? null : cardId,
             txId,
             (body.notes ?? "").trim(),
             now,
@@ -2978,7 +3086,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         return {
           ...detail,
           prepayment: await db.queryOne("SELECT * FROM loan_prepayments WHERE id = $1", [prepayId]),
-          transaction: await getTransactionById(txId),
+          transaction: txId ? await getTransactionById(txId) : null,
         };
       },
       {
@@ -3072,6 +3180,24 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const now = new Date().toISOString();
         const paidDate = body.paidDate?.trim() || inst.effective_due_date;
+        const isHistoricalOnly = Boolean(
+          loan.track_payments_from && paidDate < loan.track_payments_from
+        );
+
+        if (isHistoricalOnly) {
+          const nextNotes = body.notes !== undefined ? body.notes.trim() : inst.notes;
+          await db.execute(
+            `UPDATE loan_installments SET
+              status = 'paid', paid_date = $1, transaction_id = NULL, notes = $2, updated_at = $3
+             WHERE id = $4`,
+            [paidDate, nextNotes, now, inst.id]
+          );
+          return {
+            ...(await getLoanDetail(loan.id)),
+            transaction: null,
+          };
+        }
+
         const originalAmount = round2(Number(inst.principal_amount) + Number(inst.interest_amount));
         const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
           await normalizeToRon(
@@ -5660,8 +5786,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
         effective_due_date: string;
         status: string;
         currency: string;
+        track_payments_from: string | null;
       }>(
-        `SELECT li.principal_amount, li.total_amount, li.effective_due_date, li.status, l.currency
+        `SELECT li.principal_amount, li.total_amount, li.effective_due_date, li.status, l.currency, l.track_payments_from
          FROM loan_installments li
          JOIN loans l ON l.id = li.loan_id
          WHERE li.status != 'paid'`
@@ -5675,10 +5802,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
       for (const li of unpaidLoanRows) {
         const rate = fxLookup.lookupForDate(li.currency, li.effective_due_date).rateToRon;
         totalRemainingRon += Number(li.principal_amount) * rate;
-        if (li.effective_due_date.startsWith(month)) {
-          monthlyDueRon += Number(li.total_amount) * rate;
+        const isTracked = !li.track_payments_from || li.effective_due_date >= li.track_payments_from;
+        if (isTracked) {
+          if (li.effective_due_date.startsWith(month)) {
+            monthlyDueRon += Number(li.total_amount) * rate;
+          }
+          if (li.status === "delayed") delayedCount++;
         }
-        if (li.status === "delayed") delayedCount++;
       }
 
       const loansSummary = {

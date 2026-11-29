@@ -2734,4 +2734,212 @@ Dobândă690 lei`;
     expect(multiRes.data.principal).toBe(117.6);
     expect(multiRes.data.sourceLabel).toBe("2 files (screen_1.txt, screen_2.txt)");
   });
+
+  test("tracks pre-cutoff loan payments & prepayments in loan history only without affecting balances, timeline, or reports", async () => {
+    const { app } = await makeTestApp();
+
+    // Create a debit card with 5000 RON opening balance
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Main Checking",
+        cardType: "debit",
+        initialBalanceRon: 5000,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    // 1. Create an in-progress loan starting 2026-08-01 with trackPaymentsFrom = 2026-11-01
+    const createRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "In-Progress Personal Loan",
+        lender: "ING",
+        loanType: "personal",
+        scheduleMode: "custom",
+        principal: 5000,
+        currency: "RON",
+        startDate: "2026-08-01",
+        dueDay: 15,
+        trackPaymentsFrom: "2026-11-01",
+        defaultCardId: cardId,
+        customInstallments: [
+          { scheduledDueDate: "2026-08-15", principalAmount: 1000, interestAmount: 50, status: "paid", paidDate: "2026-08-15" },
+          { scheduledDueDate: "2026-09-15", principalAmount: 1000, interestAmount: 40 },
+          { scheduledDueDate: "2026-10-15", principalAmount: 1000, interestAmount: 30 },
+          { scheduledDueDate: "2026-11-15", principalAmount: 1000, interestAmount: 20 },
+          { scheduledDueDate: "2026-12-15", principalAmount: 1000, interestAmount: 10 },
+        ],
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    const loanId = createRes.data.loan.id as string;
+    expect(createRes.data.loan.track_payments_from).toBe("2026-11-01");
+    expect(createRes.data.loan.paid_installments_count).toBe(1);
+    expect(createRes.data.loan.remaining_principal).toBe(4000);
+
+    // Pre-cutoff planned installments (Aug, Sep, Oct) must NOT appear in timeline or overview
+    for (const m of ["2026-08", "2026-09", "2026-10"]) {
+      const txRes = await req(app, `/api/transactions?month=${m}`);
+      expect(txRes.data.length).toBe(0);
+      const ovRes = await req(app, `/api/reports/overview?month=${m}`);
+      expect(ovRes.data.summary.expensesRon).toBe(0);
+      expect(ovRes.data.loansSummary.monthlyInstallmentsDueRon).toBe(0);
+    }
+
+    // Post-cutoff planned installments (Nov, Dec) DO appear in timeline & overview
+    const novPlanTx = await req(app, "/api/transactions?month=2026-11");
+    expect(novPlanTx.data.length).toBe(1);
+    expect(novPlanTx.data[0].is_planned).toBe(1);
+    const novPlanOv = await req(app, "/api/reports/overview?month=2026-11");
+    expect(novPlanOv.data.summary.expensesRon).toBe(1020);
+    expect(novPlanOv.data.loansSummary.monthlyInstallmentsDueRon).toBe(1020);
+
+    // 2. Pay the Sep installment (before 2026-11-01) -> history only, no transaction, card stays 5000
+    const sepInstId = createRes.data.installments[1].id as string;
+    const paySepRes = await req(app, `/api/loans/${loanId}/installments/${sepInstId}/pay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paidDate: "2026-09-15", cardId }),
+    });
+    expect(paySepRes.status).toBe(200);
+    expect(paySepRes.data.transaction).toBeNull();
+    expect(paySepRes.data.loan.paid_installments_count).toBe(2);
+    expect(paySepRes.data.loan.remaining_principal).toBe(3000);
+
+    const sepTxAfter = await req(app, "/api/transactions?month=2026-09");
+    expect(sepTxAfter.data.length).toBe(0);
+    const sepOvAfter = await req(app, "/api/reports/overview?month=2026-09");
+    expect(sepOvAfter.data.summary.expensesRon).toBe(0);
+    const cardAfterSep = await req(app, "/api/cards");
+    expect(cardAfterSep.data.find((c: { id: string }) => c.id === cardId).current_balance_ron).toBe(5000);
+
+    // 3. Record an advance prepayment before 2026-11-01 -> updates loan schedule & history only
+    const prepayOctRes = await req(app, `/api/loans/${loanId}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        amount: 500,
+        paymentDate: "2026-10-20",
+        strategy: "reduce_term",
+        cardId,
+      }),
+    });
+    expect(prepayOctRes.status).toBe(200);
+    expect(prepayOctRes.data.transaction).toBeNull();
+    expect(prepayOctRes.data.prepayments.length).toBe(1);
+    expect(prepayOctRes.data.loan.remaining_principal).toBe(2500);
+
+    const octTxAfter = await req(app, "/api/transactions?month=2026-10");
+    expect(octTxAfter.data.length).toBe(0);
+    const octOvAfter = await req(app, "/api/reports/overview?month=2026-10");
+    expect(octOvAfter.data.summary.expensesRon).toBe(0);
+    const cardAfterOct = await req(app, "/api/cards");
+    expect(cardAfterOct.data.find((c: { id: string }) => c.id === cardId).current_balance_ron).toBe(5000);
+
+    // 4. Pay the Nov installment (on/after 2026-11-01) -> creates real transaction & deducts card balance
+    const novInst = prepayOctRes.data.installments.find(
+      (i: { scheduled_due_date: string }) => i.scheduled_due_date === "2026-11-15"
+    );
+    const payNovRes = await req(app, `/api/loans/${loanId}/installments/${novInst.id}/pay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paidDate: "2026-11-15", cardId }),
+    });
+    expect(payNovRes.status).toBe(200);
+    expect(payNovRes.data.transaction).not.toBeNull();
+    expect(payNovRes.data.transaction.total_ron).toBe(1020);
+
+    const cardAfterNov = await req(app, "/api/cards");
+    expect(cardAfterNov.data.find((c: { id: string }) => c.id === cardId).current_balance_ron).toBe(3980);
+
+    // 5. Move trackPaymentsFrom forward to 2026-12-01 -> deletes Nov transaction & reverts card balance,
+    //    while keeping Nov installment marked paid in loan history
+    const moveCutoffRes = await req(app, `/api/loans/${loanId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trackPaymentsFrom: "2026-12-01" }),
+    });
+    expect(moveCutoffRes.status).toBe(200);
+    expect(moveCutoffRes.data.loan.track_payments_from).toBe("2026-12-01");
+    const novInstAfterCutoff = moveCutoffRes.data.installments.find(
+      (i: { id: string }) => i.id === novInst.id
+    );
+    expect(novInstAfterCutoff.status).toBe("paid");
+    expect(novInstAfterCutoff.transaction_id).toBeNull();
+
+    const novTxAfterCutoff = await req(app, "/api/transactions?month=2026-11");
+    expect(novTxAfterCutoff.data.length).toBe(0);
+    const novOvAfterCutoff = await req(app, "/api/reports/overview?month=2026-11");
+    expect(novOvAfterCutoff.data.summary.expensesRon).toBe(0);
+    const cardAfterCutoff = await req(app, "/api/cards");
+    expect(cardAfterCutoff.data.find((c: { id: string }) => c.id === cardId).current_balance_ron).toBe(5000);
+
+    // 6. Creating a generated loan with markPastAsPaid: true auto-marks pre-cutoff rows as paid (history only)
+    const autoPastRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Auto Past Paid Loan",
+        loanType: "personal",
+        scheduleMode: "generated",
+        principal: 6000,
+        currency: "RON",
+        annualInterestRate: 0,
+        termMonths: 6,
+        startDate: "2026-08-01",
+        dueDay: 10,
+        trackPaymentsFrom: "2026-11-01",
+        markPastAsPaid: true,
+        defaultCardId: cardId,
+      }),
+    });
+    expect(autoPastRes.status).toBe(200);
+    expect(autoPastRes.data.loan.paid_installments_count).toBe(3); // Aug, Sep, Oct
+    expect(autoPastRes.data.loan.remaining_installments_count).toBe(3); // Nov, Dec, Jan
+    expect(autoPastRes.data.loan.remaining_principal).toBe(3000);
+    const cardFinal = await req(app, "/api/cards");
+    expect(cardFinal.data.find((c: { id: string }) => c.id === cardId).current_balance_ron).toBe(5000);
+
+    // 7. Legacy loans table missing track_payments_from migrates cleanly
+    const dir = mkdtempSync(join(tmpdir(), "budget-migrate-loans-"));
+    const dbPath = join(dir, "legacy-loans.db");
+    const legacySql = new SQL(`sqlite://${dbPath}`);
+    await legacySql.unsafe(`
+      CREATE TABLE loans (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        lender TEXT NOT NULL DEFAULT '',
+        loan_type TEXT NOT NULL DEFAULT 'personal',
+        schedule_mode TEXT NOT NULL DEFAULT 'generated',
+        principal DOUBLE PRECISION NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'RON',
+        annual_interest_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+        term_months INTEGER NOT NULL DEFAULT 1,
+        start_date TEXT NOT NULL,
+        due_day INTEGER NOT NULL DEFAULT 1,
+        default_card_id TEXT,
+        default_category_id TEXT,
+        color TEXT NOT NULL DEFAULT '#e11d48',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    await legacySql.unsafe(
+      `INSERT INTO loans (id, name, principal, start_date, created_at, updated_at)
+       VALUES ('loan_legacy', 'Legacy Loan', 1000, '2026-01-01', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    );
+    await legacySql.close();
+
+    const migratedDb = await createDatabase(`sqlite://${dbPath}`);
+    openDbs.push(migratedDb);
+    const migratedLoan = await migratedDb.queryOne<{ track_payments_from: string | null }>(
+      "SELECT track_payments_from FROM loans WHERE id = 'loan_legacy'"
+    );
+    expect(migratedLoan?.track_payments_from).toBeNull();
+  });
 });

@@ -445,6 +445,7 @@ export interface Loan {
   term_months: number;
   start_date: string;
   due_day: number;
+  track_payments_from: string | null;
   default_card_id: string | null;
   default_card_name?: string | null;
   default_card_color?: string | null;

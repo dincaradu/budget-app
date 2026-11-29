@@ -98,7 +98,11 @@ export function LoansTab({
     const totalOriginalRon = loans.reduce((s, l) => s + l.principal_ron, 0);
     const delayedCount = loans.reduce((s, l) => s + l.delayed_installments_count, 0);
     const nextMonthDueRon = loans.reduce((s, l) => {
-      if (l.next_installment && l.next_installment.effective_due_date.startsWith(month)) {
+      if (
+        l.next_installment &&
+        l.next_installment.effective_due_date.startsWith(month) &&
+        (!l.track_payments_from || l.next_installment.effective_due_date >= l.track_payments_from)
+      ) {
         return s + l.next_installment.total_amount * l.fx_rate_to_ron;
       }
       return s;
@@ -194,6 +198,7 @@ export function LoansTab({
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {loan.lender ? `${loan.lender} · ` : ""}
                 Started {loan.start_date} · Due day {loan.due_day}
+                {loan.track_payments_from ? ` · Budget tracking from ${loan.track_payments_from}` : ""}
                 {loan.default_card_name ? ` · Default card: ${loan.default_card_name}` : ""}
               </p>
             </div>
@@ -353,28 +358,40 @@ export function LoansTab({
                   Advance Repayments
                 </h3>
                 <div className="space-y-2 text-xs">
-                  {prepayments.map((lp) => (
-                    <div
-                      key={lp.id}
-                      className="flex items-center justify-between rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2"
-                    >
-                      <div>
-                        <span className="font-semibold text-slate-800 dark:text-slate-200">
-                          {lp.amount.toFixed(2)} {loan.currency}
-                        </span>{" "}
-                        <span className="text-slate-500 dark:text-slate-400">
-                          on {lp.payment_date} ·{" "}
-                          {lp.strategy === "reduce_term" ? "Reduced term" : "Lowered installment"}
-                        </span>
-                        {lp.notes && (
-                          <div className="text-[11px] text-slate-400">{lp.notes}</div>
-                        )}
+                  {prepayments.map((lp) => {
+                    const isPreCutoff = Boolean(
+                      loan.track_payments_from && lp.payment_date < loan.track_payments_from
+                    );
+                    return (
+                      <div
+                        key={lp.id}
+                        className="flex items-center justify-between rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                              {lp.amount.toFixed(2)} {loan.currency}
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              on {lp.payment_date} ·{" "}
+                              {lp.strategy === "reduce_term" ? "Reduced term" : "Lowered installment"}
+                            </span>
+                            {isPreCutoff && (
+                              <span className="rounded-full bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300">
+                                History only
+                              </span>
+                            )}
+                          </div>
+                          {lp.notes && (
+                            <div className="text-[11px] text-slate-400">{lp.notes}</div>
+                          )}
+                        </div>
+                        <div className="text-right text-emerald-700 dark:text-emerald-400 font-semibold">
+                          -{lp.months_saved} mo · {lp.interest_saved.toFixed(2)} int. saved
+                        </div>
                       </div>
-                      <div className="text-right text-emerald-700 dark:text-emerald-400 font-semibold">
-                        -{lp.months_saved} mo · {lp.interest_saved.toFixed(2)} int. saved
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -468,19 +485,31 @@ export function LoansTab({
                         {loan.schedule_mode === "generated" ? `${inst.apr_applied}%` : "—"}
                       </td>
                       <td className="px-4 py-2.5 text-center">
-                        {inst.status === "paid" ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                            <CheckCircle2 className="h-3 w-3" /> Paid {inst.paid_date}
-                          </span>
-                        ) : inst.status === "delayed" ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
-                            <CalendarClock className="h-3 w-3" /> Delayed
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-                            Scheduled
-                          </span>
-                        )}
+                        <div className="inline-flex flex-wrap items-center justify-center gap-1">
+                          {inst.status === "paid" ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3" /> Paid {inst.paid_date}
+                            </span>
+                          ) : inst.status === "delayed" ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                              <CalendarClock className="h-3 w-3" /> Delayed
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                              Scheduled
+                            </span>
+                          )}
+                          {loan.track_payments_from &&
+                            (inst.paid_date ?? inst.effective_due_date) <
+                              loan.track_payments_from && (
+                              <span
+                                title={`Excluded from balances & reports (before ${loan.track_payments_from})`}
+                                className="inline-flex items-center rounded-full bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400"
+                              >
+                                History only
+                              </span>
+                            )}
+                        </div>
                       </td>
                       <td className="px-4 py-2.5 text-right whitespace-nowrap">
                         {inst.status === "paid" ? (
@@ -594,6 +623,7 @@ export function LoansTab({
             principalAmount={payTarget.principal_amount}
             interestAmount={payTarget.interest_amount}
             feeAmount={payTarget.fee_amount}
+            trackPaymentsFrom={loan.track_payments_from}
             defaultCardId={loan.default_card_id}
             defaultCategoryId={loan.default_category_id}
             cards={cards}

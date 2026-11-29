@@ -463,6 +463,10 @@ export function LoanFormModal({
   const [dueDay, setDueDay] = useState(
     existingLoan ? String(existingLoan.due_day) : prefill ? String(prefill.dueDay) : "15"
   );
+  const [trackPaymentsFrom, setTrackPaymentsFrom] = useState(
+    existingLoan?.track_payments_from ?? ""
+  );
+  const [markPastAsPaid, setMarkPastAsPaid] = useState(false);
   const [defaultCardId, setDefaultCardId] = useState(existingLoan?.default_card_id ?? "");
   const [defaultCategoryId, setDefaultCategoryId] = useState(defaultCatId);
   const [color, setColor] = useState(existingLoan?.color ?? "#e11d48");
@@ -670,6 +674,7 @@ export function LoanFormModal({
           lender: lender.trim(),
           loanType,
           dueDay: parsedDueDay,
+          trackPaymentsFrom: trackPaymentsFrom.trim() || null,
           defaultCardId: defaultCardId || null,
           defaultCategoryId: defaultCategoryId || null,
           color,
@@ -690,6 +695,8 @@ export function LoanFormModal({
           termMonths: scheduleMode === "generated" ? parsedTerm : customRows.length,
           startDate,
           dueDay: parsedDueDay,
+          trackPaymentsFrom: trackPaymentsFrom.trim() || null,
+          markPastAsPaid: Boolean(trackPaymentsFrom.trim() && markPastAsPaid),
           defaultCardId: defaultCardId || null,
           defaultCategoryId: defaultCategoryId || null,
           color,
@@ -973,6 +980,70 @@ export function LoanFormModal({
                 ))}
               </select>
             </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <label
+                  htmlFor="loan-track-payments-from"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  Track in Budget From (Optional)
+                </label>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Payments before this date stay in this loan&apos;s history only and are excluded
+                  from balances, timeline, and reports.
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  id="loan-track-payments-from"
+                  type="date"
+                  value={trackPaymentsFrom}
+                  onChange={(e) => setTrackPaymentsFrom(e.target.value)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 text-xs"
+                />
+                {trackPaymentsFrom && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTrackPaymentsFrom("");
+                      setMarkPastAsPaid(false);
+                    }}
+                    className="rounded-lg border border-slate-200 dark:border-slate-700 px-2 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!isEdit && trackPaymentsFrom && (
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 pt-1">
+                <input
+                  type="checkbox"
+                  checked={markPastAsPaid}
+                  onChange={(e) => setMarkPastAsPaid(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>
+                  Mark installments before {trackPaymentsFrom} as paid (history only)
+                </span>
+              </label>
+            )}
+
+            {isEdit &&
+              trackPaymentsFrom &&
+              trackPaymentsFrom !== (existingLoan?.track_payments_from ?? "") && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <span>
+                    Any previously recorded loan transactions before {trackPaymentsFrom} will be
+                    removed from balances &amp; reports while remaining in this loan&apos;s history.
+                  </span>
+                </div>
+              )}
           </div>
 
           {!isEdit && scheduleMode === "generated" && parsedPrincipal > 0 && (
@@ -1459,6 +1530,9 @@ export function PrepaymentModal({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const isHistoryOnly = Boolean(
+    loan.track_payments_from && paymentDate && paymentDate < loan.track_payments_from
+  );
 
   useEffect(() => {
     const parsed = Number(amount);
@@ -1507,8 +1581,8 @@ export function PrepaymentModal({
         feeAmount: parsedFee,
         paymentDate,
         strategy,
-        cardId: cardId || null,
-        categoryId: categoryId || null,
+        cardId: isHistoryOnly ? null : cardId || null,
+        categoryId: isHistoryOnly ? null : categoryId || null,
         notes: notes.trim(),
       });
       onSaved(updated);
@@ -1616,50 +1690,69 @@ export function PrepaymentModal({
               />
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Pay From Card
-              </label>
-              <select
-                value={cardId}
-                onChange={(e) => setCardId(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
-              >
-                <option value="">No card / Cash</option>
-                {cards.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {!isHistoryOnly && (
+              <div>
+                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                  Pay From Card
+                </label>
+                <select
+                  value={cardId}
+                  onChange={(e) => setCardId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                >
+                  <option value="">No card / Cash</option>
+                  {cards.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-              Category & Notes
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <select
-                value={categoryId}
-                onChange={(e) => setCategoryId(e.target.value)}
-                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
-              >
-                {expenseCategories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+          {isHistoryOnly ? (
+            <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 px-3.5 py-2.5 text-xs text-indigo-800 dark:text-indigo-200 space-y-1.5">
+              <div>
+                Recorded before <strong>{loan.track_payments_from}</strong>: this advance repayment
+                updates this loan&apos;s schedule and history only without affecting balances or
+                reports.
+              </div>
               <input
                 type="text"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 placeholder="Optional note"
-                className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                className="w-full rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100"
               />
             </div>
-          </div>
+          ) : (
+            <div>
+              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Category & Notes
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <select
+                  value={categoryId}
+                  onChange={(e) => setCategoryId(e.target.value)}
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                >
+                  {expenseCategories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="Optional note"
+                  className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+          )}
 
           {preview && (
             <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 grid grid-cols-2 gap-2.5 text-xs">
@@ -1892,6 +1985,7 @@ export function PayLoanInstallmentDialog({
   principalAmount,
   interestAmount,
   feeAmount,
+  trackPaymentsFrom,
   defaultCardId,
   defaultCategoryId,
   cards,
@@ -1909,6 +2003,7 @@ export function PayLoanInstallmentDialog({
   principalAmount: number;
   interestAmount: number;
   feeAmount: number;
+  trackPaymentsFrom?: string | null;
   defaultCardId: string | null;
   defaultCategoryId: string | null;
   cards: Card[];
@@ -1941,6 +2036,9 @@ export function PayLoanInstallmentDialog({
   const parsedRate = currency === "RON" ? 1 : Number(exchangeRate) || 1;
   const parsedComm = Number(commissionRon) || 0;
   const totalRon = round2(baseAmount * parsedRate + parsedComm);
+  const isHistoryOnly = Boolean(
+    trackPaymentsFrom && paidDate && paidDate < trackPaymentsFrom
+  );
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -1949,10 +2047,10 @@ export function PayLoanInstallmentDialog({
     try {
       const updated = await api.payLoanInstallment(loanId, installmentId, {
         paidDate,
-        cardId: cardId || null,
-        categoryId: categoryId || null,
-        exchangeRate: currency !== "RON" ? parsedRate : undefined,
-        commissionRon: parsedComm,
+        cardId: isHistoryOnly ? null : cardId || null,
+        categoryId: isHistoryOnly ? null : categoryId || null,
+        exchangeRate: !isHistoryOnly && currency !== "RON" ? parsedRate : undefined,
+        commissionRon: isHistoryOnly ? undefined : parsedComm,
         notes: notes.trim(),
       });
       onSaved(updated);
@@ -1993,14 +2091,24 @@ export function PayLoanInstallmentDialog({
             Principal {principalAmount.toFixed(2)} + Interest {interestAmount.toFixed(2)}
             {feeAmount > 0 ? ` + Fee ${feeAmount.toFixed(2)}` : ""} {currency}
           </div>
-          <div className="font-semibold text-slate-900 dark:text-slate-100">
-            Total settled: {formatRon(totalRon)}
-          </div>
+          {!isHistoryOnly && (
+            <div className="font-semibold text-slate-900 dark:text-slate-100">
+              Total settled: {formatRon(totalRon)}
+            </div>
+          )}
         </div>
+
+        {isHistoryOnly && (
+          <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 px-3.5 py-2 text-xs text-indigo-800 dark:text-indigo-200">
+            Payment date is before <strong>{trackPaymentsFrom}</strong>: this payment will be
+            recorded in this loan&apos;s history only (no transaction created, no card, wallet, or
+            report impact).
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
+            <div className={isHistoryOnly ? "sm:col-span-2" : ""}>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
                 Payment Date
               </label>
@@ -2013,69 +2121,73 @@ export function PayLoanInstallmentDialog({
               />
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Paid From Card
-              </label>
-              <select
-                value={cardId}
-                onChange={(e) => setCardId(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
-              >
-                <option value="">No card / Cash</option>
-                {cards.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {!isHistoryOnly && (
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    Paid From Card
+                  </label>
+                  <select
+                    value={cardId}
+                    onChange={(e) => setCardId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                  >
+                    <option value="">No card / Cash</option>
+                    {cards.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Category
-              </label>
-              <select
-                value={categoryId}
-                onChange={(e) => setCategoryId(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
-              >
-                {expenseCategories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    Category
+                  </label>
+                  <select
+                    value={categoryId}
+                    onChange={(e) => setCategoryId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                  >
+                    {expenseCategories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Commission / Fee (RON)
-              </label>
-              <input
-                type="number"
-                step="0.01"
-                min="0"
-                value={commissionRon}
-                onChange={(e) => setCommissionRon(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
-              />
-            </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    Commission / Fee (RON)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={commissionRon}
+                    onChange={(e) => setCommissionRon(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                  />
+                </div>
 
-            {currency !== "RON" && (
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                  Exchange Rate ({currency} → RON)
-                </label>
-                <input
-                  type="number"
-                  step="0.0001"
-                  min="0.0001"
-                  value={exchangeRate}
-                  onChange={(e) => setExchangeRate(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
-                />
-              </div>
+                {currency !== "RON" && (
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                      Exchange Rate ({currency} → RON)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.0001"
+                      min="0.0001"
+                      value={exchangeRate}
+                      onChange={(e) => setExchangeRate(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                    />
+                  </div>
+                )}
+              </>
             )}
           </div>
 
@@ -2111,7 +2223,7 @@ export function PayLoanInstallmentDialog({
               disabled={saving}
               className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
             >
-              {saving ? "Recording..." : "Mark Paid"}
+              {saving ? "Recording..." : isHistoryOnly ? "Record in History" : "Mark Paid"}
             </button>
           </div>
         </form>
