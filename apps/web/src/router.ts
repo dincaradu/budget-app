@@ -25,6 +25,7 @@ export interface AppRoute {
   txStatus: TxStatusFilter;
   txCardId: string;
   txSearch: string;
+  txExcludedCategoryIds: string[];
   bankStatus: BankStatusFilter;
 }
 
@@ -52,6 +53,18 @@ export function isValidMonth(value: string | null | undefined): value is string 
   return typeof value === "string" && MONTH_PATTERN.test(value);
 }
 
+/** Normalizes excluded category IDs by trimming, dropping empty entries, deduplicating, and sorting. */
+export function normalizeExcludedCategoryIds(ids: Iterable<string>): string[] {
+  const unique = new Set<string>();
+  for (const id of ids) {
+    const trimmed = id.trim();
+    if (trimmed.length > 0) {
+      unique.add(trimmed);
+    }
+  }
+  return Array.from(unique).sort();
+}
+
 /** Creates a default route state for the given tab and month. */
 export function createDefaultRoute(tab: TabId, month: string): AppRoute {
   return {
@@ -64,6 +77,7 @@ export function createDefaultRoute(tab: TabId, month: string): AppRoute {
     txStatus: "all",
     txCardId: "all",
     txSearch: "",
+    txExcludedCategoryIds: [],
     bankStatus: "unmatched",
   };
 }
@@ -148,6 +162,9 @@ export function parseRoute(
       route.txCardId = rawCard.trim();
     }
     route.txSearch = params.get("q") ?? "";
+    route.txExcludedCategoryIds = normalizeExcludedCategoryIds(
+      params.getAll("excludeCategories").flatMap((value) => value.split(","))
+    );
   } else if (tab === "bank") {
     const rawStatus = params.get("status");
     if (rawStatus === "matched" || rawStatus === "all") {
@@ -200,6 +217,10 @@ export function buildRouteUrl(route: AppRoute, defaultMonth = getDefaultMonth())
     }
     if (route.txSearch.length > 0) {
       params.set("q", route.txSearch);
+    }
+    const normalizedExcluded = normalizeExcludedCategoryIds(route.txExcludedCategoryIds);
+    if (normalizedExcluded.length > 0) {
+      params.set("excludeCategories", normalizedExcluded.join(","));
     }
   } else if (route.tab === "bank") {
     if (route.bankStatus !== "unmatched") {
@@ -340,6 +361,7 @@ export function useAppRoute() {
         txStatus: TxStatusFilter;
         txCardId: string;
         txSearch: string;
+        txExcludedCategoryIds: string[];
       }>
     ) => {
       const current = routeRef.current;
@@ -354,6 +376,9 @@ export function useAppRoute() {
           txStatus: patch.txStatus ?? current.txStatus,
           txCardId: patch.txCardId ?? current.txCardId,
           txSearch: patch.txSearch ?? current.txSearch,
+          txExcludedCategoryIds: normalizeExcludedCategoryIds(
+            patch.txExcludedCategoryIds ?? current.txExcludedCategoryIds
+          ),
         },
         { replace: true }
       );

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  EyeOff,
   Loader2,
   Lock,
   Pencil,
@@ -14,14 +15,21 @@ import {
   SkipForward,
   Trash2,
   Wallet,
+  X,
 } from "lucide-react";
 import { api, formatCurrency, formatRon } from "../api";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
 import { isBenefitCardType, type Card, type Category, type FxRate, type Loan, type Transaction, type WalletSummary } from "../types";
+import {
+  CategoryExcludeFilter,
+  UNCATEGORIZED_CATEGORY_FILTER_ID,
+} from "./CategoryExcludeFilter";
 import { DelayLoanInstallmentDialog, PayLoanInstallmentDialog } from "./LoanModals";
 import { formatMonthLabel, shiftMonth } from "./MonthPicker";
 import { ConfirmRecurringDialog, SettleRecurringDialog } from "./RecurringModals";
 import { SettleTransactionDialog, TransactionModal } from "./TransactionModal";
+
+export { UNCATEGORIZED_CATEGORY_FILTER_ID };
 
 export interface MonthlyTransactionGroup {
   month: string;
@@ -30,6 +38,8 @@ export interface MonthlyTransactionGroup {
   expenseRon: number;
   unsettledExpenseRon: number;
   unsettledCount: number;
+  totalCount: number;
+  hiddenCount: number;
 }
 
 export interface TimelineRange {
@@ -71,11 +81,36 @@ export function getMonthsDescending(fromMonth: string, toMonth: string): string[
   return months;
 }
 
-/** Groups transactions by YYYY-MM month in the given descending month order with monthly totals. */
+/** Returns the filter key for a transaction's category, falling back to UNCATEGORIZED_CATEGORY_FILTER_ID. */
+export function getTransactionCategoryFilterKey(
+  tx: Pick<Transaction, "category_id">
+): string {
+  return tx.category_id && tx.category_id.trim().length > 0
+    ? tx.category_id
+    : UNCATEGORIZED_CATEGORY_FILTER_ID;
+}
+
+/** Returns true when a transaction's category is in the excluded set. */
+export function isTransactionExcludedByCategory(
+  tx: Pick<Transaction, "category_id">,
+  excludedCategoryIds: ReadonlySet<string>
+): boolean {
+  return (
+    excludedCategoryIds.size > 0 &&
+    excludedCategoryIds.has(getTransactionCategoryFilterKey(tx))
+  );
+}
+
+/**
+ * Groups transactions by YYYY-MM month in the given descending month order with monthly totals.
+ * Excluded categories are omitted from `group.transactions` while leaving monthly totals unchanged.
+ */
 export function groupTransactionsByMonth(
   transactions: Transaction[],
-  monthsDescending: string[]
+  monthsDescending: string[],
+  excludedCategoryIds?: Iterable<string>
 ): MonthlyTransactionGroup[] {
+  const excludedSet = new Set(excludedCategoryIds);
   const byMonth = new Map<string, MonthlyTransactionGroup>();
   for (const m of monthsDescending) {
     byMonth.set(m, {
@@ -85,6 +120,8 @@ export function groupTransactionsByMonth(
       expenseRon: 0,
       unsettledExpenseRon: 0,
       unsettledCount: 0,
+      totalCount: 0,
+      hiddenCount: 0,
     });
   }
 
@@ -92,7 +129,7 @@ export function groupTransactionsByMonth(
     const txMonth = tx.date.slice(0, 7);
     const group = byMonth.get(txMonth);
     if (!group) continue;
-    group.transactions.push(tx);
+    group.totalCount += 1;
     if (tx.is_unsettled) {
       group.unsettledExpenseRon += tx.total_ron;
       group.unsettledCount += 1;
@@ -100,6 +137,11 @@ export function groupTransactionsByMonth(
       group.incomeRon += tx.total_ron;
     } else {
       group.expenseRon += tx.total_ron;
+    }
+    if (isTransactionExcludedByCategory(tx, excludedSet)) {
+      group.hiddenCount += 1;
+    } else {
+      group.transactions.push(tx);
     }
   }
 
@@ -126,6 +168,7 @@ export function TransactionsTab({
   filterStatus,
   filterCardId,
   search,
+  excludedCategoryIds,
   onFilterChange,
   hrefForReceipt,
   onOpenReceipt,
@@ -146,12 +189,14 @@ export function TransactionsTab({
   filterStatus: TxStatusFilter;
   filterCardId: string;
   search: string;
+  excludedCategoryIds: string[];
   onFilterChange: (
     patch: Partial<{
       txType: TxTypeFilter;
       txStatus: TxStatusFilter;
       txCardId: string;
       txSearch: string;
+      txExcludedCategoryIds: string[];
     }>
   ) => void;
   hrefForReceipt: (id: string) => string;
@@ -318,7 +363,7 @@ export function TransactionsTab({
   const activeTransactions =
     isExpanded && rangeTransactions !== null ? rangeTransactions : transactions;
 
-  const visibleTransactions = activeTransactions.filter((t) => {
+  const baseFilteredTransactions = activeTransactions.filter((t) => {
     if (filterType !== "all" && t.type !== filterType) return false;
     if (filterStatus === "unsettled") {
       if (!t.is_unsettled) return false;
@@ -341,16 +386,28 @@ export function TransactionsTab({
     return true;
   });
 
+  const categoryCounts = new Map<string, number>();
+  for (const tx of baseFilteredTransactions) {
+    const key = getTransactionCategoryFilterKey(tx);
+    categoryCounts.set(key, (categoryCounts.get(key) ?? 0) + 1);
+  }
+
+  const categoryById = new Map(categories.map((c) => [c.id, c]));
+
   const monthsDescending = getMonthsDescending(fromMonth, toMonth);
-  const monthGroups = groupTransactionsByMonth(visibleTransactions, monthsDescending);
+  const monthGroups = groupTransactionsByMonth(
+    baseFilteredTransactions,
+    monthsDescending,
+    excludedCategoryIds
+  );
   const nextMonthToLoad = shiftMonth(toMonth, 1);
   const prevMonthToLoad = shiftMonth(fromMonth, -1);
 
   return (
     <div className="space-y-6">
       {/* Filters & Ledger */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 p-4">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-t-2xl border-b border-slate-200 dark:border-slate-800 p-4">
           <div className="relative flex-1 min-w-[200px]">
             <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400 dark:text-slate-500" />
             <input
@@ -363,6 +420,15 @@ export function TransactionsTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            <CategoryExcludeFilter
+              categories={categories}
+              excludedCategoryIds={excludedCategoryIds}
+              categoryCounts={categoryCounts}
+              onChange={(nextExcludedIds) =>
+                onFilterChange({ txExcludedCategoryIds: nextExcludedIds })
+              }
+            />
+
             <select
               value={filterType}
               onChange={(e) => onFilterChange({ txType: e.target.value as TxTypeFilter })}
@@ -409,6 +475,57 @@ export function TransactionsTab({
             </button>
           </div>
         </div>
+
+        {excludedCategoryIds.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/40 px-4 py-2 text-xs">
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 mr-1">
+              <EyeOff className="h-3.5 w-3.5" />
+              Hidden from view (balances unchanged):
+            </span>
+            {excludedCategoryIds.map((id) => {
+              const cat = categoryById.get(id);
+              const label =
+                id === UNCATEGORIZED_CATEGORY_FILTER_ID
+                  ? "Uncategorized"
+                  : (cat?.name ?? id);
+              const color =
+                id === UNCATEGORIZED_CATEGORY_FILTER_ID
+                  ? "#64748b"
+                  : (cat?.color ?? "#64748b");
+              return (
+                <span
+                  key={id}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 pl-2 pr-1 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200"
+                >
+                  <span
+                    className="h-2 w-2 rounded-full shrink-0"
+                    style={{ backgroundColor: color }}
+                  />
+                  <span>{label}</span>
+                  <button
+                    type="button"
+                    aria-label={`Show ${label} again`}
+                    onClick={() =>
+                      onFilterChange({
+                        txExcludedCategoryIds: excludedCategoryIds.filter((x) => x !== id),
+                      })
+                    }
+                    className="inline-flex h-4 w-4 items-center justify-center rounded-full text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-700 dark:hover:text-slate-200 transition"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => onFilterChange({ txExcludedCategoryIds: [] })}
+              className="ml-auto text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+            >
+              Clear all
+            </button>
+          </div>
+        )}
 
         {/* Next Period Timeline Bar */}
         <div className="border-b border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 px-4 py-2.5 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-2">
@@ -485,8 +602,13 @@ export function TransactionsTab({
                             </span>
                           )}
                           <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                            {group.transactions.length}{" "}
-                            {group.transactions.length === 1 ? "item" : "items"}
+                            {group.hiddenCount > 0
+                              ? `${group.transactions.length} of ${group.totalCount} ${
+                                  group.totalCount === 1 ? "item" : "items"
+                                } (${group.hiddenCount} hidden)`
+                              : `${group.transactions.length} ${
+                                  group.transactions.length === 1 ? "item" : "items"
+                                }`}
                           </span>
                         </div>
                         <div className="flex items-center gap-3 text-xs font-semibold tabular-nums">
@@ -518,7 +640,11 @@ export function TransactionsTab({
                         colSpan={9}
                         className="px-4 py-6 text-center text-xs text-slate-400 dark:text-slate-500"
                       >
-                        No transactions found for {formatMonthLabel(group.month)}.
+                        {group.hiddenCount > 0
+                          ? `All ${group.hiddenCount} ${
+                              group.hiddenCount === 1 ? "transaction" : "transactions"
+                            } for ${formatMonthLabel(group.month)} hidden by excluded categories.`
+                          : `No transactions found for ${formatMonthLabel(group.month)}.`}
                       </td>
                     </tr>
                   ) : (
@@ -1020,7 +1146,7 @@ export function TransactionsTab({
         </div>
 
         {/* Previous Period Timeline Bar */}
-        <div className="border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 px-4 py-2.5 flex items-center justify-center">
+        <div className="rounded-b-2xl border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 px-4 py-2.5 flex items-center justify-center">
           <button
             type="button"
             disabled={loadingDirection !== null}

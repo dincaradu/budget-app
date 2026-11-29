@@ -277,6 +277,7 @@ export function App() {
             filterStatus={route.txStatus}
             filterCardId={route.txCardId}
             search={route.txSearch}
+            excludedCategoryIds={route.txExcludedCategoryIds}
             onFilterChange={setTransactionFilters}
             hrefForReceipt={hrefForReceipt}
             onOpenReceipt={(id) =>

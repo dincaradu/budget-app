@@ -3,6 +3,7 @@ import {
   buildRouteUrl,
   createDefaultRoute,
   isValidMonth,
+  normalizeExcludedCategoryIds,
   parseRoute,
   TAB_TITLES,
 } from "../src/router";
@@ -118,6 +119,7 @@ describe("URL router helpers", () => {
       txStatus: "unmatched",
       txCardId: "card_ing",
       txSearch: "coffee shop",
+      txExcludedCategoryIds: [],
       bankStatus: "unmatched",
     });
 
@@ -199,6 +201,7 @@ describe("URL router helpers", () => {
       "/recurring/rec_abc_123?month=2026-04",
       "/timeline",
       "/timeline?month=2026-05&type=expense&status=unmatched&card=card_1&q=mega+image",
+      "/timeline?month=2026-05&excludeCategories=cat_food%2Cuncategorized",
       "/timeline?status=unsettled",
       "/bank",
       "/bank?month=2026-05&status=all",
@@ -215,5 +218,45 @@ describe("URL router helpers", () => {
       const rebuilt = buildRouteUrl(parsed, DEFAULT_MONTH);
       expect(rebuilt).toBe(url);
     }
+  });
+
+  test("parses, normalizes, isolates, and serializes excludeCategories on timeline routes", () => {
+    expect(
+      normalizeExcludedCategoryIds([" cat_food ", "", "cat_rent", "cat_food", "uncategorized"])
+    ).toEqual(["cat_food", "cat_rent", "uncategorized"]);
+
+    const parsed = parseRoute(
+      "/timeline",
+      "?excludeCategories=cat_rent%2C%20cat_food%2C%2Ccat_rent&excludeCategories=uncategorized",
+      DEFAULT_MONTH
+    );
+    expect(parsed.txExcludedCategoryIds).toEqual([
+      "cat_food",
+      "cat_rent",
+      "uncategorized",
+    ]);
+    expect(buildRouteUrl(parsed, DEFAULT_MONTH)).toBe(
+      "/timeline?excludeCategories=cat_food%2Ccat_rent%2Cuncategorized"
+    );
+
+    // Empty exclusions are omitted
+    expect(
+      buildRouteUrl(
+        {
+          ...createDefaultRoute("transactions", DEFAULT_MONTH),
+          txExcludedCategoryIds: [" ", ""],
+        },
+        DEFAULT_MONTH
+      )
+    ).toBe("/timeline");
+
+    // Ignored on other tabs
+    const bankParsed = parseRoute(
+      "/bank",
+      "?excludeCategories=cat_food,uncategorized&status=matched",
+      DEFAULT_MONTH
+    );
+    expect(bankParsed.txExcludedCategoryIds).toEqual([]);
+    expect(buildRouteUrl(bankParsed, DEFAULT_MONTH)).toBe("/bank?status=matched");
   });
 });

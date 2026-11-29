@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
   getDefaultTimelineRange,
   getMonthsDescending,
+  getTransactionCategoryFilterKey,
   groupTransactionsByMonth,
+  isTransactionExcludedByCategory,
   mergeTimelineRanges,
   shouldShowFloatingAddButton,
+  UNCATEGORIZED_CATEGORY_FILTER_ID,
 } from "../src/components/TransactionsTab";
 import type { Transaction } from "../src/types";
 
@@ -164,5 +167,91 @@ describe("TransactionsTab timeline helpers", () => {
     expect(shouldShowFloatingAddButton(0, 0)).toBe(true);
     expect(shouldShowFloatingAddButton(10, -20)).toBe(false);
     expect(shouldShowFloatingAddButton(-1, -20)).toBe(true);
+  });
+
+  test("getTransactionCategoryFilterKey and isTransactionExcludedByCategory handle categorized and uncategorized rows", () => {
+    expect(getTransactionCategoryFilterKey({ category_id: "cat_food" })).toBe("cat_food");
+    expect(getTransactionCategoryFilterKey({ category_id: null })).toBe(
+      UNCATEGORIZED_CATEGORY_FILTER_ID
+    );
+    expect(getTransactionCategoryFilterKey({ category_id: "  " })).toBe(
+      UNCATEGORIZED_CATEGORY_FILTER_ID
+    );
+
+    const excluded = new Set(["cat_food", UNCATEGORIZED_CATEGORY_FILTER_ID]);
+    expect(isTransactionExcludedByCategory({ category_id: "cat_food" }, excluded)).toBe(true);
+    expect(isTransactionExcludedByCategory({ category_id: null }, excluded)).toBe(true);
+    expect(isTransactionExcludedByCategory({ category_id: "cat_rent" }, excluded)).toBe(false);
+    expect(isTransactionExcludedByCategory({ category_id: "cat_food" }, new Set())).toBe(false);
+  });
+
+  test("groupTransactionsByMonth hides excluded categories without altering monthly totals or row balances", () => {
+    const months = getMonthsDescending("2026-10", "2026-12");
+    const txs: Transaction[] = [
+      makeTx({
+        id: "tx_dec_food",
+        type: "expense",
+        date: "2026-12-10",
+        category_id: "cat_food",
+        total_ron: 250,
+        balance_after_ron: 3750,
+        card_balance_after_ron: 750,
+      }),
+      makeTx({
+        id: "tx_dec_salary",
+        type: "income",
+        date: "2026-12-05",
+        category_id: "cat_salary",
+        total_ron: 4000,
+        balance_after_ron: 4000,
+        card_balance_after_ron: 1000,
+      }),
+      makeTx({
+        id: "tx_dec_uncat_unsettled",
+        type: "expense",
+        date: "2026-12-08",
+        category_id: null,
+        total_ron: 310,
+        is_unsettled: 1,
+        balance_after_ron: null,
+        card_balance_after_ron: null,
+      }),
+      makeTx({
+        id: "tx_oct_food",
+        type: "expense",
+        date: "2026-10-20",
+        category_id: "cat_food",
+        total_ron: 120.5,
+        balance_after_ron: 879.5,
+      }),
+    ];
+
+    const baseline = groupTransactionsByMonth(txs, months);
+    const filtered = groupTransactionsByMonth(txs, months, [
+      "cat_food",
+      UNCATEGORIZED_CATEGORY_FILTER_ID,
+    ]);
+
+    // December keeps only salary visible, but keeps full monthly totals
+    expect(filtered[0].transactions.map((t) => t.id)).toEqual(["tx_dec_salary"]);
+    expect(filtered[0].totalCount).toBe(3);
+    expect(filtered[0].hiddenCount).toBe(2);
+    expect(filtered[0].incomeRon).toBe(baseline[0].incomeRon);
+    expect(filtered[0].expenseRon).toBe(baseline[0].expenseRon);
+    expect(filtered[0].unsettledExpenseRon).toBe(baseline[0].unsettledExpenseRon);
+    expect(filtered[0].unsettledCount).toBe(baseline[0].unsettledCount);
+    expect(filtered[0].transactions[0].balance_after_ron).toBe(4000);
+    expect(filtered[0].transactions[0].card_balance_after_ron).toBe(1000);
+
+    // November stays empty with 0 hidden
+    expect(filtered[1].transactions).toEqual([]);
+    expect(filtered[1].totalCount).toBe(0);
+    expect(filtered[1].hiddenCount).toBe(0);
+
+    // October hides all rows while preserving expenseRon
+    expect(filtered[2].transactions).toEqual([]);
+    expect(filtered[2].totalCount).toBe(1);
+    expect(filtered[2].hiddenCount).toBe(1);
+    expect(filtered[2].expenseRon).toBe(120.5);
   });
 });
