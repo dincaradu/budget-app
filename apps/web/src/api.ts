@@ -18,6 +18,7 @@ import type {
   LoanScheduleMode,
   LoanType,
   OverviewReport,
+  ParsedLoanScheduleResult,
   PrepaymentPreview,
   PrepaymentStrategy,
   Receipt,
@@ -437,6 +438,43 @@ export const api = {
 
   getLoans: () => jsonFetch<Loan[]>("/api/loans"),
   getLoanDetail: (id: string) => jsonFetch<LoanDetail>(`/api/loans/${encodeURIComponent(id)}`),
+  parseLoanSchedule: async (body: {
+    text?: string;
+    file?: File | null;
+    files?: File[];
+    expectedInstallments?: number | null;
+  }): Promise<ParsedLoanScheduleResult> => {
+    const form = new FormData();
+    if (body.text && body.text.trim()) {
+      form.append("text", body.text);
+    }
+    if (body.files && body.files.length > 0) {
+      for (const f of body.files) {
+        form.append("files", f);
+      }
+    } else if (body.file) {
+      form.append("file", body.file);
+    }
+    if (body.expectedInstallments && body.expectedInstallments > 0) {
+      form.append("expectedInstallments", String(body.expectedInstallments));
+    }
+    const res = await fetch("/api/loans/parse-schedule", {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      let message = text || `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(text) as { error?: string };
+        if (parsed.error) message = parsed.error;
+      } catch {
+        // use raw text
+      }
+      throw new Error(message);
+    }
+    return res.json() as Promise<ParsedLoanScheduleResult>;
+  },
   createLoan: (body: {
     name: string;
     lender?: string;

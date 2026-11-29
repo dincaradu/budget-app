@@ -2579,4 +2579,159 @@ describe("Budget API end-to-end flows", () => {
     expect(row?.is_unsettled).toBe(0);
     expect(row?.billed_date).toBeNull();
   });
+
+  test("parses pasted and uploaded loan schedules via POST /api/loans/parse-schedule and creates prefilled loans", async () => {
+    const { app } = await makeTestApp();
+
+    // 1. Multipart form-data with pasted Romanian schedule text
+    const formText = new FormData();
+    formText.append(
+      "text",
+      `Detalii plan de rate
+Rata 1
+Plătit la 12 Oct
+4520 lei
+Valoare principal4000 lei
+Comision de acordare credit520 lei
+Dobândă000 lei
+Total rămas de plată
+Achitat
+Rata 2
+4650 lei
+Valoare principal3800 lei
+Comision de acordare credit000 lei
+Dobândă850 lei
+Total rămas de plată4650 lei`
+    );
+
+    const parseTextRes = await req(app, "/api/loans/parse-schedule", {
+      method: "POST",
+      body: formText,
+    });
+    expect(parseTextRes.status).toBe(200);
+    expect(parseTextRes.data.installments.length).toBe(2);
+    expect(parseTextRes.data.installments[0].status).toBe("paid");
+    expect(parseTextRes.data.installments[1].status).toBe("scheduled");
+    expect(parseTextRes.data.principal).toBe(78);
+
+    // Create the prefilled loan with pre-paid installment
+    const createRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: parseTextRes.data.name,
+        lender: parseTextRes.data.lender,
+        loanType: parseTextRes.data.loanType,
+        scheduleMode: "custom",
+        principal: parseTextRes.data.principal,
+        currency: parseTextRes.data.currency,
+        startDate: parseTextRes.data.startDate,
+        dueDay: parseTextRes.data.dueDay,
+        customInstallments: parseTextRes.data.installments.map((inst: {
+          installmentNumber: number;
+          scheduledDueDate: string;
+          principalAmount: number;
+          interestAmount: number;
+          feeAmount: number;
+          status: "paid" | "scheduled";
+          paidDate: string | null;
+          notes: string;
+        }) => ({
+          installmentNumber: inst.installmentNumber,
+          scheduledDueDate: inst.scheduledDueDate,
+          principalAmount: inst.principalAmount,
+          interestAmount: inst.interestAmount,
+          feeAmount: inst.feeAmount,
+          status: inst.status,
+          paidDate: inst.paidDate,
+          notes: inst.notes,
+        })),
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    expect(createRes.data.loan.paid_installments_count).toBe(1);
+    expect(createRes.data.loan.remaining_installments_count).toBe(1);
+    expect(createRes.data.loan.remaining_principal).toBe(38);
+    expect(createRes.data.loan.next_installment.total_amount).toBe(46.5);
+
+    // 2. Multipart form-data with uploaded CSV file
+    const csvContent = [
+      "Due Date,Principal,Interest,Fee,Status",
+      "2026-11-15,500,25,5,paid",
+      "2026-12-15,500,20,5,scheduled",
+      "2027-01-15,500,15,5,scheduled",
+    ].join("\n");
+    const formFile = new FormData();
+    formFile.append(
+      "file",
+      new File([csvContent], "laptop_schedule.csv", { type: "text/csv" })
+    );
+
+    const parseFileRes = await req(app, "/api/loans/parse-schedule", {
+      method: "POST",
+      body: formFile,
+    });
+    expect(parseFileRes.status).toBe(200);
+    expect(parseFileRes.data.installments.length).toBe(3);
+    expect(parseFileRes.data.principal).toBe(1500);
+    expect(parseFileRes.data.installments[0].status).toBe("paid");
+
+    // 3. JSON body request works as well, and empty input returns 400
+    const jsonRes = await req(app, "/api/loans/parse-schedule", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: "2026-12-10, 400, 20, 0\n2027-01-10, 400, 15, 0",
+        expectedInstallments: 2,
+      }),
+    });
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.data.installments.length).toBe(2);
+    expect(jsonRes.data.principal).toBe(800);
+
+    const emptyRes = await req(app, "/api/loans/parse-schedule", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "" }),
+    });
+    expect(emptyRes.status).toBe(400);
+
+    // 4. Multiple uploaded files via "files" field with overlapping installment boundary
+    const part1 = `Rata 1
+Plătit la 12 Oct
+4520 lei
+Valoare principal4000 lei
+Comision de acordare credit520 lei
+Dobândă000 lei
+Achitat
+Rata 2
+4650 lei
+Valoare principal3800 lei
+Comision de acordare credit000 lei
+Dobândă850 lei`;
+
+    const part2 = `Rata 2
+4650 lei
+Valoare principal3800 lei
+Comision de acordare credit000 lei
+Dobândă850 lei
+Rata 3
+4650 lei
+Valoare principal3960 lei
+Comision de acordare credit000 lei
+Dobândă690 lei`;
+
+    const multiForm = new FormData();
+    multiForm.append("files", new File([part1], "screen_1.txt", { type: "text/plain" }));
+    multiForm.append("files", new File([part2], "screen_2.txt", { type: "text/plain" }));
+
+    const multiRes = await req(app, "/api/loans/parse-schedule", {
+      method: "POST",
+      body: multiForm,
+    });
+    expect(multiRes.status).toBe(200);
+    expect(multiRes.data.installments.length).toBe(3);
+    expect(multiRes.data.principal).toBe(117.6);
+    expect(multiRes.data.sourceLabel).toBe("2 files (screen_1.txt, screen_2.txt)");
+  });
 });

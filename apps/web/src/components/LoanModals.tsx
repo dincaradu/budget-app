@@ -1,5 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
-import { CalendarClock, CheckCircle2, FastForward, Percent, Plus, Trash2, Upload, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  CalendarClock,
+  CheckCircle2,
+  FastForward,
+  FileText,
+  Loader2,
+  Percent,
+  Plus,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
 import { api, formatRon } from "../api";
 import type {
   Card,
@@ -11,6 +24,7 @@ import type {
   LoanInstallment,
   LoanScheduleMode,
   LoanType,
+  ParsedLoanScheduleResult,
   PrepaymentPreview,
   PrepaymentStrategy,
 } from "../types";
@@ -77,18 +91,318 @@ interface EditableCustomRow {
   principalAmount: string;
   interestAmount: string;
   feeAmount: string;
+  status: "scheduled" | "paid";
+  paidDate: string | null;
+  isEstimated?: boolean;
   notes: string;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Modal to paste loan schedule text or upload one or more PDF/CSV/TXT/image documents for AI extraction & prefill. */
+export function LoanImportModal({
+  onClose,
+  onParsed,
+}: {
+  onClose: () => void;
+  onParsed: (result: ParsedLoanScheduleResult) => void;
+}) {
+  const [text, setText] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [expectedInstallments, setExpectedInstallments] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const [parsing, setParsing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !parsing) onClose();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, parsing]);
+
+  function handleAddFiles(incoming: FileList | File[] | null) {
+    if (!incoming || incoming.length === 0) return;
+    setError(null);
+    const list = Array.from(incoming);
+    setFiles((prev) => {
+      const seen = new Set(prev.map((f) => `${f.name}:${f.size}:${f.lastModified}`));
+      const next = [...prev];
+      for (const f of list) {
+        const key = `${f.name}:${f.size}:${f.lastModified}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          next.push(f);
+        }
+      }
+      if (next.length > 12) {
+        setError("You can upload up to 12 files at once.");
+        return next.slice(0, 12);
+      }
+      return next;
+    });
+  }
+
+  function handleRemoveFile(index: number) {
+    setError(null);
+    setFiles((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!text.trim() && files.length === 0) {
+      setError("Paste a loan schedule or upload at least one document first.");
+      return;
+    }
+    setError(null);
+    setParsing(true);
+    try {
+      const parsedCount = Number(expectedInstallments);
+      const result = await api.parseLoanSchedule({
+        text: text.trim() || undefined,
+        files,
+        expectedInstallments:
+          Number.isFinite(parsedCount) && parsedCount >= 1 ? Math.floor(parsedCount) : null,
+      });
+      onParsed(result);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to extract loan schedule");
+    } finally {
+      setParsing(false);
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !parsing) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="w-full max-w-2xl rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[92vh] overflow-y-auto"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400">
+              <Sparkles className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Import Loan Schedule
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Paste a month-by-month payment list or upload one or more PDFs, CSVs, TXT files, or
+                screenshots to extract and prefill your loan.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={parsing}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label
+              htmlFor="loan-import-text"
+              className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5"
+            >
+              Paste Installment List / Schedule Text
+            </label>
+            <textarea
+              id="loan-import-text"
+              rows={8}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={
+                "Paste text from your banking app, BNPL portal, or statement...\ne.g. Detalii plan de rate / Rata 1 / Plătit la 05 Oct / Valoare principal..."
+              }
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
+
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragging(false);
+              handleAddFiles(e.dataTransfer.files);
+            }}
+            className={`rounded-xl border border-dashed p-3.5 space-y-2.5 transition ${
+              dragging
+                ? "border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30"
+                : "border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40"
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept=".pdf,.csv,.txt,.tsv,.json,.md,.png,.jpg,.jpeg,.webp,application/pdf,text/csv,text/plain,image/*"
+              className="hidden"
+              onChange={(e) => {
+                handleAddFiles(e.target.files);
+                e.target.value = "";
+              }}
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <FileText className="h-4 w-4 text-slate-400 shrink-0" />
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  {files.length > 0
+                    ? `${files.length} file${files.length > 1 ? "s" : ""} attached (supports multiple screenshots/pages)`
+                    : "Or drag & drop multiple screenshots, PDFs, CSVs, or TXT files here"}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {files.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setFiles([]);
+                    }}
+                    disabled={parsing}
+                    className="rounded-lg px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+                  >
+                    Clear all
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={parsing}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {files.length > 0 ? "Add More Files" : "Upload Documents"}
+                </button>
+              </div>
+            </div>
+
+            {files.length > 0 && (
+              <div className="flex flex-wrap gap-2 pt-1">
+                {files.map((f, idx) => (
+                  <div
+                    key={`${f.name}-${f.size}-${f.lastModified}-${idx}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs max-w-full"
+                  >
+                    <span className="truncate max-w-[200px] font-medium text-slate-800 dark:text-slate-200">
+                      {f.name}
+                    </span>
+                    <span className="shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
+                      ({formatBytes(f.size)})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveFile(idx)}
+                      disabled={parsing}
+                      aria-label={`Remove ${f.name}`}
+                      className="rounded p-0.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-700"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/30 px-3.5 py-2.5">
+            <div className="min-w-0">
+              <label
+                htmlFor="loan-import-expected-count"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-200"
+              >
+                Total installments (optional)
+              </label>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Helps estimate remaining months if the document collapses future payments into one
+                balance.
+              </p>
+            </div>
+            <input
+              id="loan-import-expected-count"
+              type="number"
+              min={1}
+              max={600}
+              value={expectedInstallments}
+              onChange={(e) => setExpectedInstallments(e.target.value)}
+              placeholder="Auto-detect"
+              className="w-28 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+            />
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={parsing}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={parsing || (!text.trim() && files.length === 0)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 transition"
+            >
+              {parsing ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Processing...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Extract & Prefill Loan
+                </>
+              )}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
 }
 
 /** Modal for creating a new loan (auto-calculated or custom schedule) or editing loan settings. */
 export function LoanFormModal({
   loanDetail,
+  initialPrefill,
   cards,
   categories,
   onClose,
   onSaved,
 }: {
   loanDetail?: LoanDetail | null;
+  initialPrefill?: ParsedLoanScheduleResult | null;
   cards: Card[];
   categories: Category[];
   onClose: () => void;
@@ -96,6 +410,7 @@ export function LoanFormModal({
 }) {
   const existingLoan = loanDetail?.loan;
   const isEdit = Boolean(existingLoan);
+  const prefill = !isEdit ? initialPrefill ?? null : null;
   const expenseCategories = useMemo(
     () => categories.filter((c) => c.type === "expense"),
     [categories]
@@ -107,28 +422,51 @@ export function LoanFormModal({
     expenseCategories[0]?.id ??
     "";
 
-  const [name, setName] = useState(existingLoan?.name ?? "");
-  const [lender, setLender] = useState(existingLoan?.lender ?? "");
-  const [loanType, setLoanType] = useState<LoanType>(existingLoan?.loan_type ?? "mortgage");
+  const currencyOptions = useMemo(() => {
+    if (prefill?.currency && !LOAN_CURRENCIES.includes(prefill.currency)) {
+      return [prefill.currency, ...LOAN_CURRENCIES];
+    }
+    return LOAN_CURRENCIES;
+  }, [prefill?.currency]);
+
+  const [name, setName] = useState(existingLoan?.name ?? prefill?.name ?? "");
+  const [lender, setLender] = useState(existingLoan?.lender ?? prefill?.lender ?? "");
+  const [loanType, setLoanType] = useState<LoanType>(
+    existingLoan?.loan_type ?? prefill?.loanType ?? "mortgage"
+  );
   const [scheduleMode, setScheduleMode] = useState<LoanScheduleMode>(
-    existingLoan?.schedule_mode ?? "generated"
+    existingLoan?.schedule_mode ?? (prefill ? "custom" : "generated")
   );
   const [principal, setPrincipal] = useState(
-    existingLoan ? String(existingLoan.principal) : ""
+    existingLoan ? String(existingLoan.principal) : prefill ? String(prefill.principal) : ""
   );
-  const [currency, setCurrency] = useState(existingLoan?.currency ?? "RON");
+  const [currency, setCurrency] = useState(
+    existingLoan?.currency ?? prefill?.currency ?? "RON"
+  );
   const [apr, setApr] = useState(
-    existingLoan ? String(existingLoan.annual_interest_rate) : "5.9"
+    existingLoan
+      ? String(existingLoan.annual_interest_rate)
+      : prefill
+        ? String(prefill.annualInterestRate)
+        : "5.9"
   );
   const [termMonths, setTermMonths] = useState(
-    existingLoan ? String(existingLoan.term_months) : "60"
+    existingLoan
+      ? String(existingLoan.term_months)
+      : prefill
+        ? String(prefill.termMonths || prefill.installments.length || 12)
+        : "60"
   );
-  const [startDate, setStartDate] = useState(existingLoan?.start_date ?? todayIso());
-  const [dueDay, setDueDay] = useState(existingLoan ? String(existingLoan.due_day) : "15");
+  const [startDate, setStartDate] = useState(
+    existingLoan?.start_date ?? prefill?.startDate ?? todayIso()
+  );
+  const [dueDay, setDueDay] = useState(
+    existingLoan ? String(existingLoan.due_day) : prefill ? String(prefill.dueDay) : "15"
+  );
   const [defaultCardId, setDefaultCardId] = useState(existingLoan?.default_card_id ?? "");
   const [defaultCategoryId, setDefaultCategoryId] = useState(defaultCatId);
   const [color, setColor] = useState(existingLoan?.color ?? "#e11d48");
-  const [notes, setNotes] = useState(existingLoan?.notes ?? "");
+  const [notes, setNotes] = useState(existingLoan?.notes ?? prefill?.notes ?? "");
 
   const [customRows, setCustomRows] = useState<EditableCustomRow[]>(() => {
     if (loanDetail && loanDetail.loan.schedule_mode === "custom") {
@@ -139,9 +477,23 @@ export function LoanFormModal({
           principalAmount: String(i.principal_amount),
           interestAmount: String(i.interest_amount),
           feeAmount: String(i.fee_amount),
+          status: "scheduled",
+          paidDate: null,
           notes: i.notes ?? "",
         }));
       }
+    }
+    if (prefill && prefill.installments.length > 0) {
+      return prefill.installments.map((inst) => ({
+        scheduledDueDate: inst.scheduledDueDate,
+        principalAmount: String(inst.principalAmount),
+        interestAmount: String(inst.interestAmount),
+        feeAmount: String(inst.feeAmount),
+        status: inst.status === "paid" ? "paid" : "scheduled",
+        paidDate: inst.paidDate ?? null,
+        isEstimated: inst.isEstimated,
+        notes: inst.notes ?? "",
+      }));
     }
     const base = todayIso();
     return [
@@ -150,6 +502,8 @@ export function LoanFormModal({
         principalAmount: "400",
         interestAmount: "30",
         feeAmount: "10",
+        status: "scheduled",
+        paidDate: null,
         notes: "",
       },
       {
@@ -157,6 +511,8 @@ export function LoanFormModal({
         principalAmount: "400",
         interestAmount: "25",
         feeAmount: "10",
+        status: "scheduled",
+        paidDate: null,
         notes: "",
       },
     ];
@@ -189,14 +545,17 @@ export function LoanFormModal({
         const p = Math.max(0, Number(r.principalAmount) || 0);
         const intr = Math.max(0, Number(r.interestAmount) || 0);
         const fee = Math.max(0, Number(r.feeAmount) || 0);
+        const isPaid = r.status === "paid";
         return {
           principal: round2(acc.principal + p),
           interest: round2(acc.interest + intr),
           fee: round2(acc.fee + fee),
           total: round2(acc.total + p + intr + fee),
+          paidCount: acc.paidCount + (isPaid ? 1 : 0),
+          remainingCount: acc.remainingCount + (isPaid ? 0 : 1),
         };
       },
-      { principal: 0, interest: 0, fee: 0, total: 0 }
+      { principal: 0, interest: 0, fee: 0, total: 0, paidCount: 0, remainingCount: 0 }
     );
   }, [customRows]);
 
@@ -210,6 +569,8 @@ export function LoanFormModal({
         principalAmount: "0",
         interestAmount: "0",
         feeAmount: "0",
+        status: "scheduled",
+        paidDate: null,
         notes: "",
       },
     ]);
@@ -235,6 +596,8 @@ export function LoanFormModal({
         principalAmount: String(round2(p)),
         interestAmount: String(round2(intr)),
         feeAmount: String(round2(fee)),
+        status: "scheduled",
+        paidDate: null,
         notes: rowNotes,
       });
     }
@@ -288,6 +651,12 @@ export function LoanFormModal({
         principalAmount: Math.max(0, Number(row.principalAmount) || 0),
         interestAmount: Math.max(0, Number(row.interestAmount) || 0),
         feeAmount: Math.max(0, Number(row.feeAmount) || 0),
+        ...(!isEdit
+          ? {
+              status: row.status,
+              paidDate: row.status === "paid" ? row.paidDate || row.scheduledDueDate.trim() : null,
+            }
+          : {}),
         notes: row.notes.trim(),
       }));
     }
@@ -363,6 +732,40 @@ export function LoanFormModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
+          {prefill && (
+            <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 p-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 font-semibold text-indigo-800 dark:text-indigo-200">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    Prefilled from {prefill.sourceLabel}: {prefill.installments.length} installments
+                    ({customTotals.paidCount} paid · {customTotals.remainingCount} remaining)
+                  </span>
+                </div>
+                <span className="rounded-full bg-white/80 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                  {prefill.parser === "gemini"
+                    ? "Gemini AI"
+                    : prefill.parser === "openai"
+                      ? "OpenAI"
+                      : "Smart Parser"}
+                </span>
+              </div>
+              {prefill.warnings.length > 0 && (
+                <div className="space-y-1">
+                  {prefill.warnings.map((w, i) => (
+                    <div
+                      key={i}
+                      className="flex items-start gap-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+                    >
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {!isEdit && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium">
@@ -464,7 +867,7 @@ export function LoanFormModal({
                       onChange={(e) => setCurrency(e.target.value)}
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-2 text-sm"
                     >
-                      {LOAN_CURRENCIES.map((c) => (
+                      {currencyOptions.map((c) => (
                         <option key={c} value={c}>
                           {c}
                         </option>
@@ -606,6 +1009,9 @@ export function LoanFormModal({
                     Total Principal: {customTotals.principal.toFixed(2)} · Interest:{" "}
                     {customTotals.interest.toFixed(2)} · Fees/Commissions: {customTotals.fee.toFixed(2)} ·{" "}
                     <strong>Sum: {customTotals.total.toFixed(2)} {currency}</strong>
+                    {!isEdit && customTotals.paidCount > 0
+                      ? ` · ${customTotals.paidCount} paid, ${customTotals.remainingCount} upcoming`
+                      : ""}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -669,6 +1075,7 @@ export function LoanFormModal({
                       <th className="py-1.5 pr-2">Principal</th>
                       <th className="py-1.5 pr-2">Interest</th>
                       <th className="py-1.5 pr-2">Fee / Comm.</th>
+                      {!isEdit && <th className="py-1.5 pr-2 text-center">Paid</th>}
                       <th className="py-1.5 pr-2 text-right">Total</th>
                       <th className="py-1.5" />
                     </tr>
@@ -681,8 +1088,21 @@ export function LoanFormModal({
                           (Number(row.feeAmount) || 0)
                       );
                       return (
-                        <tr key={idx}>
-                          <td className="py-1.5 pr-2 text-slate-400">{idx + 1}</td>
+                        <tr
+                          key={idx}
+                          className={row.status === "paid" ? "opacity-75" : ""}
+                        >
+                          <td className="py-1.5 pr-2 text-slate-400 whitespace-nowrap">
+                            <span>{idx + 1}</span>
+                            {row.isEstimated && (
+                              <span
+                                title={row.notes || "Estimated remaining installment"}
+                                className="ml-1 rounded bg-amber-100 dark:bg-amber-950/70 px-1 py-0.5 text-[9px] font-semibold text-amber-700 dark:text-amber-300"
+                              >
+                                Est.
+                              </span>
+                            )}
+                          </td>
                           <td className="py-1.5 pr-2">
                             <input
                               type="date"
@@ -745,6 +1165,31 @@ export function LoanFormModal({
                               className="w-24 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs"
                             />
                           </td>
+                          {!isEdit && (
+                            <td className="py-1.5 pr-2 text-center">
+                              <input
+                                type="checkbox"
+                                checked={row.status === "paid"}
+                                aria-label={`Mark installment ${idx + 1} as paid`}
+                                onChange={(e) =>
+                                  setCustomRows((prev) =>
+                                    prev.map((r, i) =>
+                                      i === idx
+                                        ? {
+                                            ...r,
+                                            status: e.target.checked ? "paid" : "scheduled",
+                                            paidDate: e.target.checked
+                                              ? r.paidDate || r.scheduledDueDate
+                                              : null,
+                                          }
+                                        : r
+                                    )
+                                  )
+                                }
+                                className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                              />
+                            </td>
+                          )}
                           <td className="py-1.5 pr-2 text-right font-semibold tabular-nums text-slate-800 dark:text-slate-200">
                             {rowTotal.toFixed(2)}
                           </td>

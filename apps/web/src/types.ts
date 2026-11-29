@@ -345,7 +345,42 @@ export interface CustomInstallmentInput {
   interestAmount: number;
   feeAmount?: number;
   aprApplied?: number;
+  status?: "scheduled" | "delayed" | "paid";
+  paidDate?: string | null;
   notes?: string;
+}
+
+export interface ParsedLoanInstallment {
+  installmentNumber: number;
+  scheduledDueDate: string;
+  principalAmount: number;
+  interestAmount: number;
+  feeAmount: number;
+  totalAmount: number;
+  status: "scheduled" | "paid";
+  paidDate: string | null;
+  isEstimated: boolean;
+  notes: string;
+}
+
+export interface ParsedLoanScheduleResult {
+  name: string;
+  lender: string;
+  loanType: LoanType;
+  scheduleMode: "custom";
+  currency: string;
+  principal: number;
+  annualInterestRate: number;
+  termMonths: number;
+  startDate: string;
+  dueDay: number;
+  notes: string;
+  installments: ParsedLoanInstallment[];
+  parser: "gemini" | "openai" | "heuristic";
+  aiConfigured: boolean;
+  hasEstimatedRows: boolean;
+  warnings: string[];
+  sourceLabel: string;
 }
 
 export interface LoanInstallment {

@@ -41,6 +41,10 @@ import {
   type ScheduleInstallment,
 } from "./services/loans";
 import { findMatchSuggestions, type BankEntryRecord } from "./services/reconciliation";
+import {
+  parseLoanScheduleWithAi,
+  type UploadedScheduleFile,
+} from "./services/loanScheduleParser";
 import { parseReceiptWithAi } from "./services/receiptAi";
 import {
   addMonthsYm,
@@ -2311,6 +2315,106 @@ export function createApp(db: DbClient, options?: AppOptions) {
     .get("/api/loans", async () => {
       return listLoansEnriched();
     })
+    .post(
+      "/api/loans/parse-schedule",
+      async ({ body, set }) => {
+        const text = typeof body.text === "string" ? body.text.trim() : "";
+
+        type IncomingFileLike = {
+          name?: string;
+          type?: string;
+          size?: number;
+          arrayBuffer?: () => Promise<ArrayBuffer>;
+        };
+        const collectFiles = (val: unknown): IncomingFileLike[] => {
+          if (!val) return [];
+          const arr = Array.isArray(val) ? val : [val];
+          return arr.filter(
+            (item): item is IncomingFileLike =>
+              Boolean(item && typeof (item as IncomingFileLike).arrayBuffer === "function")
+          );
+        };
+
+        const rawFiles = [...collectFiles(body.file), ...collectFiles(body.files)];
+
+        if (!text && rawFiles.length === 0) {
+          set.status = 400;
+          return { error: "Provide pasted schedule text or upload at least one document file." };
+        }
+
+        if (rawFiles.length > 12) {
+          set.status = 400;
+          return { error: "You can upload up to 12 files at once." };
+        }
+
+        const maxFileBytes = 15 * 1024 * 1024;
+        const maxTotalBytes = 30 * 1024 * 1024;
+        let totalBytes = 0;
+        const uploadedFiles: UploadedScheduleFile[] = [];
+
+        for (const [idx, rawFile] of rawFiles.entries()) {
+          if (typeof rawFile.size === "number" && rawFile.size > maxFileBytes) {
+            set.status = 400;
+            return { error: `File "${rawFile.name || `#${idx + 1}`}" exceeds the 15 MB limit.` };
+          }
+          const buf = await rawFile.arrayBuffer!();
+          if (buf.byteLength > maxFileBytes) {
+            set.status = 400;
+            return { error: `File "${rawFile.name || `#${idx + 1}`}" exceeds the 15 MB limit.` };
+          }
+          totalBytes += buf.byteLength;
+          if (totalBytes > maxTotalBytes) {
+            set.status = 400;
+            return { error: "Total uploaded file size exceeds the 30 MB limit." };
+          }
+          if (buf.byteLength > 0) {
+            uploadedFiles.push({
+              bytes: new Uint8Array(buf),
+              filename: rawFile.name || `schedule_${idx + 1}`,
+              mimeType: rawFile.type || undefined,
+            });
+          }
+        }
+
+        if (!text && uploadedFiles.length === 0) {
+          set.status = 400;
+          return { error: "Uploaded files are empty." };
+        }
+
+        let expectedInstallments: number | null = null;
+        if (body.expectedInstallments !== undefined && body.expectedInstallments !== null) {
+          const parsedNum = Number(body.expectedInstallments);
+          if (Number.isFinite(parsedNum) && parsedNum >= 1 && parsedNum <= 600) {
+            expectedInstallments = Math.floor(parsedNum);
+          }
+        }
+
+        const result = await parseLoanScheduleWithAi(db, {
+          text: text || undefined,
+          files: uploadedFiles.length > 0 ? uploadedFiles : undefined,
+          expectedInstallments,
+        });
+
+        if (result.installments.length === 0) {
+          set.status = 422;
+          return {
+            error:
+              result.warnings[0] ||
+              "Could not extract any loan installments from the provided input.",
+          };
+        }
+
+        return result;
+      },
+      {
+        body: t.Object({
+          text: t.Optional(t.String()),
+          file: t.Optional(t.Any()),
+          files: t.Optional(t.Any()),
+          expectedInstallments: t.Optional(t.Union([t.String(), t.Number()])),
+        }),
+      }
+    )
     .get("/api/loans/:id", async ({ params, set }) => {
       const detail = await getLoanDetail(params.id);
       if (!detail) {
@@ -2446,6 +2550,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 interestAmount: t.Number({ minimum: 0 }),
                 feeAmount: t.Optional(t.Number({ minimum: 0 })),
                 aprApplied: t.Optional(t.Number({ minimum: 0 })),
+                status: t.Optional(
+                  t.Union([t.Literal("scheduled"), t.Literal("delayed"), t.Literal("paid")])
+                ),
+                paidDate: t.Optional(t.Nullable(t.String())),
                 notes: t.Optional(t.String()),
               })
             )
@@ -2589,6 +2697,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 interestAmount: t.Number({ minimum: 0 }),
                 feeAmount: t.Optional(t.Number({ minimum: 0 })),
                 aprApplied: t.Optional(t.Number({ minimum: 0 })),
+                status: t.Optional(
+                  t.Union([t.Literal("scheduled"), t.Literal("delayed"), t.Literal("paid")])
+                ),
+                paidDate: t.Optional(t.Nullable(t.String())),
                 notes: t.Optional(t.String()),
               })
             )

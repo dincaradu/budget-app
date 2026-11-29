@@ -31,6 +31,8 @@ export interface CustomInstallmentInput {
   interestAmount: number;
   feeAmount?: number;
   aprApplied?: number;
+  status?: InstallmentStatus;
+  paidDate?: string | null;
   notes?: string;
 }
 
@@ -475,6 +477,12 @@ export function normalizeCustomSchedule(
         ? row.delayedDueDate.trim()
         : null;
     const effectiveDueDate = delayedDueDate ?? scheduledDueDate;
+    const isPaid = row.status === "paid";
+    const paidDate = isPaid
+      ? row.paidDate && /^\d{4}-\d{2}-\d{2}$/.test(row.paidDate.trim())
+        ? row.paidDate.trim()
+        : scheduledDueDate
+      : null;
 
     return {
       installmentNumber: row.installmentNumber ?? startInstallmentNumber + idx,
@@ -487,8 +495,8 @@ export function normalizeCustomSchedule(
       totalAmount,
       remainingBalance: runningBalance,
       aprApplied: round2(Math.max(0, Number(row.aprApplied) || 0)),
-      status: delayedDueDate ? "delayed" : "scheduled",
-      paidDate: null,
+      status: isPaid ? "paid" : delayedDueDate ? "delayed" : "scheduled",
+      paidDate,
       transactionId: null,
       notes: (row.notes ?? "").trim(),
     };
