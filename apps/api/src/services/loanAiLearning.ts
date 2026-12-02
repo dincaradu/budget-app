@@ -168,12 +168,26 @@ function pickWeightedWinner<T extends string | number>(
  * Returns up to `limit` canonical lender names already present in the user's loans or AI memory,
  * ranked by frequency so the AI can spell-match known lenders without bloating the prompt.
  */
-export async function getKnownLenders(db: DbClient, limit = 15): Promise<string[]> {
+export async function getKnownLenders(
+  db: DbClient,
+  limit = 15,
+  budgetId?: string
+): Promise<string[]> {
   const [loanRows, memRows] = await Promise.all([
-    db.queryAll<{ lender: string }>("SELECT lender FROM loans WHERE lender != ''"),
-    db.queryAll<{ canonical_lender: string }>(
-      "SELECT canonical_lender FROM loan_ai_memory WHERE canonical_lender != ''"
-    ),
+    budgetId
+      ? db.queryAll<{ lender: string }>(
+          "SELECT lender FROM loans WHERE budget_id = $1 AND lender != ''",
+          [budgetId]
+        )
+      : db.queryAll<{ lender: string }>("SELECT lender FROM loans WHERE lender != ''"),
+    budgetId
+      ? db.queryAll<{ canonical_lender: string }>(
+          "SELECT canonical_lender FROM loan_ai_memory WHERE budget_id = $1 AND canonical_lender != ''",
+          [budgetId]
+        )
+      : db.queryAll<{ canonical_lender: string }>(
+          "SELECT canonical_lender FROM loan_ai_memory WHERE canonical_lender != ''"
+        ),
   ]);
 
   const byKey = new Map<string, { label: string; score: number }>();
@@ -354,9 +368,10 @@ function resolveCanonicalLender(
 export async function applyLoanLearning(
   db: DbClient,
   parsed: ParsedLoanScheduleResult,
-  options?: { fieldConfidence?: LoanFieldConfidence }
+  options?: { fieldConfidence?: LoanFieldConfidence; budgetId?: string }
 ): Promise<ParsedLoanScheduleResult> {
   const fieldConfidence: LoanFieldConfidence = options?.fieldConfidence ?? parsed.fieldConfidence ?? {};
+  const budgetId = options?.budgetId;
   const hadPaidInstallments = parsed.installments.some((i) => i.status === "paid");
   const firstUnpaidDueDate =
     parsed.installments.find((i) => i.status !== "paid")?.scheduledDueDate ?? null;
@@ -373,14 +388,28 @@ export async function applyLoanLearning(
   };
 
   const [loanRows, memRows, cardRows, categoryRows] = await Promise.all([
-    db.queryAll<LoanHistoryRow>(
-      "SELECT id, name, lender, loan_type, currency, due_day, default_card_id, default_category_id, color, track_payments_from, created_at FROM loans"
-    ),
-    db.queryAll<LoanAiMemoryRow>(
-      "SELECT id, raw_lender_key, canonical_lender, loan_type, currency, due_day, default_card_id, default_category_id, color, track_from_mode, source_parser, raw_name, saved_name, had_paid_installments, created_at FROM loan_ai_memory"
-    ),
-    db.queryAll<{ id: string }>("SELECT id FROM cards"),
-    db.queryAll<{ id: string }>("SELECT id FROM categories"),
+    budgetId
+      ? db.queryAll<LoanHistoryRow>(
+          "SELECT id, name, lender, loan_type, currency, due_day, default_card_id, default_category_id, color, track_payments_from, created_at FROM loans WHERE budget_id = $1",
+          [budgetId]
+        )
+      : db.queryAll<LoanHistoryRow>(
+          "SELECT id, name, lender, loan_type, currency, due_day, default_card_id, default_category_id, color, track_payments_from, created_at FROM loans"
+        ),
+    budgetId
+      ? db.queryAll<LoanAiMemoryRow>(
+          "SELECT id, raw_lender_key, canonical_lender, loan_type, currency, due_day, default_card_id, default_category_id, color, track_from_mode, source_parser, raw_name, saved_name, had_paid_installments, created_at FROM loan_ai_memory WHERE budget_id = $1",
+          [budgetId]
+        )
+      : db.queryAll<LoanAiMemoryRow>(
+          "SELECT id, raw_lender_key, canonical_lender, loan_type, currency, due_day, default_card_id, default_category_id, color, track_from_mode, source_parser, raw_name, saved_name, had_paid_installments, created_at FROM loan_ai_memory"
+        ),
+    budgetId
+      ? db.queryAll<{ id: string }>("SELECT id FROM cards WHERE budget_id = $1", [budgetId])
+      : db.queryAll<{ id: string }>("SELECT id FROM cards"),
+    budgetId
+      ? db.queryAll<{ id: string }>("SELECT id FROM categories WHERE budget_id = $1", [budgetId])
+      : db.queryAll<{ id: string }>("SELECT id FROM categories"),
   ]);
 
   const validCardIds = new Set(cardRows.map((c) => c.id));
@@ -664,6 +693,7 @@ export async function applyLoanLearning(
 export async function recordLoanAiFeedback(
   db: DbClient,
   input: {
+    budgetId?: string;
     prefill: LoanAiPrefillSnapshot;
     saved: {
       name: string;
@@ -696,12 +726,13 @@ export async function recordLoanAiFeedback(
 
   await db.execute(
     `INSERT INTO loan_ai_memory (
-      id, raw_lender_key, canonical_lender, loan_type, currency, due_day,
+      id, budget_id, raw_lender_key, canonical_lender, loan_type, currency, due_day,
       default_card_id, default_category_id, color, track_from_mode,
       source_parser, raw_name, saved_name, had_paid_installments, created_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
     [
       newId("laim"),
+      input.budgetId ?? null,
       rawLenderKey,
       canonicalLender,
       input.saved.loanType,
@@ -720,10 +751,15 @@ export async function recordLoanAiFeedback(
   );
 }
 
-export async function getLoanAiMemorySummary(db: DbClient) {
-  const rows = await db.queryAll<LoanAiMemoryRow>(
-    "SELECT id, raw_lender_key, canonical_lender, loan_type, currency, due_day, default_card_id, default_category_id, color, track_from_mode, source_parser, raw_name, saved_name, had_paid_installments, created_at FROM loan_ai_memory"
-  );
+export async function getLoanAiMemorySummary(db: DbClient, budgetId?: string) {
+  const rows = budgetId
+    ? await db.queryAll<LoanAiMemoryRow>(
+        "SELECT id, raw_lender_key, canonical_lender, loan_type, currency, due_day, default_card_id, default_category_id, color, track_from_mode, source_parser, raw_name, saved_name, had_paid_installments, created_at FROM loan_ai_memory WHERE budget_id = $1",
+        [budgetId]
+      )
+    : await db.queryAll<LoanAiMemoryRow>(
+        "SELECT id, raw_lender_key, canonical_lender, loan_type, currency, due_day, default_card_id, default_category_id, color, track_from_mode, source_parser, raw_name, saved_name, had_paid_installments, created_at FROM loan_ai_memory"
+      );
   const sorted = [...rows].sort((a, b) => b.created_at.localeCompare(a.created_at));
   const lendersMap = new Map<string, { canonicalLender: string; count: number; loanTypes: string[] }>();
 
@@ -752,6 +788,10 @@ export async function getLoanAiMemorySummary(db: DbClient) {
   };
 }
 
-export async function clearLoanAiMemory(db: DbClient): Promise<void> {
-  await db.execute("DELETE FROM loan_ai_memory");
+export async function clearLoanAiMemory(db: DbClient, budgetId?: string): Promise<void> {
+  if (budgetId) {
+    await db.execute("DELETE FROM loan_ai_memory WHERE budget_id = $1", [budgetId]);
+  } else {
+    await db.execute("DELETE FROM loan_ai_memory");
+  }
 }

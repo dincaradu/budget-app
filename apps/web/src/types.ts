@@ -1,5 +1,6 @@
 export interface Category {
   id: string;
+  slug?: string | null;
   name: string;
   type: "income" | "expense";
   color: string;
@@ -72,6 +73,7 @@ export function formatCardType(type: CardType | string | null | undefined): stri
 
 export interface Card {
   id: string;
+  owner_user_id?: string | null;
   name: string;
   card_type: CardType;
   bank_name: string;
@@ -1098,4 +1100,88 @@ export interface LoansAssistantResponse {
   provider: "gemini" | "openai" | "self_hosted" | "heuristic";
   aiConfigured: boolean;
   warning?: string | null;
+}
+
+export type BudgetRole = "owner" | "editor" | "viewer";
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  isAdmin: boolean;
+}
+
+export interface BudgetInfo {
+  id: string;
+  name: string;
+  description: string;
+  currency: string;
+  role: BudgetRole;
+}
+
+export interface BudgetListItem extends BudgetInfo {
+  memberCount: number;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthStatusResponse {
+  initialized: boolean;
+  authenticated: boolean;
+  user: AuthUser | null;
+  activeBudget: BudgetInfo | null;
+  budgets: BudgetInfo[];
+}
+
+export interface InviteInfoResponse {
+  valid: boolean;
+  email: string;
+  isAdmin: boolean;
+  budgetId: string | null;
+  budgetName: string | null;
+  budgetRole: BudgetRole | null;
+  expiresAt: string;
+}
+
+export interface SessionInfo {
+  id: string;
+  activeBudgetId: string | null;
+  userAgent: string;
+  ipAddress: string;
+  expiresAt: string;
+  lastSeenAt: string;
+  createdAt: string;
+  isCurrent: boolean;
+}
+
+export interface BudgetMemberInfo {
+  userId: string;
+  email: string;
+  name: string;
+  role: BudgetRole;
+  createdAt: string;
+}
+
+export interface AdminUserInfo {
+  id: string;
+  email: string;
+  name: string;
+  isAdmin: boolean;
+  isActive: boolean;
+  createdAt: string;
+  budgetCount: number;
+}
+
+export interface AdminInvitationInfo {
+  id: string;
+  email: string;
+  isAdmin: boolean;
+  budgetId: string | null;
+  budgetName: string | null;
+  budgetRole: BudgetRole | null;
+  invitedBy: string | null;
+  expiresAt: string;
+  acceptedAt: string | null;
+  createdAt: string;
 }

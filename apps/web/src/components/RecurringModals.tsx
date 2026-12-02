@@ -86,8 +86,8 @@ function defaultCategoryForRule(
           ? "cat_freelance"
           : "cat_other_income";
     return (
-      matching.find((c) => c.id === preferredId)?.id ??
-      matching.find((c) => c.id === "cat_other_income")?.id ??
+      matching.find((c) => c.id === preferredId || c.slug === preferredId)?.id ??
+      matching.find((c) => c.id === "cat_other_income" || c.slug === "cat_other_income")?.id ??
       matching[0]?.id ??
       ""
     );
@@ -101,8 +101,8 @@ function defaultCategoryForRule(
           ? "cat_fees"
           : "cat_other";
   return (
-    matching.find((c) => c.id === preferredId)?.id ??
-    matching.find((c) => c.id === "cat_other")?.id ??
+    matching.find((c) => c.id === preferredId || c.slug === preferredId)?.id ??
+    matching.find((c) => c.id === "cat_other" || c.slug === "cat_other")?.id ??
     matching[0]?.id ??
     ""
   );
@@ -753,8 +753,12 @@ export function ConfirmRecurringDialog({
   }, [currency, fxRates]);
 
   const fallbackCatId = isIncome
-    ? (flowCategories.find((c) => c.id === "cat_other_income")?.id ?? flowCategories[0]?.id ?? "")
-    : (flowCategories.find((c) => c.id === "cat_other")?.id ?? flowCategories[0]?.id ?? "");
+    ? (flowCategories.find((c) => c.id === "cat_other_income" || c.slug === "cat_other_income")?.id ??
+      flowCategories[0]?.id ??
+      "")
+    : (flowCategories.find((c) => c.id === "cat_other" || c.slug === "cat_other")?.id ??
+      flowCategories[0]?.id ??
+      "");
 
   const effectiveDefaultCat =
     initialCategoryId !== undefined ? initialCategoryId : defaultCategoryId;
@@ -1241,7 +1245,9 @@ export function SettleRecurringDialog({
   }, [currency, fxRates]);
 
   const fallbackCatId =
-    expenseCategories.find((c) => c.id === "cat_other")?.id ?? expenseCategories[0]?.id ?? "";
+    expenseCategories.find((c) => c.id === "cat_other" || c.slug === "cat_other")?.id ??
+    expenseCategories[0]?.id ??
+    "";
 
   const [amount, setAmount] = useState(String(billedAmount));
   const [settledDate, setSettledDate] = useState(() => {

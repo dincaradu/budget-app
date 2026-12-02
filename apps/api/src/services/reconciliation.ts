@@ -73,6 +73,7 @@ function tokenOverlapScore(a: string, b: string): number {
 export async function findMatchSuggestions(
   db: DbClient,
   entry: BankEntryRecord,
+  budgetId: string,
   limit = 5
 ): Promise<MatchSuggestion[]> {
   const targetType = entry.direction === "debit" ? "expense" : "income";
@@ -82,9 +83,9 @@ export async function findMatchSuggestions(
             original_amount, original_currency, amount_ron, exchange_rate,
             commission_ron, total_ron, source, reconciliation_status
      FROM transactions
-     WHERE type = $1 AND reconciliation_status = 'unmatched' AND is_unsettled = 0
+     WHERE budget_id = $1 AND type = $2 AND reconciliation_status = 'unmatched' AND is_unsettled = 0
      ORDER BY date DESC`,
-    [targetType]
+    [budgetId, targetType]
   );
 
   const rateCache = new Map<string, number>();

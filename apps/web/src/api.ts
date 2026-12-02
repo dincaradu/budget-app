@@ -1,11 +1,19 @@
 import type {
+  AdminInvitationInfo,
+  AdminUserInfo,
   AiModelsResponse,
   AiProvider,
   AiUsageSummary,
+  AuthStatusResponse,
+  AuthUser,
   BankEntry,
   BankImport,
   BnrSyncResult,
   BnrSyncStatus,
+  BudgetInfo,
+  BudgetListItem,
+  BudgetMemberInfo,
+  BudgetRole,
   Card,
   CardTransfer,
   CardType,
@@ -16,6 +24,7 @@ import type {
   FxRate,
   FxRateHistoryRow,
   FxRateLookupResult,
+  InviteInfoResponse,
   Loan,
   LoanAiPrefillSnapshot,
   LoanDetail,
@@ -34,6 +43,7 @@ import type {
   RecurringFlowType,
   RecurringFrequency,
   RecurringIncomeType,
+  SessionInfo,
   SettingsStatus,
   Transaction,
   WalletAssistantHistoryItem,
@@ -74,11 +84,41 @@ export interface UpdateTransactionPayload {
   notes?: string;
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
+function extractErrorMessage(text: string, status: number): string {
+  if (!text) return `HTTP ${status}`;
+  try {
+    const parsed = JSON.parse(text) as { error?: string; message?: string };
+    if (parsed.error) return parsed.error;
+    if (parsed.message) return parsed.message;
+  } catch {
+    // use raw text
+  }
+  return text;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, { ...init, credentials: "same-origin" });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    const message = extractErrorMessage(text, res.status);
+    if (res.status === 401 && !url.startsWith("/api/auth/") && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    throw new ApiError(res.status, message);
   }
   return res.json() as Promise<T>;
 }
@@ -491,17 +531,15 @@ export const api = {
     const res = await fetch("/api/loans/parse-schedule", {
       method: "POST",
       body: form,
+      credentials: "same-origin",
     });
     if (!res.ok) {
       const text = await res.text();
-      let message = text || `HTTP ${res.status}`;
-      try {
-        const parsed = JSON.parse(text) as { error?: string };
-        if (parsed.error) message = parsed.error;
-      } catch {
-        // use raw text
+      const message = extractErrorMessage(text, res.status);
+      if (res.status === 401 && unauthorizedHandler) {
+        unauthorizedHandler();
       }
-      throw new Error(message);
+      throw new ApiError(res.status, message);
     }
     return res.json() as Promise<ParsedLoanScheduleResult>;
   },
@@ -798,6 +836,130 @@ export const api = {
       `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/unskip`,
       { method: "POST" }
     ),
+
+  // ---------------- Auth, Sessions, Budgets & Admin ----------------
+  getAuthStatus: () => jsonFetch<AuthStatusResponse>("/api/auth/status"),
+  setupAuth: (body: { name: string; email: string; password: string; budgetName?: string }) =>
+    jsonFetch<{ user: AuthUser; activeBudget: BudgetInfo; budgets: BudgetInfo[] }>("/api/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  login: (body: { email: string; password: string }) =>
+    jsonFetch<{ user: AuthUser; activeBudget: BudgetInfo; budgets: BudgetInfo[] }>("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  logout: () =>
+    jsonFetch<{ ok: boolean }>("/api/auth/logout", {
+      method: "POST",
+    }),
+  getInvite: (token: string) =>
+    jsonFetch<InviteInfoResponse>(`/api/auth/invite/${encodeURIComponent(token)}`),
+  acceptInvite: (body: { token: string; name: string; password: string }) =>
+    jsonFetch<{ user: AuthUser; activeBudget: BudgetInfo; budgets: BudgetInfo[] }>(
+      "/api/auth/accept-invite",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+  updateProfile: (body: { name?: string; email?: string }) =>
+    jsonFetch<{ user: AuthUser }>("/api/auth/me", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  changePassword: (body: { currentPassword: string; newPassword: string }) =>
+    jsonFetch<{ ok: boolean }>("/api/auth/change-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  getSessions: () => jsonFetch<SessionInfo[]>("/api/auth/sessions"),
+  revokeSession: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/auth/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  revokeOtherSessions: () =>
+    jsonFetch<{ ok: boolean }>("/api/auth/sessions/revoke-others", {
+      method: "POST",
+    }),
+
+  getBudgets: () => jsonFetch<BudgetListItem[]>("/api/budgets"),
+  createBudget: (body: { name: string; description?: string; currency?: string; switchTo?: boolean }) =>
+    jsonFetch<{ budget: BudgetInfo; activeBudget: BudgetInfo; budgets: BudgetInfo[] }>("/api/budgets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  switchBudget: (budgetId: string) =>
+    jsonFetch<{ activeBudget: BudgetInfo; budgets: BudgetInfo[] }>("/api/budgets/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ budgetId }),
+    }),
+  updateBudget: (id: string, body: { name?: string; description?: string; currency?: string }) =>
+    jsonFetch<{ budget: BudgetInfo; activeBudget: BudgetInfo; budgets: BudgetInfo[] }>(
+      `/api/budgets/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
+  deleteBudget: (id: string) =>
+    jsonFetch<{ deleted: boolean; activeBudget: BudgetInfo; budgets: BudgetInfo[] }>(
+      `/api/budgets/${encodeURIComponent(id)}`,
+      { method: "DELETE" }
+    ),
+  getBudgetMembers: (id: string) =>
+    jsonFetch<BudgetMemberInfo[]>(`/api/budgets/${encodeURIComponent(id)}/members`),
+  updateBudgetMemberRole: (budgetId: string, userId: string, role: BudgetRole) =>
+    jsonFetch<{ updated: boolean }>(
+      `/api/budgets/${encodeURIComponent(budgetId)}/members/${encodeURIComponent(userId)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role }),
+      }
+    ),
+  removeBudgetMember: (budgetId: string, userId: string) =>
+    jsonFetch<{ deleted: boolean }>(
+      `/api/budgets/${encodeURIComponent(budgetId)}/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" }
+    ),
+
+  getAdminUsers: () => jsonFetch<AdminUserInfo[]>("/api/admin/users"),
+  updateAdminUser: (id: string, body: { isActive?: boolean; isAdmin?: boolean }) =>
+    jsonFetch<AdminUserInfo>(`/api/admin/users/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  getAdminInvitations: () => jsonFetch<AdminInvitationInfo[]>("/api/admin/invitations"),
+  createAdminInvitation: (body: {
+    email: string;
+    isAdmin?: boolean;
+    budgetId?: string | null;
+    budgetRole?: BudgetRole | null;
+    expiresInDays?: number;
+  }) =>
+    jsonFetch<{
+      invitation: AdminInvitationInfo;
+      inviteToken: string;
+      invitePath: string;
+    }>("/api/admin/invitations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteAdminInvitation: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/admin/invitations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };
 
 export function formatRon(value: number): string {

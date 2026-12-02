@@ -10,6 +10,7 @@ import { getAiUsageSummary, recordAiUsage } from "../src/services/aiUsage";
 import { applyLoanLearning, exactLenderKey, normalizeLenderKey } from "../src/services/loanAiLearning";
 import { type ParsedLoanScheduleResult } from "../src/services/loanScheduleParser";
 import { extractForeignCurrencyHint, parseCsvText, parseFlexibleNumber } from "../src/services/csv";
+import { withAuthCookie } from "./testAuth";
 
 const openDbs: DbClient[] = [];
 
@@ -33,7 +34,8 @@ async function req(
   path: string,
   init?: RequestInit
 ) {
-  const res = await app.handle(new Request(`http://localhost${path}`, init));
+  const authedInit = await withAuthCookie(app, init);
+  const res = await app.handle(new Request(`http://localhost${path}`, authedInit));
   const data = await res.json();
   return { status: res.status, data };
 }
@@ -785,7 +787,10 @@ describe("Budget API end-to-end flows", () => {
 
     // Download the saved statement file and verify exact raw contents & header
     const downloadRaw = await app.handle(
-      new Request(`http://localhost/api/bank/imports/${uploadRes.data.importId}/download`)
+      new Request(
+        `http://localhost/api/bank/imports/${uploadRes.data.importId}/download`,
+        await withAuthCookie(app)
+      )
     );
     expect(downloadRaw.status).toBe(200);
     expect(downloadRaw.headers.get("content-disposition")).toContain('filename="revolut-nov.csv"');
@@ -832,7 +837,10 @@ describe("Budget API end-to-end flows", () => {
     expect(existsSync(join(statementsDir, uploadRes.data.storedFilename))).toBe(false);
 
     const downloadAfterDel = await app.handle(
-      new Request(`http://localhost/api/bank/imports/${uploadRes.data.importId}/download`)
+      new Request(
+        `http://localhost/api/bank/imports/${uploadRes.data.importId}/download`,
+        await withAuthCookie(app)
+      )
     );
     expect(downloadAfterDel.status).toBe(404);
 
@@ -3601,10 +3609,13 @@ Dobândă690 lei`;
       const form = new FormData();
       form.append("text", "TBI CREDIT IFN SA schedule");
       const parseRes = await app.handle(
-        new Request("http://localhost/api/loans/parse-schedule", {
-          method: "POST",
-          body: form,
-        })
+        new Request(
+          "http://localhost/api/loans/parse-schedule",
+          await withAuthCookie(app, {
+            method: "POST",
+            body: form,
+          })
+        )
       );
       expect(parseRes.status).toBe(200);
       const parseData = (await parseRes.json()) as ParsedLoanScheduleResult;

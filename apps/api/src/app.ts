@@ -3,6 +3,12 @@ import { Elysia, t } from "elysia";
 import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
 import { newId, type CardType, type DbClient } from "./db";
+import { createAuthRoutes } from "./routes/authRoutes";
+import {
+  canWriteBudget,
+  isValidCsrfOrigin,
+  resolveAuthContext,
+} from "./services/auth";
 import { getBnrSyncStatus, syncBnrRates } from "./services/bnr";
 import {
   buildFxRateLookup,
@@ -127,206 +133,7 @@ const TRANSACTION_LEDGER_CTE = `
     LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
     LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
     LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
-  )
-`;
-
-const TIMELINE_LEDGER_CTE = `
-  WITH combined AS (
-    SELECT t.id,
-           t.type,
-           t.date,
-           t.description,
-           t.merchant,
-           t.category_id,
-           t.card_id,
-           t.original_amount,
-           t.original_currency,
-           t.amount_ron,
-           t.exchange_rate,
-           t.exchange_rate_source,
-           t.exchange_rate_date,
-           t.commission_ron,
-           t.total_ron,
-           t.source,
-           t.reconciliation_status,
-           t.receipt_id,
-           t.bank_entry_id,
-           t.loan_id,
-           t.loan_installment_id,
-           t.loan_prepayment_id,
-           t.recurring_expense_id,
-           t.recurring_occurrence_id,
-           t.notes,
-           t.created_at,
-           t.updated_at,
-           0 as is_planned,
-           li_paid.status as loan_installment_status,
-           li_paid.scheduled_due_date as loan_scheduled_due_date,
-           li_paid.installment_number as loan_installment_number,
-           ro_billed.status as recurring_occurrence_status,
-           re_billed.is_variable as recurring_is_variable,
-           re_billed.expense_type as recurring_expense_type,
-           re_billed.income_type as recurring_income_type,
-           ro_billed.period_month as recurring_period_month
-    FROM transactions t
-    LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
-    LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
-    LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
-    UNION ALL
-    SELECT ('plan_' || li.id) as id,
-           'expense' as type,
-           li.effective_due_date as date,
-           (l.name || ' — Installment #' || CAST(li.installment_number AS TEXT)) as description,
-           l.lender as merchant,
-           COALESCE(l.default_category_id, 'cat_loans') as category_id,
-           l.default_card_id as card_id,
-           CAST(ROUND(CAST(li.principal_amount + li.interest_amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
-           l.currency as original_currency,
-           CAST(ROUND(CAST((li.principal_amount + li.interest_amount) * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
-           CAST(COALESCE(fx.rate_to_ron, 1) AS DOUBLE PRECISION) as exchange_rate,
-           COALESCE(fx.source, 'manual') as exchange_rate_source,
-           fx.rate_date as exchange_rate_date,
-           CAST(ROUND(CAST(li.fee_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as commission_ron,
-           CAST(ROUND(CAST(li.total_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as total_ron,
-           'manual' as source,
-           'unmatched' as reconciliation_status,
-           CAST(NULL AS TEXT) as receipt_id,
-           CAST(NULL AS TEXT) as bank_entry_id,
-           l.id as loan_id,
-           li.id as loan_installment_id,
-           CAST(NULL AS TEXT) as loan_prepayment_id,
-           CAST(NULL AS TEXT) as recurring_expense_id,
-           CAST(NULL AS TEXT) as recurring_occurrence_id,
-           li.notes as notes,
-           li.created_at as created_at,
-           li.updated_at as updated_at,
-           1 as is_planned,
-           li.status as loan_installment_status,
-           li.scheduled_due_date as loan_scheduled_due_date,
-           li.installment_number as loan_installment_number,
-           CAST(NULL AS TEXT) as recurring_occurrence_status,
-           CAST(NULL AS INTEGER) as recurring_is_variable,
-           CAST(NULL AS TEXT) as recurring_expense_type,
-           CAST(NULL AS TEXT) as recurring_income_type,
-           CAST(NULL AS TEXT) as recurring_period_month
-    FROM loan_installments li
-    JOIN loans l ON l.id = li.loan_id
-    LEFT JOIN fx_rates fx ON fx.currency = l.currency
-    WHERE li.status IN ('scheduled', 'delayed')
-      AND (l.track_payments_from IS NULL OR li.effective_due_date >= l.track_payments_from)
-    UNION ALL
-    SELECT ('rec_' || ro.id) as id,
-           re.type as type,
-           ro.due_date as date,
-           re.name as description,
-           re.merchant as merchant,
-           COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END) as category_id,
-           re.default_card_id as card_id,
-           CAST(ROUND(CAST(re.amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
-           re.currency as original_currency,
-           CAST(ROUND(CAST(re.amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
-           CAST(COALESCE(fx.rate_to_ron, 1) AS DOUBLE PRECISION) as exchange_rate,
-           COALESCE(fx.source, 'manual') as exchange_rate_source,
-           fx.rate_date as exchange_rate_date,
-           CAST(0 AS DOUBLE PRECISION) as commission_ron,
-           CAST(ROUND(CAST(re.amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as total_ron,
-           'manual' as source,
-           'unmatched' as reconciliation_status,
-           CAST(NULL AS TEXT) as receipt_id,
-           CAST(NULL AS TEXT) as bank_entry_id,
-           CAST(NULL AS TEXT) as loan_id,
-           CAST(NULL AS TEXT) as loan_installment_id,
-           CAST(NULL AS TEXT) as loan_prepayment_id,
-           re.id as recurring_expense_id,
-           ro.id as recurring_occurrence_id,
-           ro.notes as notes,
-           ro.created_at as created_at,
-           ro.updated_at as updated_at,
-           1 as is_planned,
-           CAST(NULL AS TEXT) as loan_installment_status,
-           CAST(NULL AS TEXT) as loan_scheduled_due_date,
-           CAST(NULL AS INTEGER) as loan_installment_number,
-           ro.status as recurring_occurrence_status,
-           re.is_variable as recurring_is_variable,
-           re.expense_type as recurring_expense_type,
-           re.income_type as recurring_income_type,
-           ro.period_month as recurring_period_month
-    FROM recurring_occurrences ro
-    JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
-    LEFT JOIN fx_rates fx ON fx.currency = re.currency
-    WHERE ro.status = 'simulated' AND re.is_active = 1
-  ),
-  ledger AS (
-    SELECT t.*,
-           CAST(
-             ROUND(
-               CAST(
-                 SUM(CASE WHEN t.type = 'income' THEN t.total_ron ELSE -t.total_ron END)
-                 OVER (
-                   ORDER BY t.date ASC, t.created_at ASC, t.id ASC
-                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                 ) AS NUMERIC
-               ),
-               2
-             ) AS DOUBLE PRECISION
-           ) as balance_after_ron
-    FROM combined t
-  )
-`;
-
-const OVERVIEW_FLOWS_CTE = `
-  WITH timeline_flows AS (
-    SELECT t.id,
-           t.type,
-           t.date,
-           t.description,
-           t.merchant,
-           t.category_id,
-           t.original_amount,
-           t.original_currency,
-           t.amount_ron,
-           t.commission_ron,
-           t.total_ron,
-           t.reconciliation_status,
-           0 as is_planned
-    FROM transactions t
-    UNION ALL
-    SELECT ('plan_' || li.id) as id,
-           'expense' as type,
-           li.effective_due_date as date,
-           (l.name || ' — Installment #' || CAST(li.installment_number AS TEXT)) as description,
-           CASE WHEN TRIM(l.lender) != '' THEN l.lender ELSE l.name END as merchant,
-           COALESCE(l.default_category_id, 'cat_loans') as category_id,
-           CAST(ROUND(CAST(li.principal_amount + li.interest_amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
-           l.currency as original_currency,
-           CAST(ROUND(CAST((li.principal_amount + li.interest_amount) * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
-           CAST(ROUND(CAST(li.fee_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as commission_ron,
-           CAST(ROUND(CAST(li.total_amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as total_ron,
-           'unmatched' as reconciliation_status,
-           1 as is_planned
-    FROM loan_installments li
-    JOIN loans l ON l.id = li.loan_id
-    LEFT JOIN fx_rates fx ON fx.currency = l.currency
-    WHERE li.status IN ('scheduled', 'delayed')
-      AND (l.track_payments_from IS NULL OR li.effective_due_date >= l.track_payments_from)
-    UNION ALL
-    SELECT ('rec_' || ro.id) as id,
-           re.type as type,
-           ro.due_date as date,
-           re.name as description,
-           CASE WHEN TRIM(re.merchant) != '' THEN re.merchant ELSE re.name END as merchant,
-           COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END) as category_id,
-           CAST(ROUND(CAST(re.amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
-           re.currency as original_currency,
-           CAST(ROUND(CAST(re.amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as amount_ron,
-           CAST(0 AS DOUBLE PRECISION) as commission_ron,
-           CAST(ROUND(CAST(re.amount * COALESCE(fx.rate_to_ron, 1) AS NUMERIC), 2) AS DOUBLE PRECISION) as total_ron,
-           'unmatched' as reconciliation_status,
-           1 as is_planned
-    FROM recurring_occurrences ro
-    JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
-    LEFT JOIN fx_rates fx ON fx.currency = re.currency
-    WHERE ro.status = 'simulated' AND re.is_active = 1
+    WHERE t.budget_id = $2
   )
 `;
 
@@ -495,25 +302,31 @@ export function createApp(db: DbClient, options?: AppOptions) {
     return trimmed.length > 0 ? trimmed : null;
   }
 
-  async function cardExists(cardId: string): Promise<boolean> {
-    const row = await db.queryOne("SELECT 1 as ok FROM cards WHERE id = $1", [cardId]);
+  async function cardExists(cardId: string, budgetId: string): Promise<boolean> {
+    const row = await db.queryOne("SELECT 1 as ok FROM cards WHERE id = $1 AND budget_id = $2", [
+      cardId,
+      budgetId,
+    ]);
     return Boolean(row);
   }
 
-  async function getCardById(id: string) {
-    return db.queryOne(`${CARDS_ENRICHED_SELECT} WHERE c.id = $1`, [id]);
+  async function getCardById(id: string, budgetId: string) {
+    return db.queryOne(`${CARDS_ENRICHED_SELECT} WHERE c.id = $1 AND c.budget_id = $2`, [
+      id,
+      budgetId,
+    ]);
   }
 
-  async function getBankImportById(id: string) {
+  async function getBankImportById(id: string, budgetId: string) {
     const row = await db.queryOne<Record<string, unknown>>(
-      `${BANK_IMPORTS_ENRICHED_SELECT} WHERE bi.id = $1`,
-      [id]
+      `${BANK_IMPORTS_ENRICHED_SELECT} WHERE bi.id = $1 AND bi.budget_id = $2`,
+      [id, budgetId]
     );
     if (!row) return null;
     return { ...row, has_file: Boolean(row.has_file) };
   }
 
-  async function getTransferById(id: string) {
+  async function getTransferById(id: string, budgetId: string) {
     return db.queryOne(
       `SELECT ct.*,
               COALESCE(fc.name, ct.from_card_name) as from_card_name,
@@ -525,12 +338,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
        FROM card_transfers ct
        LEFT JOIN cards fc ON fc.id = ct.from_card_id
        LEFT JOIN cards tc ON tc.id = ct.to_card_id
-       WHERE ct.id = $1`,
-      [id]
+       WHERE ct.id = $1 AND ct.budget_id = $2`,
+      [id, budgetId]
     );
   }
 
-  async function getTransactionById(id: string) {
+  async function getTransactionById(id: string, budgetId: string) {
     return db.queryOne(
       `${TRANSACTION_LEDGER_CTE}
        SELECT t.*,
@@ -545,23 +358,43 @@ export function createApp(db: DbClient, options?: AppOptions) {
        LEFT JOIN categories c ON c.id = t.category_id
        LEFT JOIN cards card ON card.id = t.card_id
        WHERE t.id = $1`,
-      [id]
+      [id, budgetId]
     );
   }
 
-  async function categoryExists(categoryId: string): Promise<boolean> {
-    const row = await db.queryOne("SELECT 1 as ok FROM categories WHERE id = $1", [categoryId]);
+  async function categoryExists(categoryId: string, budgetId: string): Promise<boolean> {
+    const row = await db.queryOne(
+      "SELECT 1 as ok FROM categories WHERE id = $1 AND budget_id = $2",
+      [categoryId, budgetId]
+    );
     return Boolean(row);
   }
 
-  async function resolveLoanCategoryId(requestedId?: string | null): Promise<string | null> {
+  async function resolveCategoryBySlugOrId(
+    budgetId: string,
+    slugOrId: string
+  ): Promise<string | null> {
+    const row = await db.queryOne<{ id: string }>(
+      "SELECT id FROM categories WHERE budget_id = $1 AND (id = $2 OR slug = $2) LIMIT 1",
+      [budgetId, slugOrId]
+    );
+    return row?.id ?? null;
+  }
+
+  async function resolveLoanCategoryId(
+    budgetId: string,
+    requestedId?: string | null
+  ): Promise<string | null> {
     if (requestedId && requestedId.trim()) {
       return requestedId.trim();
     }
-    if (await categoryExists("cat_loans")) return "cat_loans";
-    if (await categoryExists("cat_other")) return "cat_other";
+    const loansCat = await resolveCategoryBySlugOrId(budgetId, "cat_loans");
+    if (loansCat) return loansCat;
+    const otherCat = await resolveCategoryBySlugOrId(budgetId, "cat_other");
+    if (otherCat) return otherCat;
     const fallback = await db.queryOne<{ id: string }>(
-      "SELECT id FROM categories WHERE type = 'expense' ORDER BY name ASC LIMIT 1"
+      "SELECT id FROM categories WHERE budget_id = $1 AND type = 'expense' ORDER BY name ASC LIMIT 1",
+      [budgetId]
     );
     return fallback?.id ?? null;
   }
@@ -751,7 +584,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
     };
   }
 
-  async function listLoansEnriched() {
+  async function listLoansEnriched(budgetId: string) {
     const loans = await db.queryAll<
       LoanRow & {
         default_card_name: string | null;
@@ -768,12 +601,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
        FROM loans l
        LEFT JOIN cards c ON c.id = l.default_card_id
        LEFT JOIN categories cat ON cat.id = l.default_category_id
-       ORDER BY l.created_at DESC, l.name ASC`
+       WHERE l.budget_id = $1
+       ORDER BY l.created_at DESC, l.name ASC`,
+      [budgetId]
     );
     return Promise.all(loans.map((loan) => buildLoanSummary(loan)));
   }
 
-  async function getLoanDetail(id: string) {
+  async function getLoanDetail(id: string, budgetId: string) {
     const loanRow = await db.queryOne<
       LoanRow & {
         default_card_name: string | null;
@@ -790,8 +625,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
        FROM loans l
        LEFT JOIN cards c ON c.id = l.default_card_id
        LEFT JOIN categories cat ON cat.id = l.default_category_id
-       WHERE l.id = $1`,
-      [id]
+       WHERE l.id = $1 AND l.budget_id = $2`,
+      [id, budgetId]
     );
     if (!loanRow) return null;
 
@@ -860,6 +695,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
   }
 
   async function resolveRecurringCategoryId(
+    budgetId: string,
     flowType: RecurringFlowType,
     expenseType: RecurringExpenseType,
     incomeType: RecurringIncomeType,
@@ -875,10 +711,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
           : incomeType === "freelance"
             ? "cat_freelance"
             : "cat_other_income";
-      if (await categoryExists(preferred)) return preferred;
-      if (await categoryExists("cat_other_income")) return "cat_other_income";
+      const preferredId = await resolveCategoryBySlugOrId(budgetId, preferred);
+      if (preferredId) return preferredId;
+      const otherIncomeId = await resolveCategoryBySlugOrId(budgetId, "cat_other_income");
+      if (otherIncomeId) return otherIncomeId;
       const fallback = await db.queryOne<{ id: string }>(
-        "SELECT id FROM categories WHERE type = 'income' ORDER BY name ASC LIMIT 1"
+        "SELECT id FROM categories WHERE budget_id = $1 AND type = 'income' ORDER BY name ASC LIMIT 1",
+        [budgetId]
       );
       return fallback?.id ?? null;
     }
@@ -890,26 +729,31 @@ export function createApp(db: DbClient, options?: AppOptions) {
           : expenseType === "service_charge"
             ? "cat_fees"
             : "cat_other";
-    if (await categoryExists(preferred)) return preferred;
-    if (await categoryExists("cat_other")) return "cat_other";
+    const preferredId = await resolveCategoryBySlugOrId(budgetId, preferred);
+    if (preferredId) return preferredId;
+    const otherId = await resolveCategoryBySlugOrId(budgetId, "cat_other");
+    if (otherId) return otherId;
     const fallback = await db.queryOne<{ id: string }>(
-      "SELECT id FROM categories WHERE type = 'expense' ORDER BY name ASC LIMIT 1"
+      "SELECT id FROM categories WHERE budget_id = $1 AND type = 'expense' ORDER BY name ASC LIMIT 1",
+      [budgetId]
     );
     return fallback?.id ?? null;
   }
 
   async function ensureRecurringOccurrencesUpTo(
+    budgetId: string,
     upToMonth: string,
     onlyRuleId?: string
   ): Promise<void> {
     if (!parseYearMonth(upToMonth)) return;
     const rules = onlyRuleId
       ? await db.queryAll<RecurringExpenseRow>(
-          "SELECT * FROM recurring_expenses WHERE id = $1 AND is_active = 1",
-          [onlyRuleId]
+          "SELECT * FROM recurring_expenses WHERE id = $1 AND budget_id = $2 AND is_active = 1",
+          [onlyRuleId, budgetId]
         )
       : await db.queryAll<RecurringExpenseRow>(
-          "SELECT * FROM recurring_expenses WHERE is_active = 1"
+          "SELECT * FROM recurring_expenses WHERE budget_id = $1 AND is_active = 1",
+          [budgetId]
         );
 
     if (rules.length === 0) return;
@@ -939,6 +783,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
   }
 
   async function loadDynamicTimeline(
+    budgetId: string,
     includePlanned: boolean,
     providedFxLookup?: FxRateLookup,
     providedWalletSummary?: WalletSummary
@@ -949,11 +794,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
   }> {
     const fxLookup = providedFxLookup ?? (await buildFxRateLookup(db));
     const walletSummary =
-      providedWalletSummary ?? (await getWalletSummary(db, fxLookup));
+      providedWalletSummary ?? (await getWalletSummary(db, budgetId, fxLookup));
 
     const [benefitCards, realRows] = await Promise.all([
       db.queryAll<{ id: string; initial_balance_ron: number }>(
-        "SELECT id, initial_balance_ron FROM cards WHERE card_type IN ('meal_ticket', 'vacation')"
+        "SELECT id, initial_balance_ron FROM cards WHERE budget_id = $1 AND card_type IN ('meal_ticket', 'vacation')",
+        [budgetId]
       ),
       db.queryAll<TimelineRowInput>(
         `SELECT t.id,
@@ -1009,7 +855,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
        LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
        LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
        LEFT JOIN categories c ON c.id = t.category_id
-       LEFT JOIN cards card ON card.id = t.card_id`
+       LEFT JOIN cards card ON card.id = t.card_id
+       WHERE t.budget_id = $1`,
+        [budgetId]
       ),
     ]);
 
@@ -1031,6 +879,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
       };
     }
 
+    const [loanFallbackCatId, recIncomeFallbackCatId, recExpenseFallbackCatId] = await Promise.all([
+      resolveLoanCategoryId(budgetId, null),
+      resolveCategoryBySlugOrId(budgetId, "cat_other_income"),
+      resolveCategoryBySlugOrId(budgetId, "cat_other"),
+    ]);
+
     const [loanRows, recurringRows, unsettledRecurringRows] = await Promise.all([
       db.queryAll<TimelineRowInput>(
         `SELECT ('plan_' || li.id) as id,
@@ -1038,7 +892,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 li.effective_due_date as date,
                 (l.name || ' — Installment #' || CAST(li.installment_number AS TEXT)) as description,
                 l.lender as merchant,
-                COALESCE(l.default_category_id, 'cat_loans') as category_id,
+                COALESCE(l.default_category_id, CAST($2 AS TEXT)) as category_id,
                 l.default_card_id as card_id,
                 CAST(ROUND(CAST(li.principal_amount + li.interest_amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
                 l.currency as original_currency,
@@ -1084,10 +938,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 0 as receipt_item_count
          FROM loan_installments li
          JOIN loans l ON l.id = li.loan_id
-         LEFT JOIN categories c ON c.id = COALESCE(l.default_category_id, 'cat_loans')
+         LEFT JOIN categories c ON c.id = COALESCE(l.default_category_id, CAST($2 AS TEXT))
          LEFT JOIN cards card ON card.id = l.default_card_id
-         WHERE li.status IN ('scheduled', 'delayed')
-           AND (l.track_payments_from IS NULL OR li.effective_due_date >= l.track_payments_from)`
+         WHERE l.budget_id = $1
+           AND li.status IN ('scheduled', 'delayed')
+           AND (l.track_payments_from IS NULL OR li.effective_due_date >= l.track_payments_from)`,
+        [budgetId, loanFallbackCatId]
       ),
       db.queryAll<TimelineRowInput>(
         `SELECT ('rec_' || ro.id) as id,
@@ -1095,7 +951,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 ro.due_date as date,
                 re.name as description,
                 re.merchant as merchant,
-                COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END) as category_id,
+                COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN CAST($2 AS TEXT) ELSE CAST($3 AS TEXT) END) as category_id,
                 re.default_card_id as card_id,
                 CAST(ROUND(CAST(re.amount AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
                 re.currency as original_currency,
@@ -1141,9 +997,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 0 as receipt_item_count
          FROM recurring_occurrences ro
          JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
-         LEFT JOIN categories c ON c.id = COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END)
+         LEFT JOIN categories c ON c.id = COALESCE(re.default_category_id, CASE WHEN re.type = 'income' THEN CAST($2 AS TEXT) ELSE CAST($3 AS TEXT) END)
          LEFT JOIN cards card ON card.id = re.default_card_id
-         WHERE ro.status = 'simulated' AND re.is_active = 1`
+         WHERE re.budget_id = $1 AND ro.status = 'simulated' AND re.is_active = 1`,
+        [budgetId, recIncomeFallbackCatId, recExpenseFallbackCatId]
       ),
       db.queryAll<TimelineRowInput>(
         `SELECT ('unsettled_' || ro.id) as id,
@@ -1151,7 +1008,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 COALESCE(ro.billed_date, ro.due_date) as date,
                 re.name as description,
                 re.merchant as merchant,
-                COALESCE(ro.billed_category_id, re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END) as category_id,
+                COALESCE(ro.billed_category_id, re.default_category_id, CASE WHEN re.type = 'income' THEN CAST($2 AS TEXT) ELSE CAST($3 AS TEXT) END) as category_id,
                 ro.billed_card_id as card_id,
                 CAST(ROUND(CAST(COALESCE(ro.billed_amount, re.amount) AS NUMERIC), 2) AS DOUBLE PRECISION) as original_amount,
                 re.currency as original_currency,
@@ -1197,9 +1054,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 0 as receipt_item_count
          FROM recurring_occurrences ro
          JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
-         LEFT JOIN categories c ON c.id = COALESCE(ro.billed_category_id, re.default_category_id, CASE WHEN re.type = 'income' THEN 'cat_other_income' ELSE 'cat_other' END)
+         LEFT JOIN categories c ON c.id = COALESCE(ro.billed_category_id, re.default_category_id, CASE WHEN re.type = 'income' THEN CAST($2 AS TEXT) ELSE CAST($3 AS TEXT) END)
          LEFT JOIN cards card ON card.id = ro.billed_card_id
-         WHERE ro.status = 'billed' AND ro.transaction_id IS NULL`
+         WHERE re.budget_id = $1 AND ro.status = 'billed' AND ro.transaction_id IS NULL`,
+        [budgetId, recIncomeFallbackCatId, recExpenseFallbackCatId]
       ),
     ]);
 
@@ -1363,8 +1221,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
     };
   }
 
-  async function buildRecurringSimulationContext() {
-    const { rows, fxLookup } = await loadDynamicTimeline(true);
+  async function buildRecurringSimulationContext(budgetId: string) {
+    const { rows, fxLookup } = await loadDynamicTimeline(budgetId, true);
     const simulatedMap = new Map<string, DynamicTimelineRow>();
     const unsettledMap = new Map<string, DynamicTimelineRow>();
     const billedTxMap = new Map<
@@ -1394,16 +1252,19 @@ export function createApp(db: DbClient, options?: AppOptions) {
   }
 
   async function listRecurringEnriched(
+    budgetId: string,
     targetMonth: string,
     flowTypeFilter?: RecurringFlowType
   ) {
     const currentMonth = new Date().toISOString().slice(0, 7);
     const defaultHorizon = addMonthsYm(currentMonth, 6);
     const horizon = targetMonth > defaultHorizon ? targetMonth : defaultHorizon;
-    await ensureRecurringOccurrencesUpTo(horizon);
+    await ensureRecurringOccurrencesUpTo(budgetId, horizon);
 
-    const whereClause = flowTypeFilter ? "WHERE re.type = $1" : "";
-    const queryParams = flowTypeFilter ? [flowTypeFilter] : [];
+    const whereClause = flowTypeFilter
+      ? "WHERE re.budget_id = $1 AND re.type = $2"
+      : "WHERE re.budget_id = $1";
+    const queryParams = flowTypeFilter ? [budgetId, flowTypeFilter] : [budgetId];
 
     const [rules, ctx] = await Promise.all([
       db.queryAll<
@@ -1426,7 +1287,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
          ORDER BY re.is_active DESC, re.billing_day ASC, re.name ASC`,
         queryParams
       ),
-      buildRecurringSimulationContext(),
+      buildRecurringSimulationContext(budgetId),
     ]);
 
     return Promise.all(
@@ -1443,12 +1304,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
     );
   }
 
-  async function getRecurringDetail(id: string, targetMonth?: string) {
+  async function getRecurringDetail(id: string, budgetId: string, targetMonth?: string) {
     const currentMonth = new Date().toISOString().slice(0, 7);
     const effectiveTarget = targetMonth && parseYearMonth(targetMonth) ? targetMonth : currentMonth;
     const defaultHorizon = addMonthsYm(currentMonth, 12);
     const horizon = effectiveTarget > defaultHorizon ? effectiveTarget : defaultHorizon;
-    await ensureRecurringOccurrencesUpTo(horizon, id);
+    await ensureRecurringOccurrencesUpTo(budgetId, horizon, id);
 
     const ruleRow = await db.queryOne<
       RecurringExpenseRow & {
@@ -1466,13 +1327,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
        FROM recurring_expenses re
        LEFT JOIN cards c ON c.id = re.default_card_id
        LEFT JOIN categories cat ON cat.id = re.default_category_id
-       WHERE re.id = $1`,
-      [id]
+       WHERE re.id = $1 AND re.budget_id = $2`,
+      [id, budgetId]
     );
     if (!ruleRow) return null;
 
     const [ctx, rawOccurrences] = await Promise.all([
-      buildRecurringSimulationContext(),
+      buildRecurringSimulationContext(budgetId),
       db.queryAll<RecurringOccurrenceRow>(
         "SELECT * FROM recurring_occurrences WHERE recurring_expense_id = $1 ORDER BY period_month DESC",
         [id]
@@ -1503,6 +1364,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
   }
 
   async function processBankStatementImport(params: {
+    budgetId: string;
     rawBytes: Uint8Array;
     csvText: string;
     filename: string;
@@ -1525,11 +1387,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
     await db.execute(
       `INSERT INTO bank_imports (
-        id, filename, bank_name, row_count, imported_at,
+        id, budget_id, filename, bank_name, row_count, imported_at,
         card_id, stored_filename, mime_type, file_size
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
       [
         importId,
+        params.budgetId,
         safeOrigName,
         params.bankName || "Bank CSV",
         normalized.length,
@@ -1561,14 +1424,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
       );
       const inserted = await db.queryOne<{ id: string }>(
         `INSERT INTO bank_entries (
-          id, import_id, booking_date, description, direction, settled_ron,
+          id, budget_id, import_id, booking_date, description, direction, settled_ron,
           original_amount, original_currency, fee_ron, is_fee_entry,
           entry_hash, status, matched_transaction_id, raw_json, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'unmatched', NULL, $12, $13)
-        ON CONFLICT (entry_hash) DO NOTHING
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'unmatched', NULL, $13, $14)
+        ON CONFLICT (budget_id, entry_hash) DO NOTHING
         RETURNING id`,
         [
           newId("be"),
+          params.budgetId,
           importId,
           row.bookingDate,
           row.description,
@@ -1600,23 +1464,70 @@ export function createApp(db: DbClient, options?: AppOptions) {
   }
 
   const app = new Elysia()
-    .use(cors())
+    .use(cors({ credentials: true, origin: true }))
     .get("/api/health", () => ({ ok: true, timestamp: new Date().toISOString() }))
+    .use(createAuthRoutes(db));
+
+  const protectedApi = new Elysia()
+    .derive(async ({ request }) => {
+      const resolved = await resolveAuthContext(db, request);
+      return {
+        auth: resolved.auth,
+        invalidBudgetHeader: resolved.invalidBudgetHeader,
+      };
+    })
+    .onBeforeHandle(({ auth, invalidBudgetHeader, request, set }) => {
+      if (invalidBudgetHeader) {
+        set.status = 403;
+        return { error: "Access denied to requested budget" };
+      }
+      if (!auth) {
+        set.status = 401;
+        return { error: "Authentication required" };
+      }
+      if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {
+        if (!isValidCsrfOrigin(request)) {
+          set.status = 403;
+          return { error: "Invalid request origin" };
+        }
+        const pathname = new URL(request.url).pathname;
+        if (
+          pathname === "/api/settings" ||
+          pathname === "/api/settings/ai-models" ||
+          pathname === "/api/settings/ai-usage"
+        ) {
+          if (!auth.user.isAdmin) {
+            set.status = 403;
+            return { error: "Admin access required" };
+          }
+        } else if (!canWriteBudget(auth.activeBudget.role)) {
+          set.status = 403;
+          return { error: "Read-only access: editor or owner role required" };
+        }
+      }
+    })
 
     // ---------------- Categories ----------------
-    .get("/api/categories", async () => {
-      return db.queryAll("SELECT * FROM categories ORDER BY type ASC, name ASC");
+    .get("/api/categories", async ({ auth }) => {
+      return db.queryAll(
+        "SELECT * FROM categories WHERE budget_id = $1 ORDER BY type ASC, name ASC",
+        [auth!.activeBudget.id]
+      );
     })
     .post(
       "/api/categories",
-      async ({ body }) => {
+      async ({ auth, body }) => {
+        const budgetId = auth!.activeBudget.id;
         const id = newId("cat");
         const now = new Date().toISOString();
         await db.execute(
-          "INSERT INTO categories (id, name, type, color, monthly_limit_ron, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
-          [id, body.name.trim(), body.type, body.color, body.monthlyLimitRon ?? 0, now]
+          "INSERT INTO categories (id, budget_id, slug, name, type, color, monthly_limit_ron, created_at) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7)",
+          [id, budgetId, body.name.trim(), body.type, body.color, body.monthlyLimitRon ?? 0, now]
         );
-        return db.queryOne("SELECT * FROM categories WHERE id = $1", [id]);
+        return db.queryOne("SELECT * FROM categories WHERE id = $1 AND budget_id = $2", [
+          id,
+          budgetId,
+        ]);
       },
       {
         body: t.Object({
@@ -1629,27 +1540,35 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .patch(
       "/api/categories/:id",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const existing = await db.queryOne<{
           id: string;
           name: string;
           color: string;
           monthly_limit_ron: number;
-        }>("SELECT id, name, color, monthly_limit_ron FROM categories WHERE id = $1", [params.id]);
+        }>(
+          "SELECT id, name, color, monthly_limit_ron FROM categories WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
         if (!existing) {
           set.status = 404;
           return { error: "Category not found" };
         }
         await db.execute(
-          "UPDATE categories SET name = $1, color = $2, monthly_limit_ron = $3 WHERE id = $4",
+          "UPDATE categories SET name = $1, color = $2, monthly_limit_ron = $3 WHERE id = $4 AND budget_id = $5",
           [
             body.name?.trim() ?? existing.name,
             body.color ?? existing.color,
             body.monthlyLimitRon ?? existing.monthly_limit_ron,
             params.id,
+            budgetId,
           ]
         );
-        return db.queryOne("SELECT * FROM categories WHERE id = $1", [params.id]);
+        return db.queryOne("SELECT * FROM categories WHERE id = $1 AND budget_id = $2", [
+          params.id,
+          budgetId,
+        ]);
       },
       {
         body: t.Object({
@@ -1659,8 +1578,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/categories/:id", async ({ params }) => {
-      await db.execute("DELETE FROM categories WHERE id = $1", [params.id]);
+    .delete("/api/categories/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const existing = await db.queryOne<{ id: string }>(
+        "SELECT id FROM categories WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      if (!existing) {
+        set.status = 404;
+        return { error: "Category not found" };
+      }
+      await db.execute("DELETE FROM categories WHERE id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
       return { deleted: true };
     })
 
@@ -1884,21 +1815,24 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
 
     // ---------------- Cards & Transfers ----------------
-    .get("/api/cards", async () => {
+    .get("/api/cards", async ({ auth }) => {
       return db.queryAll(
         `${CARDS_ENRICHED_SELECT}
+         WHERE c.budget_id = $1
          ORDER BY CASE c.card_type
            WHEN 'debit' THEN 1
            WHEN 'credit' THEN 2
            WHEN 'meal_ticket' THEN 3
            WHEN 'vacation' THEN 4
            ELSE 5
-         END, c.name ASC`
+         END, c.name ASC`,
+        [auth!.activeBudget.id]
       );
     })
     .post(
       "/api/cards",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const name = body.name.trim();
         if (!name) {
           set.status = 400;
@@ -1925,11 +1859,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO cards (
-            id, name, card_type, bank_name, last4, currency,
+            id, budget_id, owner_user_id, name, card_type, bank_name, last4, currency,
             initial_balance_ron, credit_limit_ron, color, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
           [
             id,
+            budgetId,
+            auth!.user.id,
             name,
             body.cardType,
             (body.bankName ?? "").trim(),
@@ -1943,7 +1879,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           ]
         );
 
-        return getCardById(id);
+        return getCardById(id, budgetId);
       },
       {
         body: t.Object({
@@ -1965,7 +1901,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .patch(
       "/api/cards/:id",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const existing = await db.queryOne<{
           id: string;
           name: string;
@@ -1976,7 +1913,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           initial_balance_ron: number;
           credit_limit_ron: number | null;
           color: string;
-        }>("SELECT * FROM cards WHERE id = $1", [params.id]);
+        }>("SELECT * FROM cards WHERE id = $1 AND budget_id = $2", [params.id, budgetId]);
 
         if (!existing) {
           set.status = 404;
@@ -2017,7 +1954,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `UPDATE cards SET
             name = $1, card_type = $2, bank_name = $3, last4 = $4, currency = $5,
             initial_balance_ron = $6, credit_limit_ron = $7, color = $8, updated_at = $9
-           WHERE id = $10`,
+           WHERE id = $10 AND budget_id = $11`,
           [
             nextName,
             nextType,
@@ -2029,10 +1966,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
             nextColor,
             now,
             params.id,
+            budgetId,
           ]
         );
 
-        return getCardById(params.id);
+        return getCardById(params.id, budgetId);
       },
       {
         body: t.Object({
@@ -2054,13 +1992,23 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/cards/:id", async ({ params }) => {
-      await db.execute("DELETE FROM cards WHERE id = $1", [params.id]);
+    .delete("/api/cards/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const existing = await db.queryOne<{ id: string }>(
+        "SELECT id FROM cards WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      if (!existing) {
+        set.status = 404;
+        return { error: "Card not found" };
+      }
+      await db.execute("DELETE FROM cards WHERE id = $1 AND budget_id = $2", [params.id, budgetId]);
       return { deleted: true };
     })
-    .get("/api/card-transfers", async ({ query }) => {
-      const clauses: string[] = [];
-      const params: string[] = [];
+    .get("/api/card-transfers", async ({ auth, query }) => {
+      const budgetId = auth!.activeBudget.id;
+      const clauses: string[] = ["ct.budget_id = $1"];
+      const params: string[] = [budgetId];
       if (query.cardId) {
         params.push(query.cardId);
         const p1 = `$${params.length}`;
@@ -2072,7 +2020,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         params.push(`${query.month}%`);
         clauses.push(`ct.date LIKE $${params.length}`);
       }
-      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      const where = `WHERE ${clauses.join(" AND ")}`;
       return db.queryAll(
         `SELECT ct.*,
                 COALESCE(fc.name, ct.from_card_name) as from_card_name,
@@ -2091,15 +2039,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
     })
     .post(
       "/api/card-transfers",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         if (body.fromCardId === body.toCardId) {
           set.status = 400;
           return { error: "Source and destination cards must be different" };
         }
 
         const fromCard = await db.queryOne<{ id: string; name: string }>(
-          "SELECT id, name FROM cards WHERE id = $1",
-          [body.fromCardId]
+          "SELECT id, name FROM cards WHERE id = $1 AND budget_id = $2",
+          [body.fromCardId, budgetId]
         );
         if (!fromCard) {
           set.status = 404;
@@ -2107,8 +2056,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
 
         const toCard = await db.queryOne<{ id: string; name: string }>(
-          "SELECT id, name FROM cards WHERE id = $1",
-          [body.toCardId]
+          "SELECT id, name FROM cards WHERE id = $1 AND budget_id = $2",
+          [body.toCardId, budgetId]
         );
         if (!toCard) {
           set.status = 404;
@@ -2124,11 +2073,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO card_transfers (
-            id, from_card_id, to_card_id, from_card_name, to_card_name,
+            id, budget_id, from_card_id, to_card_id, from_card_name, to_card_name,
             date, amount_ron, fee_ron, description, notes, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
           [
             id,
+            budgetId,
             fromCard.id,
             toCard.id,
             fromCard.name,
@@ -2143,9 +2093,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
 
         return {
-          transfer: await getTransferById(id),
-          fromCard: await getCardById(fromCard.id),
-          toCard: await getCardById(toCard.id),
+          transfer: await getTransferById(id, budgetId),
+          fromCard: await getCardById(fromCard.id, budgetId),
+          toCard: await getCardById(toCard.id, budgetId),
         };
       },
       {
@@ -2160,18 +2110,31 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/card-transfers/:id", async ({ params }) => {
-      await db.execute("DELETE FROM card_transfers WHERE id = $1", [params.id]);
+    .delete("/api/card-transfers/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const existing = await db.queryOne<{ id: string }>(
+        "SELECT id FROM card_transfers WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      if (!existing) {
+        set.status = 404;
+        return { error: "Transfer not found" };
+      }
+      await db.execute("DELETE FROM card_transfers WHERE id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
       return { deleted: true };
     })
 
     // ---------------- Cash Wallet & Currency Exchanges ----------------
-    .get("/api/wallet", async () => {
-      return getWalletSummary(db);
+    .get("/api/wallet", async ({ auth }) => {
+      return getWalletSummary(db, auth!.activeBudget.id);
     })
     .put(
       "/api/wallet/balances/:currency",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const currency = params.currency.trim().toUpperCase();
         if (!currency || currency.length > 10) {
           set.status = 400;
@@ -2182,16 +2145,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const notes = (body.notes ?? "").trim();
 
         await db.execute(
-          `INSERT INTO wallet_balances (currency, initial_balance, notes, updated_at)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (currency) DO UPDATE SET
+          `INSERT INTO wallet_balances (budget_id, currency, initial_balance, notes, updated_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (budget_id, currency) DO UPDATE SET
              initial_balance = excluded.initial_balance,
              notes = excluded.notes,
              updated_at = excluded.updated_at`,
-          [currency, initialBalance, notes, now]
+          [budgetId, currency, initialBalance, notes, now]
         );
 
-        return getWalletSummary(db);
+        return getWalletSummary(db, budgetId);
       },
       {
         body: t.Object({
@@ -2200,14 +2163,19 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/wallet/balances/:currency", async ({ params }) => {
+    .delete("/api/wallet/balances/:currency", async ({ auth, params }) => {
+      const budgetId = auth!.activeBudget.id;
       const currency = params.currency.trim().toUpperCase();
-      await db.execute("DELETE FROM wallet_balances WHERE currency = $1", [currency]);
-      return getWalletSummary(db);
+      await db.execute("DELETE FROM wallet_balances WHERE budget_id = $1 AND currency = $2", [
+        budgetId,
+        currency,
+      ]);
+      return getWalletSummary(db, budgetId);
     })
-    .get("/api/exchanges", async ({ query }) => {
-      const clauses: string[] = [];
-      const params: string[] = [];
+    .get("/api/exchanges", async ({ auth, query }) => {
+      const budgetId = auth!.activeBudget.id;
+      const clauses: string[] = ["ce.budget_id = $1"];
+      const params: string[] = [budgetId];
       if (query.currency) {
         const cur = query.currency.trim().toUpperCase();
         params.push(cur);
@@ -2227,7 +2195,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const p2 = `$${params.length}`;
         clauses.push(`(ce.from_card_id = ${p1} OR ce.to_card_id = ${p2})`);
       }
-      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      const where = `WHERE ${clauses.join(" AND ")}`;
       return db.queryAll(
         `SELECT ce.*,
                 COALESCE(fc.name, ce.from_card_name) as from_card_name,
@@ -2246,7 +2214,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
     })
     .post(
       "/api/exchanges",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         let fromCardId: string | null = null;
         let fromCardName = "";
         let fromCurrency = (body.fromCurrency ?? "RON").trim().toUpperCase() || "RON";
@@ -2258,8 +2227,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             return { error: "Source card is required" };
           }
           const card = await db.queryOne<{ id: string; name: string; currency: string }>(
-            "SELECT id, name, currency FROM cards WHERE id = $1",
-            [fromCardId]
+            "SELECT id, name, currency FROM cards WHERE id = $1 AND budget_id = $2",
+            [fromCardId, budgetId]
           );
           if (!card) {
             set.status = 404;
@@ -2282,8 +2251,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             return { error: "Destination card is required" };
           }
           const card = await db.queryOne<{ id: string; name: string; currency: string }>(
-            "SELECT id, name, currency FROM cards WHERE id = $1",
-            [toCardId]
+            "SELECT id, name, currency FROM cards WHERE id = $1 AND budget_id = $2",
+            [toCardId, budgetId]
           );
           if (!card) {
             set.status = 404;
@@ -2347,13 +2316,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO currency_exchanges (
-            id, date, from_source_type, from_card_id, from_card_name, from_currency,
+            id, budget_id, date, from_source_type, from_card_id, from_card_name, from_currency,
             from_amount, from_amount_ron, to_source_type, to_card_id, to_card_name,
             to_currency, to_amount, to_amount_ron, exchange_rate, fee_ron,
             description, notes, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
           [
             id,
+            budgetId,
             date,
             body.fromSourceType,
             fromCardId,
@@ -2386,13 +2356,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
            FROM currency_exchanges ce
            LEFT JOIN cards fc ON fc.id = ce.from_card_id
            LEFT JOIN cards tc ON tc.id = ce.to_card_id
-           WHERE ce.id = $1`,
-          [id]
+           WHERE ce.id = $1 AND ce.budget_id = $2`,
+          [id, budgetId]
         );
 
         return {
           exchange,
-          wallet: await getWalletSummary(db),
+          wallet: await getWalletSummary(db, budgetId),
         };
       },
       {
@@ -2412,13 +2382,26 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/exchanges/:id", async ({ params }) => {
-      await db.execute("DELETE FROM currency_exchanges WHERE id = $1", [params.id]);
+    .delete("/api/exchanges/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const existing = await db.queryOne<{ id: string }>(
+        "SELECT id FROM currency_exchanges WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      if (!existing) {
+        set.status = 404;
+        return { error: "Exchange not found" };
+      }
+      await db.execute("DELETE FROM currency_exchanges WHERE id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
       return { deleted: true };
     })
     .post(
       "/api/wallet-assistant",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const message = body.message.trim();
         if (!message) {
           set.status = 400;
@@ -2433,15 +2416,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const [cards, wallet, recentTransfers, recentExchanges, fxRates] = await Promise.all([
           db.queryAll<WalletAssistantCardRecord>(
             `${CARDS_ENRICHED_SELECT}
+             WHERE c.budget_id = $1
              ORDER BY CASE c.card_type
                WHEN 'debit' THEN 1
                WHEN 'credit' THEN 2
                WHEN 'meal_ticket' THEN 3
                WHEN 'vacation' THEN 4
                ELSE 5
-             END, c.name ASC`
+             END, c.name ASC`,
+            [budgetId]
           ),
-          getWalletSummary(db, fxLookup),
+          getWalletSummary(db, budgetId, fxLookup),
           db.queryAll<WalletAssistantTransferRecord>(
             `SELECT ct.id, ct.date, ct.from_card_id, ct.to_card_id,
                     COALESCE(fc.name, ct.from_card_name) as from_card_name,
@@ -2450,8 +2435,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
              FROM card_transfers ct
              LEFT JOIN cards fc ON fc.id = ct.from_card_id
              LEFT JOIN cards tc ON tc.id = ct.to_card_id
+             WHERE ct.budget_id = $1
              ORDER BY ct.date DESC, ct.created_at DESC, ct.id DESC
-             LIMIT 20`
+             LIMIT 20`,
+            [budgetId]
           ),
           db.queryAll<WalletAssistantExchangeRecord>(
             `SELECT ce.id, ce.date, ce.from_source_type, ce.from_card_id,
@@ -2464,8 +2451,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
              FROM currency_exchanges ce
              LEFT JOIN cards fc ON fc.id = ce.from_card_id
              LEFT JOIN cards tc ON tc.id = ce.to_card_id
+             WHERE ce.budget_id = $1
              ORDER BY ce.date DESC, ce.created_at DESC, ce.id DESC
-             LIMIT 20`
+             LIMIT 20`,
+            [budgetId]
           ),
           db.queryAll<WalletAssistantFxRateRecord>(
             "SELECT currency, rate_to_ron, rate_date, source FROM fx_rates ORDER BY currency ASC"
@@ -2507,7 +2496,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
     // ---------------- Loans & Amortization ----------------
     .post(
       "/api/loans-assistant",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const message = body.message.trim();
         if (!message) {
           set.status = 400;
@@ -2532,7 +2522,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           cards,
           fxRates,
         ] = await Promise.all([
-          listLoansEnriched(),
+          listLoansEnriched(budgetId),
           db.queryAll<LoansAssistantInstallmentRecord>(
             `SELECT li.id, li.loan_id, li.installment_number, li.scheduled_due_date,
                     li.delayed_due_date, li.effective_due_date, li.principal_amount,
@@ -2540,32 +2530,43 @@ export function createApp(db: DbClient, options?: AppOptions) {
                     li.apr_applied, li.status, li.paid_date, li.transaction_id,
                     tx.card_id as transaction_card_id, li.notes
              FROM loan_installments li
+             JOIN loans l ON l.id = li.loan_id
              LEFT JOIN transactions tx ON tx.id = li.transaction_id
-             ORDER BY li.installment_number ASC`
+             WHERE l.budget_id = $1
+             ORDER BY li.installment_number ASC`,
+            [budgetId]
           ),
           db.queryAll<LoansAssistantRateChangeRecord>(
-            `SELECT id, loan_id, effective_from_installment, effective_date,
-                    previous_apr, new_apr, notes, created_at
-             FROM loan_rate_changes
-             ORDER BY effective_from_installment ASC, created_at ASC`
+            `SELECT lrc.id, lrc.loan_id, lrc.effective_from_installment, lrc.effective_date,
+                    lrc.previous_apr, lrc.new_apr, lrc.notes, lrc.created_at
+             FROM loan_rate_changes lrc
+             JOIN loans l ON l.id = lrc.loan_id
+             WHERE l.budget_id = $1
+             ORDER BY lrc.effective_from_installment ASC, lrc.created_at ASC`,
+            [budgetId]
           ),
           db.queryAll<LoansAssistantPrepaymentRecord>(
             `SELECT lp.id, lp.loan_id, lp.payment_date, lp.amount, lp.fee_amount,
                     lp.strategy, lp.months_saved, lp.interest_saved, lp.card_id,
                     c.name as card_name, lp.transaction_id, lp.notes, lp.created_at
              FROM loan_prepayments lp
+             JOIN loans l ON l.id = lp.loan_id
              LEFT JOIN cards c ON c.id = lp.card_id
-             ORDER BY lp.payment_date DESC, lp.created_at DESC`
+             WHERE l.budget_id = $1
+             ORDER BY lp.payment_date DESC, lp.created_at DESC`,
+            [budgetId]
           ),
           db.queryAll<WalletAssistantCardRecord>(
             `${CARDS_ENRICHED_SELECT}
+             WHERE c.budget_id = $1
              ORDER BY CASE c.card_type
                WHEN 'debit' THEN 1
                WHEN 'credit' THEN 2
                WHEN 'meal_ticket' THEN 3
                WHEN 'vacation' THEN 4
                ELSE 5
-             END, c.name ASC`
+             END, c.name ASC`,
+            [budgetId]
           ),
           db.queryAll<WalletAssistantFxRateRecord>(
             "SELECT currency, rate_to_ron, rate_date, source FROM fx_rates ORDER BY currency ASC"
@@ -2635,12 +2636,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .get("/api/loans", async () => {
-      return listLoansEnriched();
+    .get("/api/loans", async ({ auth }) => {
+      return listLoansEnriched(auth!.activeBudget.id);
     })
     .post(
       "/api/loans/parse-schedule",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
         const text = typeof body.text === "string" ? body.text.trim() : "";
 
         type IncomingFileLike = {
@@ -2713,6 +2714,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
 
         const result = await parseLoanScheduleWithAi(db, {
+          budgetId: auth!.activeBudget.id,
+          userId: auth!.user.id,
           text: text || undefined,
           files: uploadedFiles.length > 0 ? uploadedFiles : undefined,
           expectedInstallments,
@@ -2738,15 +2741,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .get("/api/loans/ai-memory", async () => {
-      return getLoanAiMemorySummary(db);
+    .get("/api/loans/ai-memory", async ({ auth }) => {
+      return getLoanAiMemorySummary(db, auth!.activeBudget.id);
     })
-    .delete("/api/loans/ai-memory", async () => {
-      await clearLoanAiMemory(db);
+    .delete("/api/loans/ai-memory", async ({ auth }) => {
+      await clearLoanAiMemory(db, auth!.activeBudget.id);
       return { ok: true };
     })
-    .get("/api/loans/:id", async ({ params, set }) => {
-      const detail = await getLoanDetail(params.id);
+    .get("/api/loans/:id", async ({ auth, params, set }) => {
+      const detail = await getLoanDetail(params.id, auth!.activeBudget.id);
       if (!detail) {
         set.status = 404;
         return { error: "Loan not found" };
@@ -2755,22 +2758,23 @@ export function createApp(db: DbClient, options?: AppOptions) {
     })
     .post(
       "/api/loans",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const name = body.name.trim();
         if (!name) {
           set.status = 400;
           return { error: "Loan name is required" };
         }
         const defaultCardId = normalizeCardId(body.defaultCardId);
-        if (defaultCardId && !(await cardExists(defaultCardId))) {
+        if (defaultCardId && !(await cardExists(defaultCardId, budgetId))) {
           set.status = 400;
           return { error: "Default card not found" };
         }
-        const defaultCategoryId = await resolveLoanCategoryId(body.defaultCategoryId);
-        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId))) {
+        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId, budgetId))) {
           set.status = 400;
           return { error: "Default category not found" };
         }
+        const defaultCategoryId = await resolveLoanCategoryId(budgetId, body.defaultCategoryId);
 
         const scheduleMode: LoanScheduleMode = body.scheduleMode ?? "generated";
         const currency = (body.currency ?? "RON").trim().toUpperCase() || "RON";
@@ -2843,12 +2847,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO loans (
-            id, name, lender, loan_type, schedule_mode, principal, currency,
+            id, budget_id, name, lender, loan_type, schedule_mode, principal, currency,
             annual_interest_rate, term_months, start_date, due_day, track_payments_from,
             default_card_id, default_category_id, color, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
           [
             loanId,
+            budgetId,
             name,
             (body.lender ?? "").trim(),
             loanType,
@@ -2872,6 +2877,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         await insertLoanInstallments(loanId, installments, now);
         if (body.aiPrefillFeedback) {
           await recordLoanAiFeedback(db, {
+            budgetId,
             prefill: body.aiPrefillFeedback,
             saved: {
               name,
@@ -2886,7 +2892,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             },
           });
         }
-        return getLoanDetail(loanId);
+        return getLoanDetail(loanId, budgetId);
       },
       {
         body: t.Object({
@@ -2960,8 +2966,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .patch(
       "/api/loans/:id",
-      async ({ params, body, set }) => {
-        const existing = await db.queryOne<LoanRow>("SELECT * FROM loans WHERE id = $1", [params.id]);
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const existing = await db.queryOne<LoanRow>(
+          "SELECT * FROM loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
         if (!existing) {
           set.status = 404;
           return { error: "Loan not found" };
@@ -2975,7 +2985,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           body.defaultCardId !== undefined
             ? normalizeCardId(body.defaultCardId)
             : existing.default_card_id;
-        if (nextCardId && !(await cardExists(nextCardId))) {
+        if (nextCardId && !(await cardExists(nextCardId, budgetId))) {
           set.status = 400;
           return { error: "Default card not found" };
         }
@@ -2983,7 +2993,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           body.defaultCategoryId !== undefined
             ? body.defaultCategoryId
             : existing.default_category_id;
-        if (nextCategoryId && !(await categoryExists(nextCategoryId))) {
+        if (nextCategoryId && !(await categoryExists(nextCategoryId, budgetId))) {
           set.status = 400;
           return { error: "Default category not found" };
         }
@@ -3070,10 +3080,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
           );
           for (const row of preCutoffInsts) {
             await db.execute(
-              "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
-              [row.transaction_id]
+              "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+              [row.transaction_id, budgetId]
             );
-            await db.execute("DELETE FROM transactions WHERE id = $1", [row.transaction_id]);
+            await db.execute("DELETE FROM transactions WHERE id = $1 AND budget_id = $2", [
+              row.transaction_id,
+              budgetId,
+            ]);
             await db.execute(
               "UPDATE loan_installments SET transaction_id = NULL, updated_at = $1 WHERE id = $2",
               [now, row.id]
@@ -3090,10 +3103,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
           );
           for (const row of preCutoffPrepays) {
             await db.execute(
-              "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
-              [row.transaction_id]
+              "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+              [row.transaction_id, budgetId]
             );
-            await db.execute("DELETE FROM transactions WHERE id = $1", [row.transaction_id]);
+            await db.execute("DELETE FROM transactions WHERE id = $1 AND budget_id = $2", [
+              row.transaction_id,
+              budgetId,
+            ]);
             await db.execute(
               "UPDATE loan_prepayments SET card_id = NULL, transaction_id = NULL WHERE id = $1",
               [row.id]
@@ -3106,7 +3122,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             name = $1, lender = $2, loan_type = $3, due_day = $4, track_payments_from = $5,
             default_card_id = $6, default_category_id = $7, color = $8, notes = $9,
             term_months = $10, updated_at = $11
-           WHERE id = $12`,
+           WHERE id = $12 AND budget_id = $13`,
           [
             body.name?.trim() ?? existing.name,
             body.lender !== undefined ? body.lender.trim() : existing.lender,
@@ -3120,10 +3136,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
             nextTermMonths,
             now,
             params.id,
+            budgetId,
           ]
         );
 
-        return getLoanDetail(params.id);
+        return getLoanDetail(params.id, budgetId);
       },
       {
         body: t.Object({
@@ -3165,18 +3182,31 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/loans/:id", async ({ params }) => {
-      await db.execute(
-        "UPDATE transactions SET loan_id = NULL, loan_installment_id = NULL, loan_prepayment_id = NULL WHERE loan_id = $1",
-        [params.id]
+    .delete("/api/loans/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const existing = await db.queryOne<{ id: string }>(
+        "SELECT id FROM loans WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
       );
-      await db.execute("DELETE FROM loans WHERE id = $1", [params.id]);
+      if (!existing) {
+        set.status = 404;
+        return { error: "Loan not found" };
+      }
+      await db.execute(
+        "UPDATE transactions SET loan_id = NULL, loan_installment_id = NULL, loan_prepayment_id = NULL WHERE loan_id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      await db.execute("DELETE FROM loans WHERE id = $1 AND budget_id = $2", [params.id, budgetId]);
       return { deleted: true };
     })
     .post(
       "/api/loans/:id/rate-change",
-      async ({ params, body, set }) => {
-        const loan = await db.queryOne<LoanRow>("SELECT * FROM loans WHERE id = $1", [params.id]);
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const loan = await db.queryOne<LoanRow>(
+          "SELECT * FROM loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
         if (!loan) {
           set.status = 404;
           return { error: "Loan not found" };
@@ -3259,11 +3289,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
 
         await db.execute(
-          "UPDATE loans SET annual_interest_rate = $1, updated_at = $2 WHERE id = $3",
-          [round2(body.newApr), now, loan.id]
+          "UPDATE loans SET annual_interest_rate = $1, updated_at = $2 WHERE id = $3 AND budget_id = $4",
+          [round2(body.newApr), now, loan.id, budgetId]
         );
 
-        return getLoanDetail(loan.id);
+        return getLoanDetail(loan.id, budgetId);
       },
       {
         body: t.Object({
@@ -3276,8 +3306,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .post(
       "/api/loans/:id/prepay",
-      async ({ params, body, set }) => {
-        const loan = await db.queryOne<LoanRow>("SELECT * FROM loans WHERE id = $1", [params.id]);
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const loan = await db.queryOne<LoanRow>(
+          "SELECT * FROM loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
         if (!loan) {
           set.status = 404;
           return { error: "Loan not found" };
@@ -3321,14 +3355,18 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const cardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : loan.default_card_id;
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
+          set.status = 400;
+          return { error: "Category not found" };
         }
         const categoryId =
           body.categoryId !== undefined
             ? body.categoryId
-            : await resolveLoanCategoryId(loan.default_category_id);
+            : await resolveLoanCategoryId(budgetId, loan.default_category_id);
 
         const now = new Date().toISOString();
         const paymentDate = body.paymentDate || now.slice(0, 10);
@@ -3376,15 +3414,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
           await db.execute(
             `INSERT INTO transactions (
-              id, type, date, description, merchant, category_id, card_id,
+              id, budget_id, created_by_user_id, type, date, description, merchant, category_id, card_id,
               original_amount, original_currency, amount_ron, exchange_rate,
               exchange_rate_source, exchange_rate_date,
               commission_ron, total_ron, source, reconciliation_status,
               receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
               notes, created_at, updated_at
-            ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'manual', 'unmatched', NULL, NULL, $15, NULL, $16, $17, $18, $19)`,
+            ) VALUES ($1, $2, $3, 'expense', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'manual', 'unmatched', NULL, NULL, $17, NULL, $18, $19, $20, $21)`,
             [
               txId,
+              budgetId,
+              auth!.user.id,
               paymentDate,
               description,
               loan.lender,
@@ -3429,19 +3469,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
 
         await db.execute(
-          "UPDATE loans SET term_months = $1, updated_at = $2 WHERE id = $3",
+          "UPDATE loans SET term_months = $1, updated_at = $2 WHERE id = $3 AND budget_id = $4",
           [
             result.paidInstallments.length + result.updatedUnpaidInstallments.length,
             now,
             loan.id,
+            budgetId,
           ]
         );
 
-        const detail = await getLoanDetail(loan.id);
+        const detail = await getLoanDetail(loan.id, budgetId);
         return {
           ...detail,
           prepayment: await db.queryOne("SELECT * FROM loan_prepayments WHERE id = $1", [prepayId]),
-          transaction: txId ? await getTransactionById(txId) : null,
+          transaction: txId ? await getTransactionById(txId, budgetId) : null,
         };
       },
       {
@@ -3459,7 +3500,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .post(
       "/api/loans/:id/installments/:installmentId/delay",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const loan = await db.queryOne<{ id: string }>(
+          "SELECT id FROM loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        if (!loan) {
+          set.status = 404;
+          return { error: "Loan not found" };
+        }
         const inst = await db.queryOne<LoanInstallmentRow>(
           "SELECT * FROM loan_installments WHERE id = $1 AND loan_id = $2",
           [params.installmentId, params.id]
@@ -3492,7 +3542,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           [delayedDueDate, effectiveDueDate, nextStatus, nextNotes, now, inst.id]
         );
 
-        return getLoanDetail(params.id);
+        return getLoanDetail(params.id, budgetId);
       },
       {
         body: t.Object({
@@ -3503,8 +3553,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .post(
       "/api/loans/:id/installments/:installmentId/pay",
-      async ({ params, body, set }) => {
-        const loan = await db.queryOne<LoanRow>("SELECT * FROM loans WHERE id = $1", [params.id]);
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const loan = await db.queryOne<LoanRow>(
+          "SELECT * FROM loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
         if (!loan) {
           set.status = 404;
           return { error: "Loan not found" };
@@ -3524,14 +3578,18 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const cardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : loan.default_card_id;
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
+          set.status = 400;
+          return { error: "Category not found" };
         }
         const categoryId =
           body.categoryId !== undefined
             ? body.categoryId
-            : await resolveLoanCategoryId(loan.default_category_id);
+            : await resolveLoanCategoryId(budgetId, loan.default_category_id);
 
         const now = new Date().toISOString();
         const paidDate = body.paidDate?.trim() || inst.effective_due_date;
@@ -3548,7 +3606,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             [paidDate, nextNotes, now, inst.id]
           );
           return {
-            ...(await getLoanDetail(loan.id)),
+            ...(await getLoanDetail(loan.id, budgetId)),
             transaction: null,
           };
         }
@@ -3571,15 +3629,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO transactions (
-            id, type, date, description, merchant, category_id, card_id,
+            id, budget_id, created_by_user_id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
             exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
             notes, created_at, updated_at
-          ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'manual', 'unmatched', NULL, NULL, $15, $16, NULL, $17, $18, $19)`,
+          ) VALUES ($1, $2, $3, 'expense', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'manual', 'unmatched', NULL, NULL, $17, $18, NULL, $19, $20, $21)`,
           [
             txId,
+            budgetId,
+            auth!.user.id,
             paidDate,
             `${loan.name} — Installment #${inst.installment_number}`,
             loan.lender,
@@ -3609,8 +3669,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
 
         return {
-          ...(await getLoanDetail(loan.id)),
-          transaction: await getTransactionById(txId),
+          ...(await getLoanDetail(loan.id, budgetId)),
+          transaction: await getTransactionById(txId, budgetId),
         };
       },
       {
@@ -3625,7 +3685,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .post("/api/loans/:id/installments/:installmentId/unpay", async ({ params, set }) => {
+    .post("/api/loans/:id/installments/:installmentId/unpay", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const loan = await db.queryOne<{ id: string }>(
+        "SELECT id FROM loans WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      if (!loan) {
+        set.status = 404;
+        return { error: "Loan not found" };
+      }
       const inst = await db.queryOne<LoanInstallmentRow>(
         "SELECT * FROM loan_installments WHERE id = $1 AND loan_id = $2",
         [params.installmentId, params.id]
@@ -3641,10 +3710,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
       if (inst.transaction_id) {
         await db.execute(
-          "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
-          [inst.transaction_id]
+          "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+          [inst.transaction_id, budgetId]
         );
-        await db.execute("DELETE FROM transactions WHERE id = $1", [inst.transaction_id]);
+        await db.execute("DELETE FROM transactions WHERE id = $1 AND budget_id = $2", [
+          inst.transaction_id,
+          budgetId,
+        ]);
       }
 
       const now = new Date().toISOString();
@@ -3656,20 +3728,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
         [revertedStatus, now, inst.id]
       );
 
-      return getLoanDetail(params.id);
+      return getLoanDetail(params.id, budgetId);
     })
 
     // ---------------- Recurring Expenses & Income ----------------
-    .get("/api/recurring-expenses", async ({ query }) => {
+    .get("/api/recurring-expenses", async ({ auth, query }) => {
       const currentMonth = new Date().toISOString().slice(0, 7);
       const targetMonth =
         query.month && parseYearMonth(query.month) ? query.month : currentMonth;
       const flowTypeFilter: RecurringFlowType | undefined =
         query.type === "income" || query.type === "expense" ? query.type : undefined;
-      return listRecurringEnriched(targetMonth, flowTypeFilter);
+      return listRecurringEnriched(auth!.activeBudget.id, targetMonth, flowTypeFilter);
     })
-    .get("/api/recurring-expenses/:id", async ({ params, query, set }) => {
-      const detail = await getRecurringDetail(params.id, query.month);
+    .get("/api/recurring-expenses/:id", async ({ auth, params, query, set }) => {
+      const detail = await getRecurringDetail(params.id, auth!.activeBudget.id, query.month);
       if (!detail) {
         set.status = 404;
         return { error: "Recurring rule not found" };
@@ -3678,18 +3750,19 @@ export function createApp(db: DbClient, options?: AppOptions) {
     })
     .post(
       "/api/recurring-expenses",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const name = body.name.trim();
         if (!name) {
           set.status = 400;
           return { error: "Recurring rule name is required" };
         }
         const defaultCardId = normalizeCardId(body.defaultCardId);
-        if (defaultCardId && !(await cardExists(defaultCardId))) {
+        if (defaultCardId && !(await cardExists(defaultCardId, budgetId))) {
           set.status = 400;
           return { error: "Default card not found" };
         }
-        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId))) {
+        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId, budgetId))) {
           set.status = 400;
           return { error: "Default category not found" };
         }
@@ -3701,6 +3774,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           body.defaultCategoryId === null
             ? null
             : await resolveRecurringCategoryId(
+                budgetId,
                 flowType,
                 expenseType,
                 incomeType,
@@ -3723,12 +3797,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO recurring_expenses (
-            id, type, name, merchant, expense_type, income_type, is_variable, amount, currency,
+            id, budget_id, type, name, merchant, expense_type, income_type, is_variable, amount, currency,
             frequency, billing_day, start_date, end_date, is_active,
             default_category_id, default_card_id, color, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
           [
             id,
+            budgetId,
             flowType,
             name,
             (body.merchant ?? "").trim(),
@@ -3751,7 +3826,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           ]
         );
 
-        return getRecurringDetail(id);
+        return getRecurringDetail(id, budgetId);
       },
       {
         body: t.Object({
@@ -3800,10 +3875,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .patch(
       "/api/recurring-expenses/:id",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const existing = await db.queryOne<RecurringExpenseRow>(
-          "SELECT * FROM recurring_expenses WHERE id = $1",
-          [params.id]
+          "SELECT * FROM recurring_expenses WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
         );
         if (!existing) {
           set.status = 404;
@@ -3817,11 +3893,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
           body.defaultCardId !== undefined
             ? normalizeCardId(body.defaultCardId)
             : existing.default_card_id;
-        if (nextCardId && !(await cardExists(nextCardId))) {
+        if (nextCardId && !(await cardExists(nextCardId, budgetId))) {
           set.status = 400;
           return { error: "Default card not found" };
         }
-        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId))) {
+        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId, budgetId))) {
           set.status = 400;
           return { error: "Default category not found" };
         }
@@ -3872,11 +3948,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
           existing.default_category_id
         ) {
           const existingCat = await db.queryOne<{ type: "income" | "expense" }>(
-            "SELECT type FROM categories WHERE id = $1",
-            [existing.default_category_id]
+            "SELECT type FROM categories WHERE id = $1 AND budget_id = $2",
+            [existing.default_category_id, budgetId]
           );
           if (existingCat && existingCat.type !== nextType) {
             nextCategoryId = await resolveRecurringCategoryId(
+              budgetId,
               nextType,
               nextExpenseType,
               nextIncomeType
@@ -3900,7 +3977,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             amount = $7, currency = $8, frequency = $9, billing_day = $10,
             start_date = $11, end_date = $12, is_active = $13,
             default_category_id = $14, default_card_id = $15, color = $16, notes = $17, updated_at = $18
-           WHERE id = $19`,
+           WHERE id = $19 AND budget_id = $20`,
           [
             nextType,
             nextName,
@@ -3921,6 +3998,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             nextNotes,
             now,
             params.id,
+            budgetId,
           ]
         );
 
@@ -3932,7 +4010,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           );
         }
 
-        return getRecurringDetail(params.id);
+        return getRecurringDetail(params.id, budgetId);
       },
       {
         body: t.Object({
@@ -3979,16 +4057,29 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/recurring-expenses/:id", async ({ params }) => {
-      await db.execute("DELETE FROM recurring_expenses WHERE id = $1", [params.id]);
+    .delete("/api/recurring-expenses/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const existing = await db.queryOne<{ id: string }>(
+        "SELECT id FROM recurring_expenses WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      if (!existing) {
+        set.status = 404;
+        return { error: "Recurring rule not found" };
+      }
+      await db.execute("DELETE FROM recurring_expenses WHERE id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
       return { deleted: true };
     })
     .post(
       "/api/recurring-expenses/:id/occurrences/:occurrenceId/confirm",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const rule = await db.queryOne<RecurringExpenseRow>(
-          "SELECT * FROM recurring_expenses WHERE id = $1",
-          [params.id]
+          "SELECT * FROM recurring_expenses WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
         );
         if (!rule) {
           set.status = 404;
@@ -4016,11 +4107,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const cardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : rule.default_card_id;
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
         }
-        if (body.categoryId && !(await categoryExists(body.categoryId))) {
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
           set.status = 400;
           return { error: "Category not found" };
         }
@@ -4028,6 +4119,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           body.categoryId !== undefined
             ? body.categoryId
             : await resolveRecurringCategoryId(
+                budgetId,
                 flowType,
                 rule.expense_type,
                 rule.income_type ?? "salary",
@@ -4060,7 +4152,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           );
 
           return {
-            ...(await getRecurringDetail(rule.id)),
+            ...(await getRecurringDetail(rule.id, budgetId)),
             transaction: null,
           };
         }
@@ -4080,15 +4172,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO transactions (
-            id, type, date, description, merchant, category_id, card_id,
+            id, budget_id, created_by_user_id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
             exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, recurring_expense_id, recurring_occurrence_id,
             notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'manual', 'unmatched', NULL, NULL, $16, $17, $18, $19, $20)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'manual', 'unmatched', NULL, NULL, $18, $19, $20, $21, $22)`,
           [
             txId,
+            budgetId,
+            auth!.user.id,
             flowType,
             settledDate,
             rule.name,
@@ -4139,8 +4233,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
 
         return {
-          ...(await getRecurringDetail(rule.id)),
-          transaction: await getTransactionById(txId),
+          ...(await getRecurringDetail(rule.id, budgetId)),
+          transaction: await getTransactionById(txId, budgetId),
         };
       },
       {
@@ -4160,10 +4254,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .patch(
       "/api/recurring-expenses/:id/occurrences/:occurrenceId/bill",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const rule = await db.queryOne<RecurringExpenseRow>(
-          "SELECT * FROM recurring_expenses WHERE id = $1",
-          [params.id]
+          "SELECT * FROM recurring_expenses WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
         );
         if (!rule) {
           set.status = 404;
@@ -4184,11 +4279,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const cardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : occ.billed_card_id;
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
         }
-        if (body.categoryId && !(await categoryExists(body.categoryId))) {
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
           set.status = 400;
           return { error: "Category not found" };
         }
@@ -4219,7 +4314,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           [originalAmount, billedDate, cardId, categoryId, commissionRon, notes, now, occ.id]
         );
 
-        return getRecurringDetail(rule.id);
+        return getRecurringDetail(rule.id, budgetId);
       },
       {
         body: t.Object({
@@ -4234,10 +4329,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .post(
       "/api/recurring-expenses/:id/occurrences/:occurrenceId/settle",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const rule = await db.queryOne<RecurringExpenseRow>(
-          "SELECT * FROM recurring_expenses WHERE id = $1",
-          [params.id]
+          "SELECT * FROM recurring_expenses WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
         );
         if (!rule) {
           set.status = 404;
@@ -4263,11 +4359,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const flowType: RecurringFlowType = rule.type === "income" ? "income" : "expense";
         const cardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : occ.billed_card_id;
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
         }
-        if (body.categoryId && !(await categoryExists(body.categoryId))) {
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
           set.status = 400;
           return { error: "Category not found" };
         }
@@ -4276,6 +4372,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             ? body.categoryId
             : (occ.billed_category_id ??
               (await resolveRecurringCategoryId(
+                budgetId,
                 flowType,
                 rule.expense_type,
                 rule.income_type ?? "salary",
@@ -4310,15 +4407,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO transactions (
-            id, type, date, description, merchant, category_id, card_id,
+            id, budget_id, created_by_user_id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
             exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, recurring_expense_id, recurring_occurrence_id,
             notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'manual', 'unmatched', NULL, NULL, $16, $17, $18, $19, $20)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'manual', 'unmatched', NULL, NULL, $18, $19, $20, $21, $22)`,
           [
             txId,
+            budgetId,
+            auth!.user.id,
             flowType,
             settledDate,
             rule.name,
@@ -4366,8 +4465,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
 
         return {
-          ...(await getRecurringDetail(rule.id)),
-          transaction: await getTransactionById(txId),
+          ...(await getRecurringDetail(rule.id, budgetId)),
+          transaction: await getTransactionById(txId, budgetId),
         };
       },
       {
@@ -4385,10 +4484,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .post(
       "/api/recurring-expenses/:id/occurrences/:occurrenceId/unsettle",
-      async ({ params, set }) => {
+      async ({ auth, params, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const rule = await db.queryOne<RecurringExpenseRow>(
-          "SELECT * FROM recurring_expenses WHERE id = $1",
-          [params.id]
+          "SELECT * FROM recurring_expenses WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
         );
         if (!rule) {
           set.status = 404;
@@ -4418,15 +4518,18 @@ export function createApp(db: DbClient, options?: AppOptions) {
           commission_ron: number;
           notes: string;
         }>(
-          "SELECT original_amount, card_id, category_id, commission_ron, notes FROM transactions WHERE id = $1",
-          [occ.transaction_id]
+          "SELECT original_amount, card_id, category_id, commission_ron, notes FROM transactions WHERE id = $1 AND budget_id = $2",
+          [occ.transaction_id, budgetId]
         );
 
         await db.execute(
-          "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
-          [occ.transaction_id]
+          "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+          [occ.transaction_id, budgetId]
         );
-        await db.execute("DELETE FROM transactions WHERE id = $1", [occ.transaction_id]);
+        await db.execute("DELETE FROM transactions WHERE id = $1 AND budget_id = $2", [
+          occ.transaction_id,
+          budgetId,
+        ]);
 
         const now = new Date().toISOString();
         const billedAmount =
@@ -4457,12 +4560,21 @@ export function createApp(db: DbClient, options?: AppOptions) {
           [billedAmount, billedCardId, billedCategoryId, billedCommissionRon, notes, now, occ.id]
         );
 
-        return getRecurringDetail(params.id);
+        return getRecurringDetail(params.id, budgetId);
       }
     )
     .post(
       "/api/recurring-expenses/:id/occurrences/:occurrenceId/unconfirm",
-      async ({ params, set }) => {
+      async ({ auth, params, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const rule = await db.queryOne<{ id: string }>(
+          "SELECT id FROM recurring_expenses WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        if (!rule) {
+          set.status = 404;
+          return { error: "Recurring rule not found" };
+        }
         const occ = await db.queryOne<RecurringOccurrenceRow>(
           "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
           [params.occurrenceId, params.id]
@@ -4478,10 +4590,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         if (occ.transaction_id) {
           await db.execute(
-            "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
-            [occ.transaction_id]
+            "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+            [occ.transaction_id, budgetId]
           );
-          await db.execute("DELETE FROM transactions WHERE id = $1", [occ.transaction_id]);
+          await db.execute("DELETE FROM transactions WHERE id = $1 AND budget_id = $2", [
+            occ.transaction_id,
+            budgetId,
+          ]);
         }
 
         const now = new Date().toISOString();
@@ -4500,12 +4615,21 @@ export function createApp(db: DbClient, options?: AppOptions) {
           [now, occ.id]
         );
 
-        return getRecurringDetail(params.id);
+        return getRecurringDetail(params.id, budgetId);
       }
     )
     .post(
       "/api/recurring-expenses/:id/occurrences/:occurrenceId/skip",
-      async ({ params, set }) => {
+      async ({ auth, params, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const rule = await db.queryOne<{ id: string }>(
+          "SELECT id FROM recurring_expenses WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        if (!rule) {
+          set.status = 404;
+          return { error: "Recurring rule not found" };
+        }
         const occ = await db.queryOne<RecurringOccurrenceRow>(
           "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
           [params.occurrenceId, params.id]
@@ -4523,12 +4647,21 @@ export function createApp(db: DbClient, options?: AppOptions) {
           "UPDATE recurring_occurrences SET status = 'skipped', updated_at = $1 WHERE id = $2",
           [now, occ.id]
         );
-        return getRecurringDetail(params.id);
+        return getRecurringDetail(params.id, budgetId);
       }
     )
     .post(
       "/api/recurring-expenses/:id/occurrences/:occurrenceId/unskip",
-      async ({ params, set }) => {
+      async ({ auth, params, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const rule = await db.queryOne<{ id: string }>(
+          "SELECT id FROM recurring_expenses WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        if (!rule) {
+          set.status = 404;
+          return { error: "Recurring rule not found" };
+        }
         const occ = await db.queryOne<RecurringOccurrenceRow>(
           "SELECT * FROM recurring_occurrences WHERE id = $1 AND recurring_expense_id = $2",
           [params.occurrenceId, params.id]
@@ -4546,12 +4679,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
           "UPDATE recurring_occurrences SET status = 'simulated', updated_at = $1 WHERE id = $2",
           [now, occ.id]
         );
-        return getRecurringDetail(params.id);
+        return getRecurringDetail(params.id, budgetId);
       }
     )
 
     // ---------------- Transactions ----------------
-    .get("/api/transactions", async ({ query }) => {
+    .get("/api/transactions", async ({ auth, query }) => {
+      const budgetId = auth!.activeBudget.id;
       const includePlanned = query.includePlanned !== "false" && query.status !== "matched";
       const validMonth = query.month && parseYearMonth(query.month) ? query.month : null;
       const validFromMonth =
@@ -4564,10 +4698,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
         if (validFromMonth && validToMonth && validFromMonth > validToMonth) {
           targetMonth = validFromMonth;
         }
-        await ensureRecurringOccurrencesUpTo(targetMonth);
+        await ensureRecurringOccurrencesUpTo(budgetId, targetMonth);
       }
 
-      const { rows } = await loadDynamicTimeline(includePlanned);
+      const { rows } = await loadDynamicTimeline(budgetId, includePlanned);
 
       const filtered = rows.filter((t) => {
         if (query.month && !t.date.startsWith(query.month)) return false;
@@ -4617,15 +4751,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
     })
     .post(
       "/api/transactions",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         if (body.isUnsettled && body.type !== "expense") {
           set.status = 400;
           return { error: "Only expenses can be marked as unsettled" };
         }
         const cardId = normalizeCardId(body.cardId);
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
+          set.status = 400;
+          return { error: "Category not found" };
         }
 
         const id = newId("tx");
@@ -4647,14 +4786,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO transactions (
-            id, type, date, description, merchant, category_id, card_id,
+            id, budget_id, created_by_user_id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
             exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, is_unsettled, billed_date, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'unmatched', NULL, NULL, $17, $18, $19, $20, $21)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'unmatched', NULL, NULL, $19, $20, $21, $22, $23)`,
           [
             id,
+            budgetId,
+            auth!.user.id,
             body.type,
             body.date,
             body.description.trim(),
@@ -4678,7 +4819,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           ]
         );
 
-        return getTransactionById(id);
+        return getTransactionById(id, budgetId);
       },
       {
         body: t.Object({
@@ -4701,7 +4842,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .patch(
       "/api/transactions/:id",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const existing = await db.queryOne<{
           id: string;
           type: "income" | "expense";
@@ -4723,7 +4865,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           is_unsettled: number;
           billed_date: string | null;
           notes: string;
-        }>("SELECT * FROM transactions WHERE id = $1", [params.id]);
+        }>("SELECT * FROM transactions WHERE id = $1 AND budget_id = $2", [params.id, budgetId]);
 
         if (!existing) {
           set.status = 404;
@@ -4756,9 +4898,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const nextCardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : existing.card_id;
-        if (nextCardId && !(await cardExists(nextCardId))) {
+        if (nextCardId && !(await cardExists(nextCardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
+          set.status = 400;
+          return { error: "Category not found" };
         }
 
         const nextDate = body.date ?? existing.date;
@@ -4817,8 +4963,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         if (!wasUnsettled && nextIsUnsettled === 1) {
           await db.execute(
-            "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
-            [params.id]
+            "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+            [params.id, budgetId]
           );
           nextReconciliationStatus = "unmatched";
           nextBankEntryId = null;
@@ -4837,7 +4983,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             commission_ron = $13, total_ron = $14,
             reconciliation_status = $15, bank_entry_id = $16,
             is_unsettled = $17, billed_date = $18, notes = $19, updated_at = $20
-           WHERE id = $21`,
+           WHERE id = $21 AND budget_id = $22`,
           [
             nextType,
             nextDate,
@@ -4860,6 +5006,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             body.notes?.trim() ?? existing.notes,
             now,
             params.id,
+            budgetId,
           ]
         );
 
@@ -4890,7 +5037,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           );
         }
 
-        return getTransactionById(params.id);
+        return getTransactionById(params.id, budgetId);
       },
       {
         body: t.Object({
@@ -4910,7 +5057,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .post("/api/transactions/:id/unsettle", async ({ params, set }) => {
+    .post("/api/transactions/:id/unsettle", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
       const existing = await db.queryOne<{
         id: string;
         type: "income" | "expense";
@@ -4918,8 +5066,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         recurring_occurrence_id: string | null;
         is_unsettled: number;
       }>(
-        "SELECT id, type, date, recurring_occurrence_id, is_unsettled FROM transactions WHERE id = $1",
-        [params.id]
+        "SELECT id, type, date, recurring_occurrence_id, is_unsettled FROM transactions WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
       );
       if (!existing) {
         set.status = 404;
@@ -4939,8 +5087,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
       }
 
       await db.execute(
-        "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
-        [params.id]
+        "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+        [params.id, budgetId]
       );
 
       const now = new Date().toISOString();
@@ -4951,15 +5099,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
           reconciliation_status = 'unmatched',
           bank_entry_id = NULL,
           updated_at = $1
-         WHERE id = $2`,
-        [now, params.id]
+         WHERE id = $2 AND budget_id = $3`,
+        [now, params.id, budgetId]
       );
 
-      return getTransactionById(params.id);
+      return getTransactionById(params.id, budgetId);
     })
     .post(
       "/api/transactions/:id/settle",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const existing = await db.queryOne<{
           id: string;
           type: "income" | "expense";
@@ -4975,8 +5124,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `SELECT id, type, date, category_id, card_id, original_amount, original_currency,
                   commission_ron, is_unsettled, notes
            FROM transactions
-           WHERE id = $1`,
-          [params.id]
+           WHERE id = $1 AND budget_id = $2`,
+          [params.id, budgetId]
         );
         if (!existing) {
           set.status = 404;
@@ -4999,11 +5148,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const nextCardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : existing.card_id;
-        if (nextCardId && !(await cardExists(nextCardId))) {
+        if (nextCardId && !(await cardExists(nextCardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
         }
-        if (body.categoryId && !(await categoryExists(body.categoryId))) {
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
           set.status = 400;
           return { error: "Category not found" };
         }
@@ -5046,7 +5195,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             total_ron = $10,
             notes = $11,
             updated_at = $12
-           WHERE id = $13`,
+           WHERE id = $13 AND budget_id = $14`,
           [
             settledDate,
             nextCardId,
@@ -5061,10 +5210,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
             nextNotes,
             now,
             params.id,
+            budgetId,
           ]
         );
 
-        return getTransactionById(params.id);
+        return getTransactionById(params.id, budgetId);
       },
       {
         body: t.Object({
@@ -5079,15 +5229,21 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/transactions/:id", async ({ params }) => {
+    .delete("/api/transactions/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
       const tx = await db.queryOne<{
+        id: string;
         loan_installment_id: string | null;
         recurring_occurrence_id: string | null;
       }>(
-        "SELECT loan_installment_id, recurring_occurrence_id FROM transactions WHERE id = $1",
-        [params.id]
+        "SELECT id, loan_installment_id, recurring_occurrence_id FROM transactions WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
       );
-      if (tx?.loan_installment_id) {
+      if (!tx) {
+        set.status = 404;
+        return { error: "Transaction not found" };
+      }
+      if (tx.loan_installment_id) {
         const now = new Date().toISOString();
         await db.execute(
           `UPDATE loan_installments SET
@@ -5099,7 +5255,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           [now, tx.loan_installment_id]
         );
       }
-      if (tx?.recurring_occurrence_id) {
+      if (tx.recurring_occurrence_id) {
         const now = new Date().toISOString();
         await db.execute(
           `UPDATE recurring_occurrences SET
@@ -5117,10 +5273,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
       }
       await db.execute(
-        "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1",
-        [params.id]
+        "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+        [params.id, budgetId]
       );
-      await db.execute("DELETE FROM transactions WHERE id = $1", [params.id]);
+      await db.execute("DELETE FROM transactions WHERE id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
       return { deleted: true };
     })
 
@@ -5150,14 +5309,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .post(
       "/api/bank/import",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const cardId = normalizeCardId(body.cardId);
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
         }
         const rawBytes = new TextEncoder().encode(body.csvText);
         return processBankStatementImport({
+          budgetId,
           rawBytes,
           csvText: body.csvText,
           filename: body.filename || "statement.csv",
@@ -5181,14 +5342,15 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .post(
       "/api/bank/import-file",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const file = body.file;
         if (!file) {
           set.status = 400;
           return { error: "Missing bank statement file" };
         }
         const cardId = normalizeCardId(body.cardId);
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
         }
@@ -5207,6 +5369,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const csvText = new TextDecoder("utf-8").decode(rawBytes);
 
         return processBankStatementImport({
+          budgetId,
           rawBytes,
           csvText,
           filename: file.name || "statement.csv",
@@ -5227,18 +5390,22 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .get("/api/bank/imports", async () => {
+    .get("/api/bank/imports", async ({ auth }) => {
       const rows = await db.queryAll<Record<string, unknown>>(
-        `${BANK_IMPORTS_ENRICHED_SELECT} ORDER BY bi.imported_at DESC`
+        `${BANK_IMPORTS_ENRICHED_SELECT} WHERE bi.budget_id = $1 ORDER BY bi.imported_at DESC`,
+        [auth!.activeBudget.id]
       );
       return rows.map((row) => ({ ...row, has_file: Boolean(row.has_file) }));
     })
-    .get("/api/bank/imports/:id/download", async ({ params, set }) => {
+    .get("/api/bank/imports/:id/download", async ({ auth, params, set }) => {
       const row = await db.queryOne<{
         filename: string;
         stored_filename: string;
         mime_type: string;
-      }>("SELECT filename, stored_filename, mime_type FROM bank_imports WHERE id = $1", [params.id]);
+      }>(
+        "SELECT filename, stored_filename, mime_type FROM bank_imports WHERE id = $1 AND budget_id = $2",
+        [params.id, auth!.activeBudget.id]
+      );
       if (!row || !row.stored_filename) {
         set.status = 404;
         return { error: "Saved bank statement file not found" };
@@ -5260,31 +5427,34 @@ export function createApp(db: DbClient, options?: AppOptions) {
     })
     .patch(
       "/api/bank/imports/:id",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const existing = await db.queryOne<{
           id: string;
           bank_name: string;
           card_id: string | null;
-        }>("SELECT id, bank_name, card_id FROM bank_imports WHERE id = $1", [params.id]);
+        }>(
+          "SELECT id, bank_name, card_id FROM bank_imports WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
         if (!existing) {
           set.status = 404;
           return { error: "Bank statement import not found" };
         }
         const nextCardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : existing.card_id;
-        if (nextCardId && !(await cardExists(nextCardId))) {
+        if (nextCardId && !(await cardExists(nextCardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
         }
         const nextBankName =
           body.bankName !== undefined ? body.bankName.trim() || existing.bank_name : existing.bank_name;
 
-        await db.execute("UPDATE bank_imports SET card_id = $1, bank_name = $2 WHERE id = $3", [
-          nextCardId,
-          nextBankName,
-          params.id,
-        ]);
-        return getBankImportById(params.id);
+        await db.execute(
+          "UPDATE bank_imports SET card_id = $1, bank_name = $2 WHERE id = $3 AND budget_id = $4",
+          [nextCardId, nextBankName, params.id, budgetId]
+        );
+        return getBankImportById(params.id, budgetId);
       },
       {
         body: t.Object({
@@ -5293,10 +5463,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/bank/imports/:id", async ({ params, set }) => {
+    .delete("/api/bank/imports/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
       const existing = await db.queryOne<{ id: string; stored_filename: string }>(
-        "SELECT id, stored_filename FROM bank_imports WHERE id = $1",
-        [params.id]
+        "SELECT id, stored_filename FROM bank_imports WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
       );
       if (!existing) {
         set.status = 404;
@@ -5306,19 +5477,24 @@ export function createApp(db: DbClient, options?: AppOptions) {
       await db.execute(
         `UPDATE transactions
          SET reconciliation_status = 'unmatched', bank_entry_id = NULL
-         WHERE bank_entry_id IN (SELECT id FROM bank_entries WHERE import_id = $1)`,
-        [params.id]
+         WHERE budget_id = $1
+           AND bank_entry_id IN (SELECT id FROM bank_entries WHERE import_id = $2 AND budget_id = $1)`,
+        [budgetId, params.id]
       );
-      await db.execute("DELETE FROM bank_imports WHERE id = $1", [params.id]);
+      await db.execute("DELETE FROM bank_imports WHERE id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
 
       if (existing.stored_filename) {
         rmSync(join(statementsDir, basename(existing.stored_filename)), { force: true });
       }
       return { deleted: true };
     })
-    .get("/api/bank/entries", async ({ query }) => {
-      const clauses: string[] = [];
-      const params: string[] = [];
+    .get("/api/bank/entries", async ({ auth, query }) => {
+      const budgetId = auth!.activeBudget.id;
+      const clauses: string[] = ["be.budget_id = $1"];
+      const params: string[] = [budgetId];
       if (query.status && query.status !== "all") {
         params.push(query.status);
         clauses.push(`be.status = $${params.length}`);
@@ -5335,7 +5511,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         params.push(query.importId);
         clauses.push(`be.import_id = $${params.length}`);
       }
-      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      const where = `WHERE ${clauses.join(" AND ")}`;
       const entries = await db.queryAll<BankEntryRecord & { matched_tx_description?: string }>(
         `SELECT be.*,
                 bi.filename as import_filename,
@@ -5360,19 +5536,21 @@ export function createApp(db: DbClient, options?: AppOptions) {
       return Promise.all(
         entries.map(async (entry) => ({
           ...entry,
-          suggestions: entry.status === "unmatched" ? await findMatchSuggestions(db, entry) : [],
+          suggestions:
+            entry.status === "unmatched" ? await findMatchSuggestions(db, entry, budgetId) : [],
         }))
       );
     })
     .post(
       "/api/bank/entries/:id/match",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const entry = await db.queryOne<BankEntryRecord & { import_card_id: string | null }>(
           `SELECT be.*, bi.card_id as import_card_id
            FROM bank_entries be
            JOIN bank_imports bi ON bi.id = be.import_id
-           WHERE be.id = $1`,
-          [params.id]
+           WHERE be.id = $1 AND be.budget_id = $2`,
+          [params.id, budgetId]
         );
         if (!entry) {
           set.status = 404;
@@ -5388,7 +5566,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
           amount_ron: number;
           commission_ron: number;
           date: string;
-        }>("SELECT * FROM transactions WHERE id = $1", [body.transactionId]);
+        }>("SELECT * FROM transactions WHERE id = $1 AND budget_id = $2", [
+          body.transactionId,
+          budgetId,
+        ]);
 
         if (!tx) {
           set.status = 404;
@@ -5398,7 +5579,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         let nextCardId = tx.card_id;
         if (body.cardId !== undefined) {
           nextCardId = normalizeCardId(body.cardId);
-          if (nextCardId && !(await cardExists(nextCardId))) {
+          if (nextCardId && !(await cardExists(nextCardId, budgetId))) {
             set.status = 400;
             return { error: "Card not found" };
           }
@@ -5423,7 +5604,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             amount_ron = $1, exchange_rate = $2, exchange_rate_source = $3, exchange_rate_date = NULL,
             commission_ron = $4, total_ron = $5,
             date = $6, card_id = $7, reconciliation_status = 'matched', bank_entry_id = $8, updated_at = $9
-           WHERE id = $10`,
+           WHERE id = $10 AND budget_id = $11`,
           [
             amountRon,
             exchangeRate,
@@ -5435,18 +5616,22 @@ export function createApp(db: DbClient, options?: AppOptions) {
             entry.id,
             now,
             tx.id,
+            budgetId,
           ]
         );
 
         await db.execute(
-          "UPDATE bank_entries SET status = 'matched', matched_transaction_id = $1 WHERE id = $2",
-          [tx.id, entry.id]
+          "UPDATE bank_entries SET status = 'matched', matched_transaction_id = $1 WHERE id = $2 AND budget_id = $3",
+          [tx.id, entry.id, budgetId]
         );
 
         return {
           matched: true,
-          transaction: await getTransactionById(tx.id),
-          bankEntry: await db.queryOne("SELECT * FROM bank_entries WHERE id = $1", [entry.id]),
+          transaction: await getTransactionById(tx.id, budgetId),
+          bankEntry: await db.queryOne(
+            "SELECT * FROM bank_entries WHERE id = $1 AND budget_id = $2",
+            [entry.id, budgetId]
+          ),
         };
       },
       {
@@ -5461,13 +5646,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .post(
       "/api/bank/entries/:id/create-transaction",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const entry = await db.queryOne<BankEntryRecord & { import_card_id: string | null }>(
           `SELECT be.*, bi.card_id as import_card_id
            FROM bank_entries be
            JOIN bank_imports bi ON bi.id = be.import_id
-           WHERE be.id = $1`,
-          [params.id]
+           WHERE be.id = $1 AND be.budget_id = $2`,
+          [params.id, budgetId]
         );
         if (!entry) {
           set.status = 404;
@@ -5483,9 +5669,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
             type: "income" | "expense";
             amount_ron: number;
             commission_ron: number;
-          }>("SELECT id, type, amount_ron, commission_ron FROM transactions WHERE id = $1", [
-            body.attachCommissionToTransactionId,
-          ]);
+          }>(
+            "SELECT id, type, amount_ron, commission_ron FROM transactions WHERE id = $1 AND budget_id = $2",
+            [body.attachCommissionToTransactionId, budgetId]
+          );
 
           if (!targetTx) {
             set.status = 404;
@@ -5495,36 +5682,41 @@ export function createApp(db: DbClient, options?: AppOptions) {
           const nextCommission = round2(targetTx.commission_ron + entry.settled_ron);
           const nextTotal = computeTotalRon(targetTx.type, targetTx.amount_ron, nextCommission);
           await db.execute(
-            "UPDATE transactions SET commission_ron = $1, total_ron = $2, updated_at = $3 WHERE id = $4",
-            [nextCommission, nextTotal, now, targetTx.id]
+            "UPDATE transactions SET commission_ron = $1, total_ron = $2, updated_at = $3 WHERE id = $4 AND budget_id = $5",
+            [nextCommission, nextTotal, now, targetTx.id, budgetId]
           );
 
           await db.execute(
-            "UPDATE bank_entries SET status = 'matched', matched_transaction_id = $1 WHERE id = $2",
-            [targetTx.id, entry.id]
+            "UPDATE bank_entries SET status = 'matched', matched_transaction_id = $1 WHERE id = $2 AND budget_id = $3",
+            [targetTx.id, entry.id, budgetId]
           );
 
           return {
             attachedAsCommission: true,
-            transaction: await getTransactionById(targetTx.id),
+            transaction: await getTransactionById(targetTx.id, budgetId),
           };
         }
 
         const cardId =
           body.cardId !== undefined ? normalizeCardId(body.cardId) : entry.import_card_id;
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
+          set.status = 400;
+          return { error: "Category not found" };
         }
 
         // Option B: create a brand new transaction from the bank line
         const txType: "income" | "expense" = entry.direction === "credit" ? "income" : "expense";
-        const defaultCat =
+        const defaultSlug =
           entry.is_fee_entry === 1
             ? "cat_fees"
             : txType === "income"
             ? "cat_other_income"
             : "cat_other";
+        const resolvedCatId = body.categoryId ?? (await resolveCategoryBySlugOrId(budgetId, defaultSlug));
 
         const originalCurrency = entry.original_currency || "RON";
         const originalAmount =
@@ -5545,19 +5737,21 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO transactions (
-            id, type, date, description, merchant, category_id, card_id,
+            id, budget_id, created_by_user_id, type, date, description, merchant, category_id, card_id,
             original_amount, original_currency, amount_ron, exchange_rate,
             exchange_rate_source, exchange_rate_date,
             commission_ron, total_ron, source, reconciliation_status,
             receipt_id, bank_entry_id, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, $13, $14, 'bank_import', 'matched', NULL, $15, $16, $17, $18)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, $15, $16, 'bank_import', 'matched', NULL, $17, $18, $19, $20)`,
           [
             txId,
+            budgetId,
+            auth!.user.id,
             txType,
             entry.booking_date,
             (body.description ?? entry.description).trim(),
             (body.merchant ?? "").trim(),
-            body.categoryId ?? defaultCat,
+            resolvedCatId,
             cardId,
             originalAmount,
             originalCurrency,
@@ -5574,13 +5768,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
         );
 
         await db.execute(
-          "UPDATE bank_entries SET status = 'matched', matched_transaction_id = $1 WHERE id = $2",
-          [txId, entry.id]
+          "UPDATE bank_entries SET status = 'matched', matched_transaction_id = $1 WHERE id = $2 AND budget_id = $3",
+          [txId, entry.id, budgetId]
         );
 
         return {
           created: true,
-          transaction: await getTransactionById(txId),
+          transaction: await getTransactionById(txId, budgetId),
         };
       },
       {
@@ -5595,36 +5789,56 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .post("/api/bank/entries/:id/ignore", async ({ params }) => {
-      await db.execute("UPDATE bank_entries SET status = 'ignored' WHERE id = $1", [params.id]);
+    .post("/api/bank/entries/:id/ignore", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const existing = await db.queryOne<{ id: string }>(
+        "SELECT id FROM bank_entries WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      if (!existing) {
+        set.status = 404;
+        return { error: "Bank entry not found" };
+      }
+      await db.execute("UPDATE bank_entries SET status = 'ignored' WHERE id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
       return { ignored: true };
     })
-    .post("/api/bank/entries/:id/unmatch", async ({ params }) => {
-      const entry = await db.queryOne<{ matched_transaction_id: string | null }>(
-        "SELECT matched_transaction_id FROM bank_entries WHERE id = $1",
-        [params.id]
+    .post("/api/bank/entries/:id/unmatch", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const entry = await db.queryOne<{ id: string; matched_transaction_id: string | null }>(
+        "SELECT id, matched_transaction_id FROM bank_entries WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
       );
+      if (!entry) {
+        set.status = 404;
+        return { error: "Bank entry not found" };
+      }
 
-      if (entry?.matched_transaction_id) {
+      if (entry.matched_transaction_id) {
         await db.execute(
-          "UPDATE transactions SET reconciliation_status = 'unmatched', bank_entry_id = NULL WHERE id = $1",
-          [entry.matched_transaction_id]
+          "UPDATE transactions SET reconciliation_status = 'unmatched', bank_entry_id = NULL WHERE id = $1 AND budget_id = $2",
+          [entry.matched_transaction_id, budgetId]
         );
       }
       await db.execute(
-        "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE id = $1",
-        [params.id]
+        "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
       );
       return { unmatched: true };
     })
 
     // ---------------- Receipts & AI Parsing ----------------
-    .get("/api/receipts", async () => {
+    .get("/api/receipts", async ({ auth }) => {
+      const budgetId = auth!.activeBudget.id;
       const receipts = await db.queryAll<Record<string, unknown>>(
         `SELECT r.*, t.id as transaction_id, t.category_id as category_id, t.card_id as card_id
          FROM receipts r
          LEFT JOIN transactions t ON t.receipt_id = r.id
-         ORDER BY r.receipt_date DESC, r.created_at DESC`
+         WHERE r.budget_id = $1
+         ORDER BY r.receipt_date DESC, r.created_at DESC`,
+        [budgetId]
       );
 
       return Promise.all(
@@ -5637,13 +5851,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }))
       );
     })
-    .get("/api/receipts/:id", async ({ params, set }) => {
+    .get("/api/receipts/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
       const receipt = await db.queryOne<Record<string, unknown>>(
         `SELECT r.*, t.id as transaction_id, t.category_id as category_id, t.card_id as card_id
          FROM receipts r
          LEFT JOIN transactions t ON t.receipt_id = r.id
-         WHERE r.id = $1`,
-        [params.id]
+         WHERE r.id = $1 AND r.budget_id = $2`,
+        [params.id, budgetId]
       );
       if (!receipt) {
         set.status = 404;
@@ -5657,7 +5872,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
     })
     .post(
       "/api/receipts/upload",
-      async ({ body, set }) => {
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const file = body.file;
         if (!file) {
           set.status = 400;
@@ -5685,11 +5901,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO receipts (
-            id, merchant, receipt_date, currency, subtotal, tax, total, total_ron,
+            id, budget_id, merchant, receipt_date, currency, subtotal, tax, total, total_ron,
             image_path, original_filename, mime_type, ai_provider, ai_raw_json, status, notes, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', '', $14)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'pending', '', $15)`,
           [
             receiptId,
+            budgetId,
             parsed.merchant,
             parsed.receiptDate,
             parsed.currency,
@@ -5724,17 +5941,22 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         // Resolve suggested category id
         const suggestedCat = await db.queryOne<{ id: string }>(
-          "SELECT id FROM categories WHERE type = 'expense' AND LOWER(name) = LOWER($1)",
-          [parsed.suggestedCategory]
+          "SELECT id FROM categories WHERE budget_id = $1 AND type = 'expense' AND LOWER(name) = LOWER($2)",
+          [budgetId, parsed.suggestedCategory]
         );
+        const fallbackCatId =
+          suggestedCat?.id ?? (await resolveCategoryBySlugOrId(budgetId, "cat_groceries"));
 
         return {
-          receipt: await db.queryOne("SELECT * FROM receipts WHERE id = $1", [receiptId]),
+          receipt: await db.queryOne("SELECT * FROM receipts WHERE id = $1 AND budget_id = $2", [
+            receiptId,
+            budgetId,
+          ]),
           items: await db.queryAll(
             "SELECT * FROM receipt_items WHERE receipt_id = $1 ORDER BY sort_order ASC, id ASC",
             [receiptId]
           ),
-          suggestedCategoryId: suggestedCat?.id ?? "cat_groceries",
+          suggestedCategoryId: fallbackCatId,
           aiConfigured: parsed.aiConfigured,
           warning: parsed.warning ?? null,
         };
@@ -5747,10 +5969,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
     )
     .put(
       "/api/receipts/:id",
-      async ({ params, body, set }) => {
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
         const existing = await db.queryOne<{ id: string }>(
-          "SELECT id FROM receipts WHERE id = $1",
-          [params.id]
+          "SELECT id FROM receipts WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
         );
         if (!existing) {
           set.status = 404;
@@ -5758,9 +5981,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
 
         const cardId = normalizeCardId(body.cardId);
-        if (cardId && !(await cardExists(cardId))) {
+        if (cardId && !(await cardExists(cardId, budgetId))) {
           set.status = 400;
           return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
+          set.status = 400;
+          return { error: "Category not found" };
         }
 
         const currency = (body.currency || "RON").trim().toUpperCase();
@@ -5785,7 +6012,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `UPDATE receipts SET
             merchant = $1, receipt_date = $2, currency = $3, subtotal = $4, tax = $5,
             total = $6, total_ron = $7, status = $8, notes = $9
-           WHERE id = $10`,
+           WHERE id = $10 AND budget_id = $11`,
           [
             body.merchant.trim(),
             body.receiptDate,
@@ -5797,6 +6024,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
             nextStatus,
             (body.notes ?? "").trim(),
             params.id,
+            budgetId,
           ]
         );
 
@@ -5822,9 +6050,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         let linkedTxId: string | null = null;
         if (body.approveToBudget) {
+          const resolvedCategoryId =
+            body.categoryId ?? (await resolveCategoryBySlugOrId(budgetId, "cat_groceries"));
           const existingTx = await db.queryOne<{ id: string; commission_ron: number }>(
-            "SELECT id, commission_ron FROM transactions WHERE receipt_id = $1",
-            [params.id]
+            "SELECT id, commission_ron FROM transactions WHERE receipt_id = $1 AND budget_id = $2",
+            [params.id, budgetId]
           );
 
           const description = `${body.merchant.trim() || "Receipt"} (${body.items.length} items)`;
@@ -5837,12 +6067,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 original_amount = $6, original_currency = $7, amount_ron = $8, exchange_rate = $9,
                 exchange_rate_source = $10, exchange_rate_date = $11,
                 total_ron = $12, notes = $13, updated_at = $14
-               WHERE id = $15`,
+               WHERE id = $15 AND budget_id = $16`,
               [
                 body.receiptDate,
                 description,
                 body.merchant.trim(),
-                body.categoryId ?? "cat_groceries",
+                resolvedCategoryId,
                 cardId,
                 total,
                 currency,
@@ -5854,6 +6084,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 (body.notes ?? "").trim(),
                 now,
                 existingTx.id,
+                budgetId,
               ]
             );
             linkedTxId = existingTx.id;
@@ -5861,18 +6092,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
             linkedTxId = newId("tx");
             await db.execute(
               `INSERT INTO transactions (
-                id, type, date, description, merchant, category_id, card_id,
+                id, budget_id, created_by_user_id, type, date, description, merchant, category_id, card_id,
                 original_amount, original_currency, amount_ron, exchange_rate,
                 exchange_rate_source, exchange_rate_date,
                 commission_ron, total_ron, source, reconciliation_status,
                 receipt_id, bank_entry_id, notes, created_at, updated_at
-              ) VALUES ($1, 'expense', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, $13, 'receipt', 'unmatched', $14, NULL, $15, $16, $17)`,
+              ) VALUES ($1, $2, $3, 'expense', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, 'receipt', 'unmatched', $16, NULL, $17, $18, $19)`,
               [
                 linkedTxId,
+                budgetId,
+                auth!.user.id,
                 body.receiptDate,
                 description,
                 body.merchant.trim(),
-                body.categoryId ?? "cat_groceries",
+                resolvedCategoryId,
                 cardId,
                 total,
                 currency,
@@ -5891,7 +6124,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
 
         return {
-          receipt: await db.queryOne("SELECT * FROM receipts WHERE id = $1", [params.id]),
+          receipt: await db.queryOne("SELECT * FROM receipts WHERE id = $1 AND budget_id = $2", [
+            params.id,
+            budgetId,
+          ]),
           items: await db.queryAll(
             "SELECT * FROM receipt_items WHERE receipt_id = $1 ORDER BY sort_order ASC, id ASC",
             [params.id]
@@ -5925,13 +6161,36 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }),
       }
     )
-    .delete("/api/receipts/:id", async ({ params }) => {
-      await db.execute("DELETE FROM transactions WHERE receipt_id = $1", [params.id]);
-      await db.execute("DELETE FROM receipts WHERE id = $1", [params.id]);
+    .delete("/api/receipts/:id", async ({ auth, params, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const existing = await db.queryOne<{ id: string }>(
+        "SELECT id FROM receipts WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      if (!existing) {
+        set.status = 404;
+        return { error: "Receipt not found" };
+      }
+      await db.execute("DELETE FROM transactions WHERE receipt_id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
+      await db.execute("DELETE FROM receipts WHERE id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
       return { deleted: true };
     })
-    .get("/api/uploads/:filename", ({ params, set }) => {
+    .get("/api/uploads/:filename", async ({ auth, params, set }) => {
       const safeName = basename(params.filename);
+      const owned = await db.queryOne<{ id: string }>(
+        "SELECT id FROM receipts WHERE image_path = $1 AND budget_id = $2",
+        [safeName, auth!.activeBudget.id]
+      );
+      if (!owned) {
+        set.status = 404;
+        return { error: "File not found" };
+      }
       const filePath = join(uploadsDir, safeName);
       const file = Bun.file(filePath);
       if (!file.size) {
@@ -5942,16 +6201,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
     })
 
     // ---------------- Charts & Spending Reports ----------------
-    .get("/api/reports/overview", async ({ query }) => {
+    .get("/api/reports/overview", async ({ auth, query }) => {
+      const budgetId = auth!.activeBudget.id;
       const month = query.month || new Date().toISOString().slice(0, 7);
       const monthLike = `${month}%`;
       if (parseYearMonth(month)) {
-        await ensureRecurringOccurrencesUpTo(month);
+        await ensureRecurringOccurrencesUpTo(budgetId, month);
       }
 
       const fxLookup = await buildFxRateLookup(db);
-      const walletSummary = await getWalletSummary(db, fxLookup);
-      const { rows: timeline } = await loadDynamicTimeline(true, fxLookup, walletSummary);
+      const walletSummary = await getWalletSummary(db, budgetId, fxLookup);
+      const { rows: timeline } = await loadDynamicTimeline(budgetId, true, fxLookup, walletSummary);
       const settledOrPlannedTimeline = timeline.filter((t) => !t.is_unsettled);
       const monthFlows = settledOrPlannedTimeline.filter((t) => t.date.startsWith(month));
 
@@ -5978,7 +6238,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
       const expensesTotalSummary = round2(expensesTotalRonRaw);
 
       const bankStats = (await db.queryOne<{ unmatched_bank_count: number }>(
-        "SELECT CAST(COUNT(*) AS INTEGER) as unmatched_bank_count FROM bank_entries WHERE status = 'unmatched'"
+        "SELECT CAST(COUNT(*) AS INTEGER) as unmatched_bank_count FROM bank_entries WHERE budget_id = $1 AND status = 'unmatched'",
+        [budgetId]
       ))!;
 
       const receiptStats = (await db.queryOne<{ receipts_count: number; items_count: number }>(
@@ -5986,8 +6247,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 CAST(COUNT(ri.id) AS INTEGER) as items_count
          FROM receipts r
          LEFT JOIN receipt_items ri ON ri.receipt_id = r.id
-         WHERE r.receipt_date LIKE $1`,
-        [monthLike]
+         WHERE r.budget_id = $1 AND r.receipt_date LIKE $2`,
+        [budgetId, monthLike]
       ))!;
 
       const expenseCategories = await db.queryAll<{
@@ -5995,7 +6256,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
         name: string;
         color: string;
         monthly_limit_ron: number;
-      }>("SELECT id, name, color, monthly_limit_ron FROM categories WHERE type = 'expense'");
+      }>(
+        "SELECT id, name, color, monthly_limit_ron FROM categories WHERE budget_id = $1 AND type = 'expense'",
+        [budgetId]
+      );
 
       const catAgg = new Map<string, { spentRon: number; commissionsRon: number; txCount: number }>();
       for (const t of monthFlows) {
@@ -6105,11 +6369,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 r.currency as currency
          FROM receipt_items ri
          JOIN receipts r ON r.id = ri.receipt_id
-         WHERE r.receipt_date LIKE $1
+         WHERE r.budget_id = $1 AND r.receipt_date LIKE $2
          GROUP BY LOWER(ri.name), r.currency
          ORDER BY "totalSpent" DESC
          LIMIT 12`,
-        [monthLike]
+        [budgetId, monthLike]
       );
 
       const merchantAgg = new Map<string, { name: string; totalRon: number; txCount: number }>();
@@ -6146,10 +6410,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
         `SELECT li.principal_amount, li.total_amount, li.effective_due_date, li.status, l.currency, l.track_payments_from
          FROM loan_installments li
          JOIN loans l ON l.id = li.loan_id
-         WHERE li.status != 'paid'`
+         WHERE l.budget_id = $1 AND li.status != 'paid'`,
+        [budgetId]
       );
       const loanCountRow = (await db.queryOne<{ count: number }>(
-        "SELECT CAST(COUNT(*) AS INTEGER) as count FROM loans"
+        "SELECT CAST(COUNT(*) AS INTEGER) as count FROM loans WHERE budget_id = $1",
+        [budgetId]
       ))!;
       let totalRemainingRon = 0;
       let monthlyDueRon = 0;
@@ -6182,26 +6448,28 @@ export function createApp(db: DbClient, options?: AppOptions) {
         unsettled_count: number;
       }>(
         `SELECT
-          (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE is_active = 1) as active_count,
-          (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE is_active = 1 AND type = 'income') as active_income_count,
-          (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE is_active = 1 AND type = 'expense') as active_expense_count,
+          (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE budget_id = $1 AND is_active = 1) as active_count,
+          (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE budget_id = $1 AND is_active = 1 AND type = 'income') as active_income_count,
+          (SELECT CAST(COUNT(*) AS INTEGER) FROM recurring_expenses WHERE budget_id = $1 AND is_active = 1 AND type = 'expense') as active_expense_count,
           COALESCE((
             SELECT CAST(COUNT(*) AS INTEGER)
             FROM recurring_occurrences ro
             JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
-            WHERE re.is_active = 1 AND ro.period_month = $1 AND ro.status = 'simulated'
+            WHERE re.budget_id = $1 AND re.is_active = 1 AND ro.period_month = $2 AND ro.status = 'simulated'
           ), 0) as simulated_count,
           COALESCE((
             SELECT CAST(COUNT(*) AS INTEGER)
             FROM recurring_occurrences ro
-            WHERE ro.period_month = $1 AND ro.status = 'billed'
+            JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
+            WHERE re.budget_id = $1 AND ro.period_month = $2 AND ro.status = 'billed'
           ), 0) as billed_count,
           COALESCE((
             SELECT CAST(COUNT(*) AS INTEGER)
             FROM recurring_occurrences ro
-            WHERE ro.period_month = $1 AND ro.status = 'billed' AND ro.transaction_id IS NULL
+            JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
+            WHERE re.budget_id = $1 AND ro.period_month = $2 AND ro.status = 'billed' AND ro.transaction_id IS NULL
           ), 0) as unsettled_count`,
-        [month]
+        [budgetId, month]
       ))!;
       let recurringMonthlyIncomeRon = 0;
       let recurringMonthlyExpensesRon = 0;
@@ -6264,25 +6532,27 @@ export function createApp(db: DbClient, options?: AppOptions) {
                   CAST(ROUND(CAST(SUM(CASE WHEN type = 'income' THEN total_ron ELSE 0 END) AS NUMERIC), 2) AS DOUBLE PRECISION) as income_ron,
                   CAST(ROUND(CAST(SUM(CASE WHEN type = 'expense' THEN total_ron ELSE 0 END) AS NUMERIC), 2) AS DOUBLE PRECISION) as expenses_ron
            FROM transactions
-           WHERE card_id IS NOT NULL AND is_unsettled = 0
+           WHERE budget_id = $1 AND card_id IS NOT NULL AND is_unsettled = 0
            GROUP BY card_id
          ) tx ON tx.card_id = c.id
          LEFT JOIN (
            SELECT to_card_id as card_id, CAST(ROUND(CAST(SUM(amount_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as transfers_in_ron
-           FROM card_transfers WHERE to_card_id IS NOT NULL GROUP BY to_card_id
+           FROM card_transfers WHERE budget_id = $1 AND to_card_id IS NOT NULL GROUP BY to_card_id
          ) tin ON tin.card_id = c.id
          LEFT JOIN (
            SELECT from_card_id as card_id, CAST(ROUND(CAST(SUM(amount_ron + fee_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as transfers_out_ron
-           FROM card_transfers WHERE from_card_id IS NOT NULL GROUP BY from_card_id
+           FROM card_transfers WHERE budget_id = $1 AND from_card_id IS NOT NULL GROUP BY from_card_id
          ) tout ON tout.card_id = c.id
          LEFT JOIN (
            SELECT to_card_id as card_id, CAST(ROUND(CAST(SUM(to_amount_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as exchanges_in_ron
-           FROM currency_exchanges WHERE to_source_type = 'card' AND to_card_id IS NOT NULL GROUP BY to_card_id
+           FROM currency_exchanges WHERE budget_id = $1 AND to_source_type = 'card' AND to_card_id IS NOT NULL GROUP BY to_card_id
          ) ein ON ein.card_id = c.id
          LEFT JOIN (
            SELECT from_card_id as card_id, CAST(ROUND(CAST(SUM(from_amount_ron + fee_ron) AS NUMERIC), 2) AS DOUBLE PRECISION) as exchanges_out_ron
-           FROM currency_exchanges WHERE from_source_type = 'card' AND from_card_id IS NOT NULL GROUP BY from_card_id
-         ) eout ON eout.card_id = c.id`
+           FROM currency_exchanges WHERE budget_id = $1 AND from_source_type = 'card' AND from_card_id IS NOT NULL GROUP BY from_card_id
+         ) eout ON eout.card_id = c.id
+         WHERE c.budget_id = $1`,
+        [budgetId]
       );
 
       const debitBalanceRon = round2(
@@ -6344,6 +6614,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
         topMerchants,
       };
     });
+
+  app.use(protectedApi);
 
   if (hasWebDist) {
     const serveWebApp = ({

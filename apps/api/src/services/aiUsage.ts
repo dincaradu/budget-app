@@ -63,6 +63,8 @@ export function extractRateLimitHeaders(headers: Headers): RateLimitSnapshot {
 export async function recordAiUsage(
   db: DbClient,
   entry: {
+    userId?: string | null;
+    budgetId?: string | null;
     provider: AiProvider;
     model: string;
     feature: "receipt" | "loan_schedule" | "wallet_assistant" | "loans_assistant";
@@ -85,14 +87,16 @@ export async function recordAiUsage(
     const createdAt = entry.createdAt ?? new Date().toISOString();
     await db.execute(
       `INSERT INTO ai_usage_logs (
-        id, provider, model, feature, prompt_tokens, completion_tokens, total_tokens,
+        id, user_id, budget_id, provider, model, feature, prompt_tokens, completion_tokens, total_tokens,
         status, error_message,
         rate_limit_remaining_requests, rate_limit_limit_requests,
         rate_limit_remaining_tokens, rate_limit_limit_tokens,
         created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
       [
         newId("aiu"),
+        entry.userId ?? null,
+        entry.budgetId ?? null,
         entry.provider,
         entry.model,
         entry.feature,

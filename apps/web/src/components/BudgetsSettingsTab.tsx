@@ -18,9 +18,12 @@ import type {
   AiModelTier,
   AiProvider,
   AiUsageSummary,
+  AuthUser,
+  BudgetInfo,
   Category,
   SettingsStatus,
 } from "../types";
+import { AccountSecuritySection } from "./AccountSecuritySection";
 
 function formatCompactTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -59,9 +62,11 @@ const COLOR_PRESETS = [
 
 function CategoryRow({
   cat,
+  readOnly,
   onChanged,
 }: {
   cat: Category;
+  readOnly: boolean;
   onChanged: () => void;
 }) {
   const [limitInput, setLimitInput] = useState(String(cat.monthly_limit_ron));
@@ -145,7 +150,7 @@ function CategoryRow({
                 step="10"
                 aria-label={`${cat.name} monthly limit in RON`}
                 value={limitInput}
-                disabled={savingLimit}
+                disabled={savingLimit || readOnly}
                 onChange={(e) => setLimitInput(e.target.value)}
                 onBlur={commitLimit}
                 onKeyDown={(e) => {
@@ -164,7 +169,7 @@ function CategoryRow({
             </div>
           )}
 
-          {confirmDelete ? (
+          {!readOnly && (confirmDelete ? (
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -194,7 +199,7 @@ function CategoryRow({
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
-          )}
+          ))}
         </div>
       </div>
 
@@ -208,12 +213,24 @@ function CategoryRow({
 export function BudgetsSettingsTab({
   categories,
   settings,
+  user,
+  activeBudget,
+  onUserUpdated,
+  onBudgetsChanged,
+  onSignedOut,
   onChanged,
 }: {
   categories: Category[];
   settings: SettingsStatus | null;
+  user: AuthUser;
+  activeBudget: BudgetInfo;
+  onUserUpdated: (nextUser: AuthUser) => void;
+  onBudgetsChanged: (nextActive: BudgetInfo, nextBudgets: BudgetInfo[], switched: boolean) => void;
+  onSignedOut: () => void;
   onChanged: () => void;
 }) {
+  const isViewer = activeBudget.role === "viewer";
+  const isAdmin = user.isAdmin;
   const [showAddCategory, setShowAddCategory] = useState(false);
   const [newCatName, setNewCatName] = useState("");
   const [newCatType, setNewCatType] = useState<"expense" | "income">("expense");
@@ -362,9 +379,11 @@ export function BudgetsSettingsTab({
   );
 
   useEffect(() => {
+    if (!isAdmin) return;
     void loadProviderModels(activeProvider);
     void loadProviderUsage(activeProvider);
   }, [
+    isAdmin,
     activeProvider,
     settings?.hasGeminiKey,
     settings?.hasOpenaiKey,
@@ -523,7 +542,16 @@ export function BudgetsSettingsTab({
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+    <div className="space-y-6">
+      <AccountSecuritySection
+        user={user}
+        activeBudget={activeBudget}
+        onUserUpdated={onUserUpdated}
+        onBudgetsChanged={onBudgetsChanged}
+        onSignedOut={onSignedOut}
+      />
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
       {/* Categories & Monthly Limits */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -534,7 +562,9 @@ export function BudgetsSettingsTab({
                 Categories & Monthly Budget Limits
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Create categories and set monthly spending limits in RON.
+                {isViewer
+                  ? "View-only access: category limits cannot be modified."
+                  : "Create categories and set monthly spending limits in RON."}
               </p>
             </div>
           </div>
@@ -545,6 +575,7 @@ export function BudgetsSettingsTab({
         </div>
 
         {/* Collapsible Add New Category Panel */}
+        {!isViewer && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-800/40 overflow-hidden">
           <button
             type="button"
@@ -735,6 +766,7 @@ export function BudgetsSettingsTab({
             </form>
           )}
         </div>
+        )}
 
         {/* Grouped Category Lists */}
         <div className="max-h-[28rem] overflow-y-auto pr-3 space-y-5">
@@ -751,7 +783,7 @@ export function BudgetsSettingsTab({
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {expenseCategories.map((cat) => (
-                  <CategoryRow key={cat.id} cat={cat} onChanged={onChanged} />
+                  <CategoryRow key={cat.id} cat={cat} readOnly={isViewer} onChanged={onChanged} />
                 ))}
               </div>
             )}
@@ -770,7 +802,7 @@ export function BudgetsSettingsTab({
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {incomeCategories.map((cat) => (
-                  <CategoryRow key={cat.id} cat={cat} onChanged={onChanged} />
+                  <CategoryRow key={cat.id} cat={cat} readOnly={isViewer} onChanged={onChanged} />
                 ))}
               </div>
             )}
@@ -779,6 +811,39 @@ export function BudgetsSettingsTab({
       </div>
 
       {/* AI Settings */}
+      {!isAdmin ? (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs space-y-3">
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              AI Configuration (Receipts &amp; Loans)
+            </h3>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Status:{" "}
+            <strong
+              className={
+                settings?.aiConfigured
+                  ? "text-emerald-600 dark:text-emerald-400"
+                  : "text-amber-600 dark:text-amber-400"
+              }
+            >
+              {settings?.aiConfigured ? "Configured" : "Not configured (manual fallback active)"}
+            </strong>
+          </p>
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-3 text-xs text-slate-600 dark:text-slate-300">
+            AI provider settings and API keys are managed by an administrator.
+            {settings?.aiConfigured && (
+              <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                Active provider:{" "}
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  {settings.aiProvider}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
       <form
         onSubmit={handleSaveAi}
         className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs space-y-3"
@@ -1188,6 +1253,8 @@ export function BudgetsSettingsTab({
           </button>
         </div>
       </form>
+      )}
+      </div>
     </div>
   );
 }

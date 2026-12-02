@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createApp } from "../src/app";
 import { createDatabase, type DbClient } from "../src/db";
 import { recalculateForPrepayment } from "../src/services/loans";
+import { withAuthCookie } from "./testAuth";
 
 const openDbs: DbClient[] = [];
 
@@ -28,7 +29,8 @@ async function req(
   path: string,
   init?: RequestInit
 ) {
-  const res = await app.handle(new Request(`http://localhost${path}`, init));
+  const authedInit = await withAuthCookie(app, init);
+  const res = await app.handle(new Request(`http://localhost${path}`, authedInit));
   const data = await res.json();
   return { status: res.status, data };
 }

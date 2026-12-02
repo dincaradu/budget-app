@@ -92,6 +92,7 @@ export interface DynamicTimelineRow extends Omit<TimelineRowInput, "raw_fee_amou
  */
 export async function getWalletSummary(
   db: DbClient,
+  budgetId: string,
   providedFxLookup?: FxRateLookup
 ): Promise<WalletSummary> {
   const fxLookup = providedFxLookup ?? (await buildFxRateLookup(db));
@@ -103,7 +104,9 @@ export async function getWalletSummary(
         initial_balance: number;
         notes: string;
         updated_at: string;
-      }>("SELECT currency, initial_balance, notes, updated_at FROM wallet_balances"),
+      }>("SELECT currency, initial_balance, notes, updated_at FROM wallet_balances WHERE budget_id = $1", [
+        budgetId,
+      ]),
       db.queryAll<{
         currency: string;
         cash_income: number;
@@ -113,8 +116,9 @@ export async function getWalletSummary(
                 CAST(ROUND(CAST(SUM(CASE WHEN type = 'income' THEN (CASE WHEN original_currency = 'RON' THEN total_ron ELSE original_amount END) ELSE 0 END) AS NUMERIC), 2) AS DOUBLE PRECISION) as cash_income,
                 CAST(ROUND(CAST(SUM(CASE WHEN type = 'expense' THEN (CASE WHEN original_currency = 'RON' THEN total_ron ELSE original_amount END) ELSE 0 END) AS NUMERIC), 2) AS DOUBLE PRECISION) as cash_expenses
          FROM transactions
-         WHERE card_id IS NULL AND is_unsettled = 0
-         GROUP BY original_currency`
+         WHERE budget_id = $1 AND card_id IS NULL AND is_unsettled = 0
+         GROUP BY original_currency`,
+        [budgetId]
       ),
       db.queryAll<{
         currency: string;
@@ -123,8 +127,9 @@ export async function getWalletSummary(
         `SELECT to_currency as currency,
                 CAST(ROUND(CAST(SUM(to_amount) AS NUMERIC), 2) AS DOUBLE PRECISION) as exchanges_in
          FROM currency_exchanges
-         WHERE to_source_type = 'wallet'
-         GROUP BY to_currency`
+         WHERE budget_id = $1 AND to_source_type = 'wallet'
+         GROUP BY to_currency`,
+        [budgetId]
       ),
       db.queryAll<{
         currency: string;
@@ -133,13 +138,15 @@ export async function getWalletSummary(
         `SELECT from_currency as currency,
                 CAST(ROUND(CAST(SUM(from_amount) AS NUMERIC), 2) AS DOUBLE PRECISION) as exchanges_out
          FROM currency_exchanges
-         WHERE from_source_type = 'wallet'
-         GROUP BY from_currency`
+         WHERE budget_id = $1 AND from_source_type = 'wallet'
+         GROUP BY from_currency`,
+        [budgetId]
       ),
       db.queryOne<{ fees_ron: number }>(
         `SELECT COALESCE(CAST(ROUND(CAST(SUM(fee_ron) AS NUMERIC), 2) AS DOUBLE PRECISION), 0) as fees_ron
          FROM currency_exchanges
-         WHERE from_source_type = 'wallet'`
+         WHERE budget_id = $1 AND from_source_type = 'wallet'`,
+        [budgetId]
       ),
     ]);
 

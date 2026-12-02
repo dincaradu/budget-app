@@ -1364,6 +1364,8 @@ function isPdfMime(mimeType: string, filename?: string): boolean {
 export async function parseLoanScheduleWithAi(
   db: DbClient,
   input: {
+    budgetId?: string;
+    userId?: string;
     text?: string;
     fileBytes?: Uint8Array;
     filename?: string;
@@ -1446,7 +1448,7 @@ export async function parseLoanScheduleWithAi(
     (await getSetting(db, "ai_provider")) ||
     (geminiKey ? "gemini" : openaiKey ? "openai" : hasSelfHostedConfig ? "self_hosted" : "");
 
-  const knownLenders = await getKnownLenders(db, 15);
+  const knownLenders = await getKnownLenders(db, 15, input.budgetId);
   const prompt = buildLoanAiPrompt(refDate, input.expectedInstallments, knownLenders);
   let aiError: string | null = null;
 
@@ -1507,6 +1509,8 @@ export async function parseLoanScheduleWithAi(
         };
       };
       await recordAiUsage(db, {
+        userId: input.userId,
+        budgetId: input.budgetId,
         provider: "gemini",
         model: geminiModel,
         feature: "loan_schedule",
@@ -1526,12 +1530,17 @@ export async function parseLoanScheduleWithAi(
         rawTextHint: combinedText,
       });
       if (normalized.installments.length > 0) {
-        return applyLoanLearning(db, normalized, { fieldConfidence: normalized.fieldConfidence });
+        return applyLoanLearning(db, normalized, {
+          fieldConfidence: normalized.fieldConfidence,
+          budgetId: input.budgetId,
+        });
       }
       aiError = "AI returned 0 installments";
     } catch (err) {
       aiError = err instanceof Error ? err.message : "Gemini extraction failed";
       await recordAiUsage(db, {
+        userId: input.userId,
+        budgetId: input.budgetId,
         provider: "gemini",
         model: geminiModel,
         feature: "loan_schedule",
@@ -1605,6 +1614,8 @@ export async function parseLoanScheduleWithAi(
         };
       };
       await recordAiUsage(db, {
+        userId: input.userId,
+        budgetId: input.budgetId,
         provider: "openai",
         model: openaiModel,
         feature: "loan_schedule",
@@ -1624,12 +1635,17 @@ export async function parseLoanScheduleWithAi(
         rawTextHint: combinedText,
       });
       if (normalized.installments.length > 0) {
-        return applyLoanLearning(db, normalized, { fieldConfidence: normalized.fieldConfidence });
+        return applyLoanLearning(db, normalized, {
+          fieldConfidence: normalized.fieldConfidence,
+          budgetId: input.budgetId,
+        });
       }
       aiError = "AI returned 0 installments";
     } catch (err) {
       aiError = err instanceof Error ? err.message : "OpenAI extraction failed";
       await recordAiUsage(db, {
+        userId: input.userId,
+        budgetId: input.budgetId,
         provider: "openai",
         model: openaiModel,
         feature: "loan_schedule",
@@ -1721,6 +1737,8 @@ export async function parseLoanScheduleWithAi(
         };
       };
       await recordAiUsage(db, {
+        userId: input.userId,
+        budgetId: input.budgetId,
         provider: "self_hosted",
         model: selfHostedModel,
         feature: "loan_schedule",
@@ -1740,12 +1758,17 @@ export async function parseLoanScheduleWithAi(
         rawTextHint: combinedText,
       });
       if (normalized.installments.length > 0) {
-        return applyLoanLearning(db, normalized, { fieldConfidence: normalized.fieldConfidence });
+        return applyLoanLearning(db, normalized, {
+          fieldConfidence: normalized.fieldConfidence,
+          budgetId: input.budgetId,
+        });
       }
       aiError = "AI returned 0 installments";
     } catch (err) {
       aiError = err instanceof Error ? err.message : "Self-hosted extraction failed";
       await recordAiUsage(db, {
+        userId: input.userId,
+        budgetId: input.budgetId,
         provider: "self_hosted",
         model: selfHostedModel,
         feature: "loan_schedule",
@@ -1777,6 +1800,7 @@ export async function parseLoanScheduleWithAi(
     }
     if (heuristic.installments.length > 0) {
       return applyLoanLearning(db, heuristic, {
+        budgetId: input.budgetId,
         fieldConfidence: {
           lender: heuristic.lender ? "medium" : "low",
           loanType: heuristic.loanType === "personal" ? "low" : "medium",

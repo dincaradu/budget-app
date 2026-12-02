@@ -51,7 +51,7 @@ function getDefaultDateForMonth(month?: string): string {
 function getDefaultCategoryId(categories: Category[], txType: "expense" | "income"): string {
   const matching = categories.filter((c) => c.type === txType);
   const preferredId = txType === "income" ? "cat_salary" : "cat_groceries";
-  const preferred = matching.find((c) => c.id === preferredId);
+  const preferred = matching.find((c) => c.id === preferredId || c.slug === preferredId);
   return preferred?.id ?? matching[0]?.id ?? "";
 }
 
@@ -768,7 +768,9 @@ export function SettleTransactionDialog({
   }, [currency, fxRates, transaction.exchange_rate]);
 
   const fallbackCatId =
-    expenseCategories.find((c) => c.id === "cat_other")?.id ?? expenseCategories[0]?.id ?? "";
+    expenseCategories.find((c) => c.id === "cat_other" || c.slug === "cat_other")?.id ??
+    expenseCategories[0]?.id ??
+    "";
 
   const [amount, setAmount] = useState(String(transaction.original_amount));
   const [settledDate, setSettledDate] = useState(() => {

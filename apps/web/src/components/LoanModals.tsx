@@ -432,7 +432,7 @@ export function LoanFormModal({
 
   const defaultCatId =
     existingLoan?.default_category_id ??
-    expenseCategories.find((c) => c.id === "cat_loans")?.id ??
+    expenseCategories.find((c) => c.id === "cat_loans" || c.slug === "cat_loans")?.id ??
     expenseCategories[0]?.id ??
     "";
 
@@ -1628,7 +1628,9 @@ export function PrepaymentModal({
   const [paymentDate, setPaymentDate] = useState(todayIso);
   const [cardId, setCardId] = useState(loan.default_card_id ?? "");
   const [categoryId, setCategoryId] = useState(
-    loan.default_category_id ?? expenseCategories.find((c) => c.id === "cat_loans")?.id ?? ""
+    loan.default_category_id ??
+      expenseCategories.find((c) => c.id === "cat_loans" || c.slug === "cat_loans")?.id ??
+      ""
   );
   const [notes, setNotes] = useState("");
   const [preview, setPreview] = useState<PrepaymentPreview | null>(null);
@@ -2130,7 +2132,9 @@ export function PayLoanInstallmentDialog({
   const [paidDate, setPaidDate] = useState(effectiveDueDate);
   const [cardId, setCardId] = useState(defaultCardId ?? "");
   const [categoryId, setCategoryId] = useState(
-    defaultCategoryId ?? expenseCategories.find((c) => c.id === "cat_loans")?.id ?? ""
+    defaultCategoryId ??
+      expenseCategories.find((c) => c.id === "cat_loans" || c.slug === "cat_loans")?.id ??
+      ""
   );
   const [exchangeRate, setExchangeRate] = useState(String(defaultRate));
   const [commissionRon, setCommissionRon] = useState(String(round2(feeAmount * defaultRate)));

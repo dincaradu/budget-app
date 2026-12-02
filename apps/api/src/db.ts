@@ -12,8 +12,67 @@ export interface DbClient {
   close(): Promise<void>;
 }
 
+export type BudgetRole = "owner" | "editor" | "viewer";
+
+export interface UserRow {
+  id: string;
+  email: string;
+  name: string;
+  password_hash: string;
+  is_admin: number;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BudgetRow {
+  id: string;
+  name: string;
+  description: string;
+  currency: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BudgetMemberRow {
+  id: string;
+  budget_id: string;
+  user_id: string;
+  role: BudgetRole;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SessionRow {
+  id: string;
+  user_id: string;
+  token_hash: string;
+  active_budget_id: string | null;
+  user_agent: string;
+  ip_address: string;
+  expires_at: string;
+  last_seen_at: string;
+  created_at: string;
+}
+
+export interface InvitationRow {
+  id: string;
+  email: string;
+  token_hash: string;
+  is_admin: number;
+  budget_id: string | null;
+  budget_role: BudgetRole | null;
+  invited_by: string | null;
+  expires_at: string;
+  accepted_at: string | null;
+  created_at: string;
+}
+
 export interface CategoryRow {
   id: string;
+  budget_id?: string | null;
+  slug?: string | null;
   name: string;
   type: "income" | "expense";
   color: string;
@@ -37,6 +96,8 @@ export function isBenefitCardType(type: CardType | string | null | undefined): b
 
 export interface CardRow {
   id: string;
+  budget_id?: string | null;
+  owner_user_id?: string | null;
   name: string;
   card_type: CardType;
   bank_name: string;
@@ -98,6 +159,112 @@ async function ensureSqliteColumn(
   }
 }
 
+function translateSqlitePlaceholders(
+  query: string,
+  params: unknown[]
+): { query: string; params: unknown[] } {
+  if (!query.includes("$")) {
+    return { query, params };
+  }
+  let out = "";
+  const mappedParams: unknown[] = [];
+  let replacedAny = false;
+  let i = 0;
+
+  while (i < query.length) {
+    const ch = query[i];
+
+    // Single-quoted SQL literal ('...' with '' escapes)
+    if (ch === "'") {
+      out += ch;
+      i += 1;
+      while (i < query.length) {
+        out += query[i];
+        if (query[i] === "'") {
+          if (query[i + 1] === "'") {
+            out += query[i + 1];
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Double-quoted SQL identifier ("..." with "" escapes)
+    if (ch === '"') {
+      out += ch;
+      i += 1;
+      while (i < query.length) {
+        out += query[i];
+        if (query[i] === '"') {
+          if (query[i + 1] === '"') {
+            out += query[i + 1];
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // Line comment (-- ...)
+    if (ch === "-" && query[i + 1] === "-") {
+      while (i < query.length && query[i] !== "\n") {
+        out += query[i];
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment (/* ... */)
+    if (ch === "/" && query[i + 1] === "*") {
+      out += "/*";
+      i += 2;
+      while (i < query.length) {
+        if (query[i] === "*" && query[i + 1] === "/") {
+          out += "*/";
+          i += 2;
+          break;
+        }
+        out += query[i];
+        i += 1;
+      }
+      continue;
+    }
+
+    // Positional placeholder ($1, $2, ...)
+    if (ch === "$" && i + 1 < query.length && query[i + 1] >= "1" && query[i + 1] <= "9") {
+      const prev = i > 0 ? query[i - 1] : "";
+      if (!/[a-zA-Z0-9_]/.test(prev)) {
+        let j = i + 1;
+        while (j < query.length && query[j] >= "0" && query[j] <= "9") {
+          j += 1;
+        }
+        const index = Number.parseInt(query.slice(i + 1, j), 10);
+        if (index >= 1 && index <= params.length) {
+          out += "?";
+          mappedParams.push(params[index - 1]);
+          replacedAny = true;
+          i = j;
+          continue;
+        }
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return replacedAny ? { query: out, params: mappedParams } : { query, params };
+}
+
 /** Opens and initializes the database (PostgreSQL by default, or SQLite for tests) with schema and default seed data. */
 export async function createDatabase(connectionUrl?: string): Promise<DbClient> {
   const url = connectionUrl ?? process.env.DATABASE_URL ?? DEFAULT_DATABASE_URL;
@@ -114,21 +281,27 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
 
   const sql = new SQL(resolvedUrl);
 
+  const prepare = (query: string, params: unknown[]) =>
+    dialect === "sqlite" ? translateSqlitePlaceholders(query, params) : { query, params };
+
   const db: DbClient = {
     dialect,
     async queryAll<T = Record<string, unknown>>(query: string, params: unknown[] = []): Promise<T[]> {
-      const rows = await sql.unsafe(query, params);
+      const prepared = prepare(query, params);
+      const rows = await sql.unsafe(prepared.query, prepared.params);
       return Array.from(rows) as T[];
     },
     async queryOne<T = Record<string, unknown>>(
       query: string,
       params: unknown[] = []
     ): Promise<T | null> {
-      const rows = await sql.unsafe(query, params);
+      const prepared = prepare(query, params);
+      const rows = await sql.unsafe(prepared.query, prepared.params);
       return (rows[0] as T | undefined) ?? null;
     },
     async execute(query: string, params: unknown[] = []): Promise<void> {
-      await sql.unsafe(query, params);
+      const prepared = prepare(query, params);
+      await sql.unsafe(prepared.query, prepared.params);
     },
     async close(): Promise<void> {
       await sql.close();
@@ -140,8 +313,61 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
   }
 
   const tableStatements = [
+    `CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      is_admin INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS budgets (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      currency TEXT NOT NULL DEFAULT 'RON',
+      created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS budget_members (
+      id TEXT PRIMARY KEY,
+      budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (budget_id, user_id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      active_budget_id TEXT REFERENCES budgets(id) ON DELETE SET NULL,
+      user_agent TEXT NOT NULL DEFAULT '',
+      ip_address TEXT NOT NULL DEFAULT '',
+      expires_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS invitations (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      is_admin INTEGER NOT NULL DEFAULT 0,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
+      budget_role TEXT CHECK (budget_role IS NULL OR budget_role IN ('owner', 'editor', 'viewer')),
+      invited_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+      expires_at TEXT NOT NULL,
+      accepted_at TEXT,
+      created_at TEXT NOT NULL
+    )`,
     `CREATE TABLE IF NOT EXISTS categories (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
+      slug TEXT,
       name TEXT NOT NULL,
       type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
       color TEXT NOT NULL,
@@ -171,6 +397,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS cards (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
+      owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
       name TEXT NOT NULL,
       card_type TEXT NOT NULL CHECK (card_type IN ('debit', 'credit', 'meal_ticket', 'vacation')),
       bank_name TEXT NOT NULL DEFAULT '',
@@ -184,6 +412,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS card_transfers (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
       from_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
       to_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
       from_card_name TEXT NOT NULL DEFAULT '',
@@ -196,13 +425,16 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       created_at TEXT NOT NULL
     )`,
     `CREATE TABLE IF NOT EXISTS wallet_balances (
-      currency TEXT PRIMARY KEY,
+      budget_id TEXT NOT NULL DEFAULT '',
+      currency TEXT NOT NULL,
       initial_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
       notes TEXT NOT NULL DEFAULT '',
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (budget_id, currency)
     )`,
     `CREATE TABLE IF NOT EXISTS currency_exchanges (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
       date TEXT NOT NULL,
       from_source_type TEXT NOT NULL CHECK (from_source_type IN ('wallet', 'card')),
       from_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
@@ -224,6 +456,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS receipts (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
       merchant TEXT NOT NULL DEFAULT '',
       receipt_date TEXT NOT NULL,
       currency TEXT NOT NULL DEFAULT 'RON',
@@ -252,6 +485,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS bank_imports (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
       filename TEXT NOT NULL,
       bank_name TEXT NOT NULL DEFAULT 'Custom CSV',
       row_count INTEGER NOT NULL DEFAULT 0,
@@ -263,6 +497,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS bank_entries (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
       import_id TEXT NOT NULL REFERENCES bank_imports(id) ON DELETE CASCADE,
       booking_date TEXT NOT NULL,
       description TEXT NOT NULL,
@@ -272,7 +507,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       original_currency TEXT NOT NULL DEFAULT 'RON',
       fee_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
       is_fee_entry INTEGER NOT NULL DEFAULT 0,
-      entry_hash TEXT NOT NULL UNIQUE,
+      entry_hash TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'unmatched' CHECK (status IN ('unmatched', 'matched', 'ignored')),
       matched_transaction_id TEXT,
       raw_json TEXT,
@@ -280,6 +515,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS loans (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
       name TEXT NOT NULL,
       lender TEXT NOT NULL DEFAULT '',
       loan_type TEXT NOT NULL DEFAULT 'personal' CHECK (loan_type IN ('mortgage', 'personal', 'auto', 'shopping', 'other')),
@@ -344,6 +580,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS recurring_expenses (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
       type TEXT NOT NULL DEFAULT 'expense' CHECK (type IN ('income', 'expense')),
       name TEXT NOT NULL,
       merchant TEXT NOT NULL DEFAULT '',
@@ -384,6 +621,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS transactions (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
+      created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
       type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
       date TEXT NOT NULL,
       description TEXT NOT NULL,
@@ -415,6 +654,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS ai_usage_logs (
       id TEXT PRIMARY KEY,
+      user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE SET NULL,
       provider TEXT NOT NULL,
       model TEXT NOT NULL,
       feature TEXT NOT NULL,
@@ -431,6 +672,7 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     )`,
     `CREATE TABLE IF NOT EXISTS loan_ai_memory (
       id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
       raw_lender_key TEXT NOT NULL,
       canonical_lender TEXT NOT NULL,
       loan_type TEXT NOT NULL DEFAULT 'personal',
@@ -456,6 +698,24 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     const alterStatements = [
       "ALTER TABLE fx_rates ADD COLUMN IF NOT EXISTS rate_date TEXT",
       "ALTER TABLE fx_rates ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'seed'",
+      "ALTER TABLE categories ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE categories ADD COLUMN IF NOT EXISTS slug TEXT",
+      "ALTER TABLE cards ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE cards ADD COLUMN IF NOT EXISTS owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL",
+      "ALTER TABLE card_transfers ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE wallet_balances ADD COLUMN IF NOT EXISTS budget_id TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE currency_exchanges ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE receipts ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE bank_entries ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE bank_entries DROP CONSTRAINT IF EXISTS bank_entries_entry_hash_key",
+      "ALTER TABLE loans ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL",
+      "ALTER TABLE loan_ai_memory ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE",
+      "ALTER TABLE ai_usage_logs ADD COLUMN IF NOT EXISTS user_id TEXT REFERENCES users(id) ON DELETE SET NULL",
+      "ALTER TABLE ai_usage_logs ADD COLUMN IF NOT EXISTS budget_id TEXT REFERENCES budgets(id) ON DELETE SET NULL",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS exchange_rate_source TEXT NOT NULL DEFAULT 'manual'",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS exchange_rate_date TEXT",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS card_id TEXT REFERENCES cards(id) ON DELETE SET NULL",
@@ -484,9 +744,115 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     for (const stmt of alterStatements) {
       await db.execute(stmt);
     }
+
+    const walletPkCols = await db.queryAll<{ column_name: string }>(
+      `SELECT kcu.column_name
+       FROM information_schema.table_constraints tc
+       JOIN information_schema.key_column_usage kcu
+         ON tc.constraint_name = kcu.constraint_name
+        AND tc.table_schema = kcu.table_schema
+       WHERE tc.table_name = 'wallet_balances'
+         AND tc.table_schema = current_schema()
+         AND tc.constraint_type = 'PRIMARY KEY'`
+    );
+    if (walletPkCols.length > 0 && !walletPkCols.some((c) => c.column_name === "budget_id")) {
+      await db.execute("ALTER TABLE wallet_balances DROP CONSTRAINT IF EXISTS wallet_balances_pkey");
+      await db.execute("ALTER TABLE wallet_balances ADD PRIMARY KEY (budget_id, currency)");
+    }
   } else {
     await ensureSqliteColumn(db, "fx_rates", "rate_date", "TEXT");
     await ensureSqliteColumn(db, "fx_rates", "source", "TEXT NOT NULL DEFAULT 'seed'");
+    await ensureSqliteColumn(
+      db,
+      "categories",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(db, "categories", "slug", "TEXT");
+    await ensureSqliteColumn(
+      db,
+      "cards",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "cards",
+      "owner_user_id",
+      "TEXT REFERENCES users(id) ON DELETE SET NULL"
+    );
+    await ensureSqliteColumn(
+      db,
+      "card_transfers",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "currency_exchanges",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "receipts",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "bank_imports",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "bank_entries",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "loans",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "recurring_expenses",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "transactions",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "transactions",
+      "created_by_user_id",
+      "TEXT REFERENCES users(id) ON DELETE SET NULL"
+    );
+    await ensureSqliteColumn(
+      db,
+      "loan_ai_memory",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE CASCADE"
+    );
+    await ensureSqliteColumn(
+      db,
+      "ai_usage_logs",
+      "user_id",
+      "TEXT REFERENCES users(id) ON DELETE SET NULL"
+    );
+    await ensureSqliteColumn(
+      db,
+      "ai_usage_logs",
+      "budget_id",
+      "TEXT REFERENCES budgets(id) ON DELETE SET NULL"
+    );
     await ensureSqliteColumn(
       db,
       "transactions",
@@ -570,6 +936,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       await db.execute("PRAGMA foreign_keys = OFF");
       await db.execute(`CREATE TABLE cards_new (
         id TEXT PRIMARY KEY,
+        budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
+        owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
         name TEXT NOT NULL,
         card_type TEXT NOT NULL CHECK (card_type IN ('debit', 'credit', 'meal_ticket', 'vacation')),
         bank_name TEXT NOT NULL DEFAULT '',
@@ -583,11 +951,11 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       )`);
       await db.execute(
         `INSERT INTO cards_new (
-          id, name, card_type, bank_name, last4, currency,
+          id, budget_id, owner_user_id, name, card_type, bank_name, last4, currency,
           initial_balance_ron, credit_limit_ron, color, created_at, updated_at
         )
         SELECT
-          id, name, card_type, bank_name, last4, currency,
+          id, budget_id, owner_user_id, name, card_type, bank_name, last4, currency,
           initial_balance_ron, credit_limit_ron, color, created_at, updated_at
         FROM cards`
       );
@@ -595,13 +963,99 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       await db.execute("ALTER TABLE cards_new RENAME TO cards");
       await db.execute("PRAGMA foreign_keys = ON");
     }
+
+    const walletCols = (
+      await db.queryAll<{ name: string }>("PRAGMA table_info(wallet_balances)")
+    ).map((c) => c.name);
+    if (!walletCols.includes("budget_id")) {
+      await db.execute("PRAGMA foreign_keys = OFF");
+      await db.execute(`CREATE TABLE wallet_balances_new (
+        budget_id TEXT NOT NULL DEFAULT '',
+        currency TEXT NOT NULL,
+        initial_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
+        notes TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (budget_id, currency)
+      )`);
+      await db.execute(
+        `INSERT INTO wallet_balances_new (budget_id, currency, initial_balance, notes, updated_at)
+         SELECT '', currency, initial_balance, notes, updated_at FROM wallet_balances`
+      );
+      await db.execute("DROP TABLE wallet_balances");
+      await db.execute("ALTER TABLE wallet_balances_new RENAME TO wallet_balances");
+      await db.execute("PRAGMA foreign_keys = ON");
+    }
+
+    const bankEntriesSchema = await db.queryOne<{ sql: string }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bank_entries'"
+    );
+    if (
+      bankEntriesSchema?.sql &&
+      /entry_hash\s+TEXT\s+NOT\s+NULL\s+UNIQUE/i.test(bankEntriesSchema.sql)
+    ) {
+      await db.execute("PRAGMA foreign_keys = OFF");
+      await db.execute(`CREATE TABLE bank_entries_new (
+        id TEXT PRIMARY KEY,
+        budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
+        import_id TEXT NOT NULL REFERENCES bank_imports(id) ON DELETE CASCADE,
+        booking_date TEXT NOT NULL,
+        description TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('debit', 'credit')),
+        settled_ron DOUBLE PRECISION NOT NULL,
+        original_amount DOUBLE PRECISION,
+        original_currency TEXT NOT NULL DEFAULT 'RON',
+        fee_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
+        is_fee_entry INTEGER NOT NULL DEFAULT 0,
+        entry_hash TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'unmatched' CHECK (status IN ('unmatched', 'matched', 'ignored')),
+        matched_transaction_id TEXT,
+        raw_json TEXT,
+        created_at TEXT NOT NULL
+      )`);
+      await db.execute(
+        `INSERT INTO bank_entries_new (
+          id, budget_id, import_id, booking_date, description, direction, settled_ron,
+          original_amount, original_currency, fee_ron, is_fee_entry, entry_hash,
+          status, matched_transaction_id, raw_json, created_at
+        )
+        SELECT
+          id, budget_id, import_id, booking_date, description, direction, settled_ron,
+          original_amount, original_currency, fee_ron, is_fee_entry, entry_hash,
+          status, matched_transaction_id, raw_json, created_at
+        FROM bank_entries`
+      );
+      await db.execute("DROP TABLE bank_entries");
+      await db.execute("ALTER TABLE bank_entries_new RENAME TO bank_entries");
+      await db.execute("PRAGMA foreign_keys = ON");
+    }
   }
+
+  await db.execute(
+    "UPDATE categories SET slug = id WHERE slug IS NULL AND id LIKE 'cat_%'"
+  );
 
   await db.execute(
     "UPDATE recurring_occurrences SET settled_date = billed_date WHERE status = 'billed' AND transaction_id IS NOT NULL AND settled_date IS NULL"
   );
 
   const indexStatements = [
+    "CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_budget_members_user ON budget_members(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_budget_members_budget ON budget_members(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_invitations_email ON invitations(email)",
+    "CREATE INDEX IF NOT EXISTS idx_categories_budget ON categories(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_cards_budget ON cards(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_card_transfers_budget ON card_transfers(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_currency_exchanges_budget ON currency_exchanges(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_receipts_budget ON receipts(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_bank_imports_budget ON bank_imports(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_bank_entries_budget ON bank_entries(budget_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_bank_entries_budget_hash ON bank_entries(budget_id, entry_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_loans_budget ON loans(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_recurring_expenses_budget ON recurring_expenses(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_budget ON transactions(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_loan_ai_memory_budget ON loan_ai_memory(budget_id)",
     "CREATE INDEX IF NOT EXISTS idx_fx_rate_history_date ON fx_rate_history(rate_date DESC)",
     "CREATE INDEX IF NOT EXISTS idx_fx_rate_history_currency_date ON fx_rate_history(currency, rate_date DESC)",
     "CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date)",
@@ -636,14 +1090,19 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
 
   const now = new Date().toISOString();
 
-  const categoryCount = await db.queryOne<{ count: number }>(
-    "SELECT CAST(COUNT(*) AS INTEGER) as count FROM categories"
-  );
-  if (!categoryCount || categoryCount.count === 0) {
+  const [categoryCount, userCount] = await Promise.all([
+    db.queryOne<{ count: number }>(
+      "SELECT CAST(COUNT(*) AS INTEGER) as count FROM categories"
+    ),
+    db.queryOne<{ count: number }>(
+      "SELECT CAST(COUNT(*) AS INTEGER) as count FROM users"
+    ),
+  ]);
+  if ((!categoryCount || categoryCount.count === 0) && (!userCount || userCount.count === 0)) {
     for (const cat of DEFAULT_CATEGORIES) {
       await db.execute(
-        "INSERT INTO categories (id, name, type, color, monthly_limit_ron, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
-        [cat.id, cat.name, cat.type, cat.color, cat.monthly_limit_ron, now]
+        "INSERT INTO categories (id, budget_id, slug, name, type, color, monthly_limit_ron, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        [cat.id, null, cat.id, cat.name, cat.type, cat.color, cat.monthly_limit_ron, now]
       );
     }
   }
@@ -657,6 +1116,24 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
   }
 
   return db;
+}
+
+/** Seeds the default category set for a newly created budget. */
+export async function seedDefaultCategoriesForBudget(
+  db: DbClient,
+  budgetId: string,
+  useCanonicalIds = false
+): Promise<void> {
+  const now = new Date().toISOString();
+  for (const cat of DEFAULT_CATEGORIES) {
+    const id = useCanonicalIds ? cat.id : newId("cat");
+    await db.execute(
+      `INSERT INTO categories (id, budget_id, slug, name, type, color, monthly_limit_ron, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (id) DO NOTHING`,
+      [id, budgetId, cat.id, cat.name, cat.type, cat.color, cat.monthly_limit_ron, now]
+    );
+  }
 }
 
 export function newId(prefix: string): string {

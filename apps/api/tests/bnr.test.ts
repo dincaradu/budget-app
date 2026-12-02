@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createApp } from "../src/app";
 import { createDatabase, type DbClient } from "../src/db";
 import { parseBnrXml } from "../src/services/bnr";
+import { withAuthCookie } from "./testAuth";
 
 const SAMPLE_10DAYS_XML = `<?xml version="1.0" encoding="utf-8"?>
 <DataSet xmlns="http://www.bnr.ro/xsd" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.bnr.ro/xsd nbrfxrates.xsd">
@@ -72,7 +73,8 @@ async function req(
   path: string,
   init?: RequestInit
 ) {
-  const res = await app.handle(new Request(`http://localhost${path}`, init));
+  const authedInit = await withAuthCookie(app, init);
+  const res = await app.handle(new Request(`http://localhost${path}`, authedInit));
   const data = await res.json();
   return { status: res.status, data };
 }

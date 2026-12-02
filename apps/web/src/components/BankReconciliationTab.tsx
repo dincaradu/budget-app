@@ -181,12 +181,15 @@ export function BankReconciliationTab({
   }
 
   async function handleQuickCreate(entry: BankEntry) {
-    const defaultCat =
+    const preferredSlug =
       entry.is_fee_entry === 1
         ? "cat_fees"
         : entry.direction === "credit"
         ? "cat_other_income"
         : "cat_other";
+    const defaultCat =
+      categories.find((c) => c.id === preferredSlug || c.slug === preferredSlug)?.id ??
+      categories.find((c) => c.type === (entry.direction === "credit" ? "income" : "expense"))?.id;
     await api.createTxFromBankEntry(entry.id, {
       categoryId: defaultCat,
       cardId: entry.card_id ?? null,

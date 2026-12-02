@@ -49,21 +49,25 @@ export function ReceiptsTab({
   const [receiptDate, setReceiptDate] = useState("");
   const [currency, setCurrency] = useState("RON");
   const [total, setTotal] = useState("0");
-  const [categoryId, setCategoryId] = useState("cat_groceries");
+  const expenseCategories = categories.filter((c) => c.type === "expense");
+  const defaultGroceriesCatId =
+    expenseCategories.find((c) => c.id === "cat_groceries" || c.slug === "cat_groceries")?.id ??
+    expenseCategories[0]?.id ??
+    "";
+  const [categoryId, setCategoryId] = useState(defaultGroceriesCatId);
   const [cardId, setCardId] = useState("");
   const [notes, setNotes] = useState("");
   const [items, setItems] = useState<EditableItem[]>([]);
   const [saving, setSaving] = useState(false);
 
-  const expenseCategories = categories.filter((c) => c.type === "expense");
-
-  const loadIntoEditor = useCallback((r: Receipt, suggestedCat?: string) => {
-    setSelected(r);
-    setMerchant(r.merchant);
-    setReceiptDate(r.receipt_date);
-    setCurrency(r.currency || "RON");
-    setTotal(String(r.total || 0));
-    setCategoryId(suggestedCat ?? r.category_id ?? "cat_groceries");
+  const loadIntoEditor = useCallback(
+    (r: Receipt, suggestedCat?: string) => {
+      setSelected(r);
+      setMerchant(r.merchant);
+      setReceiptDate(r.receipt_date);
+      setCurrency(r.currency || "RON");
+      setTotal(String(r.total || 0));
+      setCategoryId(suggestedCat ?? r.category_id ?? defaultGroceriesCatId);
     setCardId(r.card_id ?? "");
     setNotes(r.notes || "");
     setItems(
@@ -75,7 +79,7 @@ export function ReceiptsTab({
         categoryTag: it.categoryTag ?? it.category_tag ?? "",
       }))
     );
-  }, []);
+  }, [defaultGroceriesCatId]);
 
   useEffect(() => {
     if (!selectedReceiptId) {
