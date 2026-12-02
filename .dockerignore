@@ -1,0 +1,15 @@
+.git
+.github
+node_modules
+apps/*/node_modules
+apps/web/dist
+apps/api/uploads
+apps/api/data
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+.vscode
+.DS_Store
+*.tsbuildinfo

@@ -1,7 +1,7 @@
 import { cors } from "@elysiajs/cors";
 import { Elysia, t } from "elysia";
-import { mkdirSync, rmSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
 import { newId, type CardType, type DbClient } from "./db";
 import { getBnrSyncStatus, syncBnrRates } from "./services/bnr";
 import {
@@ -82,6 +82,7 @@ import {
 export interface AppOptions {
   uploadsDir?: string;
   statementsDir?: string;
+  webDistDir?: string;
   bnrFetch?: typeof fetch;
   aiFetch?: typeof fetch;
 }
@@ -481,6 +482,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
       : resolve(import.meta.dir, "../uploads/statements"));
   mkdirSync(uploadsDir, { recursive: true });
   mkdirSync(statementsDir, { recursive: true });
+  const webDistDir = resolve(
+    options?.webDistDir ??
+      (process.env.WEB_DIST_DIR || resolve(import.meta.dir, "../../web/dist"))
+  );
+  const indexHtmlPath = join(webDistDir, "index.html");
+  const hasWebDist = existsSync(indexHtmlPath);
 
   function normalizeCardId(cardId?: string | null): string | null {
     if (!cardId) return null;
@@ -1592,7 +1599,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
     };
   }
 
-  return new Elysia()
+  const app = new Elysia()
     .use(cors())
     .get("/api/health", () => ({ ok: true, timestamp: new Date().toISOString() }))
 
@@ -6337,4 +6344,54 @@ export function createApp(db: DbClient, options?: AppOptions) {
         topMerchants,
       };
     });
+
+  if (hasWebDist) {
+    const serveWebApp = ({
+      request,
+      set,
+    }: {
+      request: Request;
+      set: { status?: number | string; headers: Record<string, string | number> };
+    }) => {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/api" || pathname.startsWith("/api/")) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(pathname);
+      } catch {
+        set.status = 400;
+        return { error: "Invalid path" };
+      }
+
+      const rel = decoded.replace(/^\/+/, "");
+      if (rel.length > 0) {
+        const candidate = resolve(webDistDir, rel);
+        if (!candidate.startsWith(webDistDir + sep)) {
+          set.status = 403;
+          return { error: "Forbidden" };
+        }
+        if (existsSync(candidate) && statSync(candidate).isFile()) {
+          set.headers["cache-control"] = rel.startsWith("assets/")
+            ? "public, max-age=31536000, immutable"
+            : "no-cache";
+          return Bun.file(candidate);
+        }
+        if (rel.startsWith("assets/") || /\.[a-z0-9]{1,8}$/i.test(rel)) {
+          set.status = 404;
+          return { error: "Not found" };
+        }
+      }
+
+      set.headers["cache-control"] = "no-cache";
+      return Bun.file(indexHtmlPath);
+    };
+
+    app.get("/", serveWebApp).get("/*", serveWebApp);
+  }
+
+  return app;
 }

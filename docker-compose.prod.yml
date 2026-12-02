@@ -1,0 +1,59 @@
+services:
+  budget-postgres:
+    image: postgres:16-alpine
+    container_name: budget-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-budget}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-budget}
+      POSTGRES_DB: ${POSTGRES_DB:-budget}
+    volumes:
+      - /mnt/services/budget/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-budget} -d ${POSTGRES_DB:-budget}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - default
+
+  budget:
+    image: ghcr.io/dincaradu/budget-app:latest
+    container_name: budget
+    restart: unless-stopped
+    depends_on:
+      budget-postgres:
+        condition: service_healthy
+    ports:
+      - "${BUDGET_PORT:-3003}:3001"
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://${POSTGRES_USER:-budget}:${POSTGRES_PASSWORD:-budget}@budget-postgres:5432/${POSTGRES_DB:-budget}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      SELF_HOSTED_BASE_URL: ${SELF_HOSTED_BASE_URL:-}
+      SELF_HOSTED_API_KEY: ${SELF_HOSTED_API_KEY:-}
+      SELF_HOSTED_MODEL: ${SELF_HOSTED_MODEL:-}
+    volumes:
+      - /mnt/services/budget/uploads:/app/apps/api/uploads
+    networks:
+      - default
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.budget.entrypoints=websecure"
+      - "traefik.http.routers.budget.middlewares=lan-only@docker"
+      - "traefik.http.routers.budget.rule=Host(`budget.b.dincaradu.ro`)"
+      - "traefik.http.routers.budget.tls.certresolver=ledns"
+      - "traefik.http.services.budget.loadbalancer.server.port=3001"
+      - "com.centurylinklabs.watchtower.enable=true"
+
+networks:
+  default:
+  proxy:
+    external: true
