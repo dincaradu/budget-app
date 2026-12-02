@@ -3,9 +3,11 @@ import {
   calculateMonthlyPayment,
   computeDueDate,
   generateAmortizationSchedule,
+  mergeLoanSchedule,
   normalizeCustomSchedule,
   recalculateForAprChange,
   recalculateForPrepayment,
+  type ScheduleInstallment,
 } from "../src/services/loans";
 import { parseLoanScheduleHeuristic } from "../src/services/loanScheduleParser";
 
@@ -421,5 +423,218 @@ Dobândă690 lei`;
     expect(parsed.installments.length).toBe(3);
     expect(parsed.installments.map((r) => r.installmentNumber)).toEqual([1, 2, 3]);
     expect(parsed.principal).toBe(117.6);
+  });
+
+  test("parses space-aligned tabular PDF text cleanly", () => {
+    const pdfText = `Banca Transilvania - Grafic de rambursare
+Nr   Data scadenta   Principal   Dobanda   Comision   Total
+1    2026-01-15      1000.00     500.00    10.00      1510.00
+2    2026-02-15      1010.00     490.00    10.00      1510.00
+3    2026-03-15      1020.00     480.00    10.00      1510.00`;
+
+    const parsed = parseLoanScheduleHeuristic(pdfText, { referenceDate: "2026-02-01" });
+    expect(parsed.installments.length).toBe(3);
+    expect(parsed.installments[0]).toMatchObject({
+      scheduledDueDate: "2026-01-15",
+      principalAmount: 1000,
+      interestAmount: 500,
+      feeAmount: 10,
+      totalAmount: 1510,
+    });
+    expect(parsed.installments[2].principalAmount).toBe(1020);
+  });
+});
+
+describe("mergeLoanSchedule helper", () => {
+  const makeExisting = (
+    id: string,
+    num: number,
+    date: string,
+    principal: number,
+    interest: number,
+    status: "scheduled" | "delayed" | "paid" = "scheduled",
+    opts?: {
+      delayedDueDate?: string | null;
+      paidDate?: string | null;
+      transactionId?: string | null;
+    }
+  ): ScheduleInstallment => ({
+    id,
+    installmentNumber: num,
+    scheduledDueDate: date,
+    delayedDueDate: opts?.delayedDueDate ?? null,
+    effectiveDueDate: opts?.delayedDueDate ?? date,
+    principalAmount: principal,
+    interestAmount: interest,
+    feeAmount: 0,
+    totalAmount: principal + interest,
+    remainingBalance: 0,
+    aprApplied: 5.5,
+    status,
+    paidDate: opts?.paidDate ?? (status === "paid" ? date : null),
+    transactionId: opts?.transactionId ?? null,
+    notes: status === "paid" ? "Settled via card" : "",
+  });
+
+  test("backfills historical & future installments while keeping paid rows completely untouched", () => {
+    const existing: ScheduleInstallment[] = [
+      makeExisting("li_paid_mar", 1, "2026-03-15", 999, 111, "paid", {
+        paidDate: "2026-03-16",
+        transactionId: "tx_settled_1",
+      }),
+      makeExisting("li_unpaid_apr", 2, "2026-04-15", 1000, 400, "scheduled"),
+    ];
+
+    const res = mergeLoanSchedule({
+      existingInstallments: existing,
+      referenceDate: "2026-05-01",
+      markUnrecordedPastAsPaid: true,
+      incomingInstallments: [
+        { scheduledDueDate: "2026-01-15", principalAmount: 950, interestAmount: 450, feeAmount: 0 },
+        { scheduledDueDate: "2026-02-15", principalAmount: 960, interestAmount: 440, feeAmount: 0 },
+        { scheduledDueDate: "2026-03-15", principalAmount: 970, interestAmount: 430, feeAmount: 0 },
+        { scheduledDueDate: "2026-04-15", principalAmount: 980, interestAmount: 420, feeAmount: 5 },
+        { scheduledDueDate: "2026-05-15", principalAmount: 990, interestAmount: 410, feeAmount: 5 },
+        { scheduledDueDate: "2026-06-15", principalAmount: 1000, interestAmount: 400, feeAmount: 5 },
+      ],
+    });
+
+    expect(res.summary.keptPaidCount).toBe(1);
+    expect(res.summary.skippedPaidMatchesCount).toBe(1);
+    expect(res.summary.updatedCount).toBe(1);
+    expect(res.summary.addedCount).toBe(4);
+    expect(res.summary.addedPastPaidCount).toBe(2);
+    expect(res.summary.addedScheduledCount).toBe(2);
+    expect(res.summary.removedCount).toBe(0);
+    expect(res.mergedInstallments.length).toBe(6);
+
+    // Sequential numbering 1..6
+    expect(res.mergedInstallments.map((r) => r.installmentNumber)).toEqual([1, 2, 3, 4, 5, 6]);
+
+    // Unrecorded past rows (Jan, Feb) defaulted to history-only paid with transactionId: null
+    expect(res.mergedInstallments[0]).toMatchObject({
+      scheduledDueDate: "2026-01-15",
+      status: "paid",
+      paidDate: "2026-01-15",
+      transactionId: null,
+      principalAmount: 950,
+    });
+    expect(res.mergedInstallments[1]).toMatchObject({
+      scheduledDueDate: "2026-02-15",
+      status: "paid",
+      paidDate: "2026-02-15",
+      transactionId: null,
+      principalAmount: 960,
+    });
+
+    // Existing paid row (Mar) kept untouched with original amounts, paidDate, and transactionId
+    expect(res.mergedInstallments[2]).toMatchObject({
+      id: "li_paid_mar",
+      scheduledDueDate: "2026-03-15",
+      principalAmount: 999,
+      interestAmount: 111,
+      status: "paid",
+      paidDate: "2026-03-16",
+      transactionId: "tx_settled_1",
+      notes: "Settled via card",
+    });
+
+    // Existing unpaid row (Apr) updated in-place
+    expect(res.mergedInstallments[3]).toMatchObject({
+      id: "li_unpaid_apr",
+      scheduledDueDate: "2026-04-15",
+      principalAmount: 980,
+      interestAmount: 420,
+      feeAmount: 5,
+      totalAmount: 1405,
+      status: "scheduled",
+    });
+
+    // Future rows (May, Jun) added as scheduled
+    expect(res.mergedInstallments[4].status).toBe("scheduled");
+    expect(res.mergedInstallments[5].status).toBe("scheduled");
+    expect(res.mergedInstallments[5].remainingBalance).toBe(0);
+    expect(res.mergedInstallments[0].remainingBalance).toBe(960 + 999 + 980 + 990 + 1000);
+  });
+
+  test("supports future-only refinance upload: preserves paid and earlier unpaid rows, trims shorter tail", () => {
+    const existing: ScheduleInstallment[] = [
+      makeExisting("li_1", 1, "2026-01-15", 1000, 500, "paid", { transactionId: "tx_1" }),
+      makeExisting("li_2", 2, "2026-02-15", 1000, 490, "scheduled"),
+      makeExisting("li_3", 3, "2026-03-15", 1000, 480, "scheduled"),
+      makeExisting("li_4", 4, "2026-04-15", 1000, 470, "scheduled"),
+      makeExisting("li_5", 5, "2026-05-15", 1000, 460, "scheduled"),
+    ];
+
+    const res = mergeLoanSchedule({
+      existingInstallments: existing,
+      referenceDate: "2026-02-01",
+      incomingInstallments: [
+        { scheduledDueDate: "2026-03-15", principalAmount: 1500, interestAmount: 300, feeAmount: 0 },
+        { scheduledDueDate: "2026-04-15", principalAmount: 1500, interestAmount: 290, feeAmount: 0 },
+      ],
+    });
+
+    expect(res.summary.keptPaidCount).toBe(1);
+    expect(res.summary.keptEarlierUnpaidCount).toBe(1);
+    expect(res.summary.updatedCount).toBe(2);
+    expect(res.summary.removedCount).toBe(1);
+    expect(res.removedInstallmentIds).toEqual(["li_5"]);
+    expect(res.mergedInstallments.length).toBe(4);
+    expect(res.mergedInstallments[1]).toMatchObject({
+      id: "li_2",
+      principalAmount: 1000,
+      interestAmount: 490,
+      status: "scheduled",
+    });
+    expect(res.mergedInstallments[2]).toMatchObject({
+      id: "li_3",
+      principalAmount: 1500,
+      interestAmount: 300,
+    });
+    expect(res.mergedInstallments[3].remainingBalance).toBe(0);
+  });
+
+  test("preserves valid delayedDueDate on matched unpaid delayed installment", () => {
+    const existing: ScheduleInstallment[] = [
+      makeExisting("li_delayed", 1, "2026-06-15", 1000, 200, "delayed", {
+        delayedDueDate: "2026-06-25",
+      }),
+    ];
+
+    const res = mergeLoanSchedule({
+      existingInstallments: existing,
+      referenceDate: "2026-06-01",
+      incomingInstallments: [
+        { scheduledDueDate: "2026-06-15", principalAmount: 1100, interestAmount: 180, feeAmount: 0 },
+      ],
+    });
+
+    expect(res.mergedInstallments[0]).toMatchObject({
+      id: "li_delayed",
+      scheduledDueDate: "2026-06-15",
+      delayedDueDate: "2026-06-25",
+      effectiveDueDate: "2026-06-25",
+      status: "delayed",
+      principalAmount: 1100,
+      interestAmount: 180,
+    });
+  });
+
+  test("keeps unrecorded past rows as scheduled when markUnrecordedPastAsPaid is false", () => {
+    const res = mergeLoanSchedule({
+      existingInstallments: [],
+      referenceDate: "2026-05-01",
+      markUnrecordedPastAsPaid: false,
+      incomingInstallments: [
+        { scheduledDueDate: "2026-01-15", principalAmount: 500, interestAmount: 50, feeAmount: 0 },
+        { scheduledDueDate: "2026-06-15", principalAmount: 500, interestAmount: 45, feeAmount: 0 },
+      ],
+    });
+
+    expect(res.summary.addedPastPaidCount).toBe(0);
+    expect(res.summary.addedScheduledCount).toBe(2);
+    expect(res.mergedInstallments[0].status).toBe("scheduled");
+    expect(res.mergedInstallments[0].paidDate).toBeNull();
   });
 });

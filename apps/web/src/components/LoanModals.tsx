@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
   CalendarClock,
   CheckCircle2,
   FastForward,
   FileText,
   Loader2,
+  Lock,
   Percent,
   Plus,
   RotateCcw,
@@ -25,6 +27,7 @@ import type {
   LoanDetail,
   LoanInstallment,
   LoanPrefillAdjustment,
+  LoanScheduleMergeSummary,
   LoanScheduleMode,
   LoanType,
   ParsedLoanScheduleResult,
@@ -120,9 +123,11 @@ function formatBytes(bytes: number): string {
 
 /** Modal to paste loan schedule text or upload one or more PDF/CSV/TXT/image documents for AI extraction & prefill. */
 export function LoanImportModal({
+  targetLoan,
   onClose,
   onParsed,
 }: {
+  targetLoan?: { id: string; name: string } | null;
   onClose: () => void;
   onParsed: (result: ParsedLoanScheduleResult) => void;
 }) {
@@ -184,6 +189,7 @@ export function LoanImportModal({
         files,
         expectedInstallments:
           Number.isFinite(parsedCount) && parsedCount >= 1 ? Math.floor(parsedCount) : null,
+        loanId: targetLoan?.id,
       });
       onParsed(result);
     } catch (err) {
@@ -212,11 +218,12 @@ export function LoanImportModal({
             </div>
             <div>
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Import Loan Schedule
+                {targetLoan ? `Update Schedule with AI — ${targetLoan.name}` : "Import Loan Schedule"}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Paste a month-by-month payment list or upload one or more PDFs, CSVs, TXT files, or
-                screenshots to extract and prefill your loan.
+                {targetLoan
+                  ? "Paste a month-by-month breakdown or upload PDFs, CSVs, TXT files, or screenshots. Already paid/settled installments stay untouched, and unrecorded past rows default to history-only."
+                  : "Paste a month-by-month payment list or upload one or more PDFs, CSVs, TXT files, or screenshots to extract and prefill your loan."}
               </p>
             </div>
           </div>
@@ -396,7 +403,7 @@ export function LoanImportModal({
               ) : (
                 <>
                   <Sparkles className="h-3.5 w-3.5" />
-                  Extract & Prefill Loan
+                  {targetLoan ? "Extract & Preview Update" : "Extract & Prefill Loan"}
                 </>
               )}
             </button>
@@ -2423,6 +2430,1063 @@ export function PayLoanInstallmentDialog({
             </button>
           </div>
         </form>
+      </div>
+    </div>
+  );
+}
+
+export interface LoanMergeRowDraft {
+  key: string;
+  scheduledDueDate: string;
+  principalAmount: string;
+  interestAmount: string;
+  feeAmount: string;
+  status: "scheduled" | "paid";
+  paidDate: string | null;
+  isEstimated?: boolean;
+  notes: string;
+  isPastCandidate: boolean;
+}
+
+export type LoanMergePreviewAction =
+  | "kept_paid"
+  | "kept_unpaid"
+  | "updated"
+  | "added"
+  | "removed";
+
+export interface LoanMergePreviewRow {
+  action: LoanMergePreviewAction;
+  draftIndex: number | null;
+  existingInstallment: LoanInstallment | null;
+  scheduledDueDate: string;
+  effectiveDueDate: string;
+  principalAmount: number;
+  interestAmount: number;
+  feeAmount: number;
+  totalAmount: number;
+  remainingBalance: number;
+  status: "scheduled" | "delayed" | "paid";
+  paidDate: string | null;
+  hasTransaction: boolean;
+  isEstimated?: boolean;
+  isPast?: boolean;
+}
+
+export interface LoanMergePreviewResult {
+  rows: LoanMergePreviewRow[];
+  summary: LoanScheduleMergeSummary;
+}
+
+/**
+ * Pure client-side preview calculation mirroring backend `mergeLoanSchedule` rules
+ * so edits and history-only toggles update diff counts and balances immediately.
+ */
+export function computeLoanMergePreview(params: {
+  existingInstallments: LoanInstallment[];
+  drafts: LoanMergeRowDraft[];
+  totalPrepaidPrincipal?: number;
+  trackPaymentsFrom?: string | null;
+  referenceDate?: string;
+}): LoanMergePreviewResult {
+  const refDate = params.referenceDate ?? todayIso();
+  const trackPaymentsFrom = params.trackPaymentsFrom?.trim() || null;
+
+  const existingSorted = [...params.existingInstallments].sort(
+    (a, b) =>
+      a.scheduled_due_date.localeCompare(b.scheduled_due_date) ||
+      a.installment_number - b.installment_number
+  );
+
+  const validDrafts = params.drafts
+    .map((draft, draftIndex) => ({ draft, draftIndex }))
+    .filter(({ draft }) => /^\d{4}-\d{2}-\d{2}$/.test(draft.scheduledDueDate.trim()));
+
+  const dedupedByDate = new Map<string, { draft: LoanMergeRowDraft; draftIndex: number }>();
+  for (const item of validDrafts) {
+    dedupedByDate.set(item.draft.scheduledDueDate.trim(), item);
+  }
+
+  const incoming = [...dedupedByDate.values()].sort((a, b) =>
+    a.draft.scheduledDueDate.localeCompare(b.draft.scheduledDueDate)
+  );
+
+  const remainingPrincipalBefore = round2(
+    existingSorted
+      .filter((r) => r.status !== "paid")
+      .reduce((sum, r) => sum + Number(r.principal_amount), 0)
+  );
+  const remainingInterestBefore = round2(
+    existingSorted
+      .filter((r) => r.status !== "paid")
+      .reduce((sum, r) => sum + Number(r.interest_amount), 0)
+  );
+
+  if (incoming.length === 0) {
+    const keptRows: LoanMergePreviewRow[] = existingSorted.map((r) => ({
+      action: r.status === "paid" ? "kept_paid" : "kept_unpaid",
+      draftIndex: null,
+      existingInstallment: r,
+      scheduledDueDate: r.scheduled_due_date,
+      effectiveDueDate: r.effective_due_date,
+      principalAmount: round2(Number(r.principal_amount)),
+      interestAmount: round2(Number(r.interest_amount)),
+      feeAmount: round2(Number(r.fee_amount)),
+      totalAmount: round2(Number(r.total_amount)),
+      remainingBalance: round2(Number(r.remaining_balance)),
+      status: r.status,
+      paidDate: r.paid_date,
+      hasTransaction: Boolean(r.transaction_id),
+    }));
+    const newPrincipal = round2(
+      keptRows.reduce((sum, r) => sum + r.principalAmount, 0) +
+        Math.max(0, Number(params.totalPrepaidPrincipal) || 0)
+    );
+    return {
+      rows: keptRows,
+      summary: {
+        keptPaidCount: keptRows.filter((r) => r.action === "kept_paid").length,
+        skippedPaidMatchesCount: 0,
+        keptEarlierUnpaidCount: keptRows.filter((r) => r.action === "kept_unpaid").length,
+        updatedCount: 0,
+        addedCount: 0,
+        addedPastPaidCount: 0,
+        addedScheduledCount: 0,
+        removedCount: 0,
+        totalInstallmentsBefore: existingSorted.length,
+        totalInstallmentsAfter: keptRows.length,
+        remainingPrincipalBefore,
+        remainingPrincipalAfter: remainingPrincipalBefore,
+        remainingInterestBefore,
+        remainingInterestAfter: remainingInterestBefore,
+        newPrincipal,
+        earliestStartDate: keptRows[0]?.scheduledDueDate ?? null,
+      },
+    };
+  }
+
+  const firstIncomingMonth = incoming[0].draft.scheduledDueDate.slice(0, 7);
+  const existingPaid = existingSorted.filter((r) => r.status === "paid");
+  const existingUnpaidBefore = existingSorted.filter(
+    (r) => r.status !== "paid" && r.scheduled_due_date.slice(0, 7) < firstIncomingMonth
+  );
+  const existingUnpaidInRange = existingSorted.filter(
+    (r) => r.status !== "paid" && r.scheduled_due_date.slice(0, 7) >= firstIncomingMonth
+  );
+
+  interface PoolEntry {
+    row: LoanInstallment;
+    used: boolean;
+  }
+
+  const buildPool = (rows: LoanInstallment[]) => {
+    const byDate = new Map<string, PoolEntry[]>();
+    const byMonth = new Map<string, PoolEntry[]>();
+    const entries: PoolEntry[] = rows.map((row) => ({ row, used: false }));
+    for (const entry of entries) {
+      const dateKey = entry.row.scheduled_due_date;
+      const monthKey = dateKey.slice(0, 7);
+      const dateList = byDate.get(dateKey);
+      if (dateList) dateList.push(entry);
+      else byDate.set(dateKey, [entry]);
+      const monthList = byMonth.get(monthKey);
+      if (monthList) monthList.push(entry);
+      else byMonth.set(monthKey, [entry]);
+    }
+    return { entries, byDate, byMonth };
+  };
+
+  const consumeMatch = (
+    pool: ReturnType<typeof buildPool>,
+    dueDate: string
+  ): LoanInstallment | null => {
+    const exactList = pool.byDate.get(dueDate);
+    if (exactList) {
+      for (const entry of exactList) {
+        if (!entry.used) {
+          entry.used = true;
+          return entry.row;
+        }
+      }
+    }
+    const monthList = pool.byMonth.get(dueDate.slice(0, 7));
+    if (monthList) {
+      for (const entry of monthList) {
+        if (!entry.used) {
+          entry.used = true;
+          return entry.row;
+        }
+      }
+    }
+    return null;
+  };
+
+  const paidPool = buildPool(existingPaid);
+  const unpaidPool = buildPool(existingUnpaidInRange);
+
+  const survivingRows: LoanMergePreviewRow[] = [];
+
+  for (const r of existingPaid) {
+    survivingRows.push({
+      action: "kept_paid",
+      draftIndex: null,
+      existingInstallment: r,
+      scheduledDueDate: r.scheduled_due_date,
+      effectiveDueDate: r.effective_due_date,
+      principalAmount: round2(Number(r.principal_amount)),
+      interestAmount: round2(Number(r.interest_amount)),
+      feeAmount: round2(Number(r.fee_amount)),
+      totalAmount: round2(Number(r.total_amount)),
+      remainingBalance: 0,
+      status: "paid",
+      paidDate: r.paid_date,
+      hasTransaction: Boolean(r.transaction_id),
+    });
+  }
+
+  for (const r of existingUnpaidBefore) {
+    survivingRows.push({
+      action: "kept_unpaid",
+      draftIndex: null,
+      existingInstallment: r,
+      scheduledDueDate: r.scheduled_due_date,
+      effectiveDueDate: r.effective_due_date,
+      principalAmount: round2(Number(r.principal_amount)),
+      interestAmount: round2(Number(r.interest_amount)),
+      feeAmount: round2(Number(r.fee_amount)),
+      totalAmount: round2(Number(r.total_amount)),
+      remainingBalance: 0,
+      status: r.status,
+      paidDate: null,
+      hasTransaction: Boolean(r.transaction_id),
+    });
+  }
+
+  let skippedPaidMatchesCount = 0;
+  let updatedCount = 0;
+  let addedCount = 0;
+  let addedPastPaidCount = 0;
+  let addedScheduledCount = 0;
+
+  for (const { draft, draftIndex } of incoming) {
+    const dueDate = draft.scheduledDueDate.trim();
+    const principalAmount = round2(Math.max(0, Number(draft.principalAmount) || 0));
+    const interestAmount = round2(Math.max(0, Number(draft.interestAmount) || 0));
+    const feeAmount = round2(Math.max(0, Number(draft.feeAmount) || 0));
+    const totalAmount = round2(principalAmount + interestAmount + feeAmount);
+
+    const paidMatch = consumeMatch(paidPool, dueDate);
+    if (paidMatch) {
+      skippedPaidMatchesCount++;
+      continue;
+    }
+
+    const unpaidMatch = consumeMatch(unpaidPool, dueDate);
+    if (unpaidMatch) {
+      updatedCount++;
+      if (draft.status === "paid") {
+        survivingRows.push({
+          action: "updated",
+          draftIndex,
+          existingInstallment: unpaidMatch,
+          scheduledDueDate: dueDate,
+          effectiveDueDate: dueDate,
+          principalAmount,
+          interestAmount,
+          feeAmount,
+          totalAmount,
+          remainingBalance: 0,
+          status: "paid",
+          paidDate: draft.paidDate || dueDate,
+          hasTransaction: false,
+          isEstimated: draft.isEstimated,
+        });
+      } else {
+        const keptDelay =
+          unpaidMatch.delayed_due_date && unpaidMatch.delayed_due_date >= dueDate
+            ? unpaidMatch.delayed_due_date
+            : null;
+        survivingRows.push({
+          action: "updated",
+          draftIndex,
+          existingInstallment: unpaidMatch,
+          scheduledDueDate: dueDate,
+          effectiveDueDate: keptDelay ?? dueDate,
+          principalAmount,
+          interestAmount,
+          feeAmount,
+          totalAmount,
+          remainingBalance: 0,
+          status: keptDelay ? "delayed" : "scheduled",
+          paidDate: null,
+          hasTransaction: false,
+          isEstimated: draft.isEstimated,
+        });
+      }
+      continue;
+    }
+
+    const isPast =
+      dueDate < refDate || Boolean(trackPaymentsFrom && dueDate < trackPaymentsFrom);
+    addedCount++;
+    if (draft.status === "paid") addedPastPaidCount++;
+    else addedScheduledCount++;
+
+    survivingRows.push({
+      action: "added",
+      draftIndex,
+      existingInstallment: null,
+      scheduledDueDate: dueDate,
+      effectiveDueDate: dueDate,
+      principalAmount,
+      interestAmount,
+      feeAmount,
+      totalAmount,
+      remainingBalance: 0,
+      status: draft.status,
+      paidDate: draft.status === "paid" ? draft.paidDate || dueDate : null,
+      hasTransaction: false,
+      isEstimated: draft.isEstimated,
+      isPast,
+    });
+  }
+
+  const removedRows: LoanMergePreviewRow[] = [];
+  for (const entry of unpaidPool.entries) {
+    if (!entry.used) {
+      const r = entry.row;
+      removedRows.push({
+        action: "removed",
+        draftIndex: null,
+        existingInstallment: r,
+        scheduledDueDate: r.scheduled_due_date,
+        effectiveDueDate: r.effective_due_date,
+        principalAmount: round2(Number(r.principal_amount)),
+        interestAmount: round2(Number(r.interest_amount)),
+        feeAmount: round2(Number(r.fee_amount)),
+        totalAmount: round2(Number(r.total_amount)),
+        remainingBalance: round2(Number(r.remaining_balance)),
+        status: r.status,
+        paidDate: r.paid_date,
+        hasTransaction: Boolean(r.transaction_id),
+      });
+    }
+  }
+
+  survivingRows.sort(
+    (a, b) =>
+      a.scheduledDueDate.localeCompare(b.scheduledDueDate) ||
+      a.effectiveDueDate.localeCompare(b.effectiveDueDate) ||
+      (a.existingInstallment?.installment_number ?? 0) -
+        (b.existingInstallment?.installment_number ?? 0)
+  );
+
+  let runningBalance = 0;
+  for (let i = survivingRows.length - 1; i >= 0; i--) {
+    survivingRows[i].remainingBalance = round2(runningBalance);
+    runningBalance = round2(runningBalance + survivingRows[i].principalAmount);
+  }
+
+  const allRows = [...survivingRows, ...removedRows].sort(
+    (a, b) =>
+      a.scheduledDueDate.localeCompare(b.scheduledDueDate) ||
+      a.effectiveDueDate.localeCompare(b.effectiveDueDate)
+  );
+
+  const remainingPrincipalAfter = round2(
+    survivingRows
+      .filter((r) => r.status !== "paid")
+      .reduce((sum, r) => sum + r.principalAmount, 0)
+  );
+  const remainingInterestAfter = round2(
+    survivingRows
+      .filter((r) => r.status !== "paid")
+      .reduce((sum, r) => sum + r.interestAmount, 0)
+  );
+  const newPrincipal = round2(
+    survivingRows.reduce((sum, r) => sum + r.principalAmount, 0) +
+      Math.max(0, Number(params.totalPrepaidPrincipal) || 0)
+  );
+
+  return {
+    rows: allRows,
+    summary: {
+      keptPaidCount: existingPaid.length,
+      skippedPaidMatchesCount,
+      keptEarlierUnpaidCount: existingUnpaidBefore.length,
+      updatedCount,
+      addedCount,
+      addedPastPaidCount,
+      addedScheduledCount,
+      removedCount: removedRows.length,
+      totalInstallmentsBefore: existingSorted.length,
+      totalInstallmentsAfter: survivingRows.length,
+      remainingPrincipalBefore,
+      remainingPrincipalAfter,
+      remainingInterestBefore,
+      remainingInterestAfter,
+      newPrincipal,
+      earliestStartDate: survivingRows[0]?.scheduledDueDate ?? null,
+    },
+  };
+}
+
+type MergePreviewFilter = "all" | "changes" | "kept_paid" | "added" | "updated" | "removed";
+
+/** Review and edit modal before applying an AI-extracted schedule update onto an existing loan. */
+export function LoanScheduleMergeModal({
+  loanDetail,
+  parsed,
+  onClose,
+  onBack,
+  onApplied,
+}: {
+  loanDetail: LoanDetail;
+  parsed: ParsedLoanScheduleResult;
+  onClose: () => void;
+  onBack: () => void;
+  onApplied: (updated: LoanDetail) => void;
+}) {
+  const { loan, installments: existingInstallments } = loanDetail;
+  const refDate = useMemo(() => todayIso(), []);
+  const trackPaymentsFrom = loan.track_payments_from ?? null;
+
+  const [markPastAsHistoryPaid, setMarkPastAsHistoryPaid] = useState(true);
+  const [filter, setFilter] = useState<MergePreviewFilter>("all");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [drafts, setDrafts] = useState<LoanMergeRowDraft[]>(() => {
+    const unpaidPool = existingInstallments
+      .filter((r) => r.status !== "paid")
+      .map((r) => ({
+        date: r.scheduled_due_date,
+        month: r.scheduled_due_date.slice(0, 7),
+        used: false,
+      }));
+    const matchesExistingUnpaid = (dueDate: string): boolean => {
+      const exact = unpaidPool.find((e) => !e.used && e.date === dueDate);
+      if (exact) {
+        exact.used = true;
+        return true;
+      }
+      const ym = dueDate.slice(0, 7);
+      const byMonth = unpaidPool.find((e) => !e.used && e.month === ym);
+      if (byMonth) {
+        byMonth.used = true;
+        return true;
+      }
+      return false;
+    };
+
+    return parsed.installments.map((inst, idx) => {
+      const inPast =
+        inst.scheduledDueDate < refDate ||
+        Boolean(trackPaymentsFrom && inst.scheduledDueDate < trackPaymentsFrom);
+      const isExistingUnpaid = matchesExistingUnpaid(inst.scheduledDueDate);
+      const isPastCandidate = inPast && !isExistingUnpaid;
+      const initialStatus: "scheduled" | "paid" =
+        inst.status === "paid" || isPastCandidate ? "paid" : "scheduled";
+      return {
+        key: `${inst.scheduledDueDate}_${idx}`,
+        scheduledDueDate: inst.scheduledDueDate,
+        principalAmount: String(inst.principalAmount),
+        interestAmount: String(inst.interestAmount),
+        feeAmount: String(inst.feeAmount),
+        status: initialStatus,
+        paidDate: initialStatus === "paid" ? inst.paidDate || inst.scheduledDueDate : null,
+        isEstimated: inst.isEstimated,
+        notes: inst.notes ?? "",
+        isPastCandidate,
+      };
+    });
+  });
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !saving) onClose();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, saving]);
+
+  const preview = useMemo(
+    () =>
+      computeLoanMergePreview({
+        existingInstallments,
+        drafts,
+        totalPrepaidPrincipal: loan.total_prepaid_amount,
+        trackPaymentsFrom,
+        referenceDate: refDate,
+      }),
+    [existingInstallments, drafts, loan.total_prepaid_amount, trackPaymentsFrom, refDate]
+  );
+
+  const filteredRows = useMemo(() => {
+    return preview.rows.filter((row) => {
+      if (filter === "changes") {
+        return row.action === "added" || row.action === "updated" || row.action === "removed";
+      }
+      if (filter === "kept_paid") return row.action === "kept_paid";
+      if (filter === "added") return row.action === "added";
+      if (filter === "updated") return row.action === "updated";
+      if (filter === "removed") return row.action === "removed";
+      return true;
+    });
+  }, [preview.rows, filter]);
+
+  function handleToggleMasterPastPaid(checked: boolean) {
+    setMarkPastAsHistoryPaid(checked);
+    setDrafts((prev) =>
+      prev.map((d) => {
+        if (!d.isPastCandidate) return d;
+        const nextStatus: "scheduled" | "paid" = checked ? "paid" : "scheduled";
+        return {
+          ...d,
+          status: nextStatus,
+          paidDate: nextStatus === "paid" ? d.paidDate || d.scheduledDueDate : null,
+        };
+      })
+    );
+  }
+
+  async function handleApply() {
+    setError(null);
+    if (drafts.length === 0) {
+      setError("At least one installment row is required.");
+      return;
+    }
+
+    const payloadInstallments: CustomInstallmentInput[] = [];
+    for (let i = 0; i < drafts.length; i++) {
+      const d = drafts[i];
+      const dueDate = d.scheduledDueDate.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+        setError(`Row #${i + 1} has an invalid due date (expected YYYY-MM-DD).`);
+        return;
+      }
+      const p = Math.max(0, Number(d.principalAmount) || 0);
+      const intr = Math.max(0, Number(d.interestAmount) || 0);
+      const fee = Math.max(0, Number(d.feeAmount) || 0);
+      if (p + intr + fee <= 0 && d.status !== "paid") {
+        setError(`Row #${i + 1} (${dueDate}) must have a total greater than 0.`);
+        return;
+      }
+      payloadInstallments.push({
+        installmentNumber: i + 1,
+        scheduledDueDate: dueDate,
+        principalAmount: round2(p),
+        interestAmount: round2(intr),
+        feeAmount: round2(fee),
+        status: d.status,
+        paidDate: d.status === "paid" ? d.paidDate || dueDate : null,
+        notes: d.notes.trim(),
+      });
+    }
+
+    setSaving(true);
+    try {
+      const updated = await api.importLoanSchedule(loan.id, {
+        installments: payloadInstallments,
+        markUnrecordedPastAsPaid: false,
+        referenceDate: refDate,
+        annualInterestRate:
+          parsed.annualInterestRate > 0 ? parsed.annualInterestRate : undefined,
+      });
+      onApplied(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to apply schedule update");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const { summary } = preview;
+  const parserLabel =
+    parsed.parser === "gemini"
+      ? "Gemini AI"
+      : parsed.parser === "openai"
+        ? "OpenAI"
+        : parsed.parser === "self_hosted"
+          ? "Self-Hosted AI"
+          : "Smart Parser";
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-black/70 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="w-full max-w-5xl rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4 max-h-[92vh] flex flex-col"
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400">
+              <Sparkles className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Review Schedule Update — {loan.name}
+                </h3>
+                <span className="rounded-full bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-700 dark:text-indigo-300">
+                  {parserLabel}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Extracted {parsed.installments.length} rows from {parsed.sourceLabel}. Review how
+                they merge with your existing schedule before applying.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Notices & Warnings */}
+        <div className="space-y-2 shrink-0">
+          {loan.schedule_mode === "generated" && (
+            <div className="flex items-start gap-2 rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 px-3 py-2 text-xs text-indigo-800 dark:text-indigo-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-indigo-600 dark:text-indigo-400" />
+              <span>
+                Applying an exact uploaded breakdown will switch this loan from{" "}
+                <strong>Auto Amortization</strong> to <strong>Custom Schedule</strong>.
+              </span>
+            </div>
+          )}
+
+          {parsed.warnings.length > 0 && (
+            <div className="space-y-1 max-h-24 overflow-y-auto">
+              {parsed.warnings.map((w, i) => (
+                <div
+                  key={i}
+                  className="flex items-start gap-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+                >
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Diff Badges + Before/After Summary */}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5 space-y-3 shrink-0">
+          <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2.5 py-0.5 text-emerald-800 dark:text-emerald-300">
+              <Lock className="h-3 w-3" />
+              {summary.keptPaidCount} paid kept untouched
+              {summary.skippedPaidMatchesCount > 0
+                ? ` (${summary.skippedPaidMatchesCount} matched in upload skipped)`
+                : ""}
+            </span>
+            {summary.updatedCount > 0 && (
+              <span className="rounded-full bg-indigo-100 dark:bg-indigo-950/70 px-2.5 py-0.5 text-indigo-800 dark:text-indigo-300">
+                {summary.updatedCount} unpaid updated
+              </span>
+            )}
+            {summary.addedPastPaidCount > 0 && (
+              <span className="rounded-full bg-sky-100 dark:bg-sky-950/70 px-2.5 py-0.5 text-sky-800 dark:text-sky-300">
+                +{summary.addedPastPaidCount} past added (history-only)
+              </span>
+            )}
+            {summary.addedScheduledCount > 0 && (
+              <span className="rounded-full bg-sky-100 dark:bg-sky-950/70 px-2.5 py-0.5 text-sky-800 dark:text-sky-300">
+                +{summary.addedScheduledCount} upcoming added
+              </span>
+            )}
+            {summary.keptEarlierUnpaidCount > 0 && (
+              <span className="rounded-full bg-slate-200 dark:bg-slate-700 px-2.5 py-0.5 text-slate-700 dark:text-slate-200">
+                {summary.keptEarlierUnpaidCount} earlier unpaid kept
+              </span>
+            )}
+            {summary.removedCount > 0 && (
+              <span className="rounded-full bg-rose-100 dark:bg-rose-950/70 px-2.5 py-0.5 text-rose-700 dark:text-rose-300">
+                -{summary.removedCount} removed
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">Installments</div>
+              <div className="mt-0.5 flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                <span>{summary.totalInstallmentsBefore}</span>
+                <ArrowRight className="h-3 w-3 text-slate-400" />
+                <span>{summary.totalInstallmentsAfter}</span>
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Remaining Principal ({loan.currency})
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                <span>{summary.remainingPrincipalBefore.toFixed(2)}</span>
+                <ArrowRight className="h-3 w-3 text-slate-400" />
+                <span>{summary.remainingPrincipalAfter.toFixed(2)}</span>
+              </div>
+            </div>
+            <div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Remaining Interest ({loan.currency})
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                <span>{summary.remainingInterestBefore.toFixed(2)}</span>
+                <ArrowRight className="h-3 w-3 text-slate-400" />
+                <span>{summary.remainingInterestAfter.toFixed(2)}</span>
+              </div>
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 pt-1 border-t border-slate-200/80 dark:border-slate-700/70">
+            <input
+              type="checkbox"
+              checked={markPastAsHistoryPaid}
+              onChange={(e) => handleToggleMasterPastPaid(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            <span>
+              Mark newly added past installments as Paid (history only — no card transactions or
+              balance impact)
+            </span>
+          </label>
+        </div>
+
+        {/* Filter Pills */}
+        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="inline-flex flex-wrap rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium">
+            {(
+              [
+                { id: "all", label: `All (${preview.rows.length})` },
+                {
+                  id: "changes",
+                  label: `Changes (${summary.addedCount + summary.updatedCount + summary.removedCount})`,
+                },
+                { id: "kept_paid", label: `Locked Paid (${summary.keptPaidCount})` },
+                { id: "added", label: `Added (${summary.addedCount})` },
+                { id: "updated", label: `Updated (${summary.updatedCount})` },
+                { id: "removed", label: `Removed (${summary.removedCount})` },
+              ] as const
+            ).map((pill) => (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => setFilter(pill.id)}
+                className={`rounded-md px-2.5 py-1 transition ${
+                  filter === pill.id
+                    ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                }`}
+              >
+                {pill.label}
+              </button>
+            ))}
+          </div>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            Paid rows are locked and cannot be overwritten.
+          </span>
+        </div>
+
+        {/* Editable Merge Preview Table */}
+        <div className="flex-1 min-h-[200px] max-h-80 overflow-y-auto overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+          <table className="w-full text-xs">
+            <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-left text-slate-500 dark:text-slate-400">
+              <tr>
+                <th className="px-3 py-2">Merge</th>
+                <th className="px-3 py-2">Due Date</th>
+                <th className="px-3 py-2 text-right">Principal</th>
+                <th className="px-3 py-2 text-right">Interest</th>
+                <th className="px-3 py-2 text-right">Fee</th>
+                <th className="px-3 py-2 text-center">Paid (history)</th>
+                <th className="px-3 py-2 text-right">Total ({loan.currency})</th>
+                <th className="px-3 py-2 text-right">Remaining</th>
+                <th className="px-2 py-2" />
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {filteredRows.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className="px-4 py-8 text-center text-slate-400">
+                    No installments match this filter.
+                  </td>
+                </tr>
+              ) : (
+                filteredRows.map((row, idx) => {
+                  const isEditable =
+                    (row.action === "added" || row.action === "updated") && row.draftIndex !== null;
+                  const draft = row.draftIndex !== null ? drafts[row.draftIndex] : null;
+                  const rowKey = draft ? draft.key : `${row.action}_${row.existingInstallment?.id ?? idx}`;
+
+                  return (
+                    <tr
+                      key={rowKey}
+                      className={
+                        row.action === "removed"
+                          ? "bg-rose-50/40 dark:bg-rose-950/20 opacity-65 line-through"
+                          : row.action === "kept_paid"
+                            ? "bg-emerald-50/30 dark:bg-emerald-950/15"
+                            : row.action === "added"
+                              ? "bg-sky-50/30 dark:bg-sky-950/15"
+                              : row.action === "updated"
+                                ? "bg-indigo-50/25 dark:bg-indigo-950/15"
+                                : ""
+                      }
+                    >
+                      <td className="px-3 py-1.5 whitespace-nowrap">
+                        {row.action === "kept_paid" && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                            <Lock className="h-2.5 w-2.5" />
+                            Paid · Locked
+                          </span>
+                        )}
+                        {row.action === "kept_unpaid" && (
+                          <span className="inline-flex items-center rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                            Kept (earlier)
+                          </span>
+                        )}
+                        {row.action === "updated" && (
+                          <span className="inline-flex items-center rounded-full bg-indigo-100 dark:bg-indigo-950/70 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                            Updated
+                          </span>
+                        )}
+                        {row.action === "added" && (
+                          <span className="inline-flex items-center rounded-full bg-sky-100 dark:bg-sky-950/70 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                            Added{row.isEstimated ? " (est.)" : ""}
+                          </span>
+                        )}
+                        {row.action === "removed" && (
+                          <span className="inline-flex items-center rounded-full bg-rose-100 dark:bg-rose-950/70 px-2 py-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300">
+                            Removed
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="px-3 py-1.5 whitespace-nowrap">
+                        {isEditable && draft ? (
+                          <input
+                            type="date"
+                            value={draft.scheduledDueDate}
+                            onChange={(e) => {
+                              const dIdx = row.draftIndex!;
+                              const val = e.target.value;
+                              setDrafts((prev) =>
+                                prev.map((item, i) =>
+                                  i === dIdx ? { ...item, scheduledDueDate: val } : item
+                                )
+                              );
+                            }}
+                            className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs"
+                          />
+                        ) : (
+                          <div>
+                            <div className="font-medium text-slate-800 dark:text-slate-200">
+                              {row.effectiveDueDate}
+                            </div>
+                            {row.action === "kept_paid" && row.paidDate && (
+                              <div className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                                Paid {row.paidDate}
+                                {row.hasTransaction ? " · Card tx" : " · History"}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="px-3 py-1.5 text-right tabular-nums">
+                        {isEditable && draft ? (
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={draft.principalAmount}
+                            onChange={(e) => {
+                              const dIdx = row.draftIndex!;
+                              const val = e.target.value;
+                              setDrafts((prev) =>
+                                prev.map((item, i) =>
+                                  i === dIdx ? { ...item, principalAmount: val } : item
+                                )
+                              );
+                            }}
+                            className="w-24 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs text-right"
+                          />
+                        ) : (
+                          <span className="text-slate-700 dark:text-slate-300">
+                            {row.principalAmount.toFixed(2)}
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="px-3 py-1.5 text-right tabular-nums">
+                        {isEditable && draft ? (
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={draft.interestAmount}
+                            onChange={(e) => {
+                              const dIdx = row.draftIndex!;
+                              const val = e.target.value;
+                              setDrafts((prev) =>
+                                prev.map((item, i) =>
+                                  i === dIdx ? { ...item, interestAmount: val } : item
+                                )
+                              );
+                            }}
+                            className="w-24 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs text-right"
+                          />
+                        ) : (
+                          <span className="text-slate-600 dark:text-slate-400">
+                            {row.interestAmount.toFixed(2)}
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="px-3 py-1.5 text-right tabular-nums">
+                        {isEditable && draft ? (
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={draft.feeAmount}
+                            onChange={(e) => {
+                              const dIdx = row.draftIndex!;
+                              const val = e.target.value;
+                              setDrafts((prev) =>
+                                prev.map((item, i) =>
+                                  i === dIdx ? { ...item, feeAmount: val } : item
+                                )
+                              );
+                            }}
+                            className="w-20 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs text-right"
+                          />
+                        ) : (
+                          <span className="text-slate-600 dark:text-slate-400">
+                            {row.feeAmount.toFixed(2)}
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="px-3 py-1.5 text-center">
+                        {isEditable && draft ? (
+                          <input
+                            type="checkbox"
+                            checked={draft.status === "paid"}
+                            aria-label={`Mark ${draft.scheduledDueDate} as paid in history`}
+                            onChange={(e) => {
+                              const dIdx = row.draftIndex!;
+                              const checked = e.target.checked;
+                              setDrafts((prev) =>
+                                prev.map((item, i) =>
+                                  i === dIdx
+                                    ? {
+                                        ...item,
+                                        status: checked ? "paid" : "scheduled",
+                                        paidDate: checked
+                                          ? item.paidDate || item.scheduledDueDate
+                                          : null,
+                                      }
+                                    : item
+                                )
+                              );
+                            }}
+                            className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                          />
+                        ) : row.status === "paid" ? (
+                          <CheckCircle2 className="mx-auto h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+
+                      <td className="px-3 py-1.5 text-right font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {row.totalAmount.toFixed(2)}
+                      </td>
+
+                      <td className="px-3 py-1.5 text-right tabular-nums text-slate-500 dark:text-slate-400">
+                        {row.action === "removed" ? "—" : row.remainingBalance.toFixed(2)}
+                      </td>
+
+                      <td className="px-2 py-1.5 text-right">
+                        {isEditable && (
+                          <button
+                            type="button"
+                            disabled={drafts.length <= 1 || saving}
+                            onClick={() => {
+                              const dIdx = row.draftIndex!;
+                              setDrafts((prev) => prev.filter((_, i) => i !== dIdx));
+                            }}
+                            title="Remove row from upload"
+                            className="rounded p-1 text-slate-400 hover:text-rose-600 disabled:opacity-30"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {error && (
+          <div className="rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300 shrink-0">
+            {error}
+          </div>
+        )}
+
+        {/* Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 shrink-0">
+          <button
+            type="button"
+            onClick={onBack}
+            disabled={saving}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+          >
+            Back
+          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="rounded-lg border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleApply}
+              disabled={saving || drafts.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50 transition"
+            >
+              {saving ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Applying...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Apply Schedule Update
+                </>
+              )}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

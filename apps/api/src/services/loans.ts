@@ -518,3 +518,395 @@ export function normalizeCustomSchedule(
     totalPrincipal: totalRowPrincipal,
   };
 }
+
+export type MergeInstallmentAction =
+  | "kept_paid"
+  | "kept_unpaid"
+  | "updated"
+  | "added"
+  | "removed";
+
+export interface MergedInstallmentItem {
+  action: MergeInstallmentAction;
+  installment: ScheduleInstallment;
+  previousInstallment?: ScheduleInstallment | null;
+  isPast?: boolean;
+}
+
+export interface LoanScheduleMergeSummary {
+  keptPaidCount: number;
+  skippedPaidMatchesCount: number;
+  keptEarlierUnpaidCount: number;
+  updatedCount: number;
+  addedCount: number;
+  addedPastPaidCount: number;
+  addedScheduledCount: number;
+  removedCount: number;
+  totalInstallmentsBefore: number;
+  totalInstallmentsAfter: number;
+  remainingPrincipalBefore: number;
+  remainingPrincipalAfter: number;
+  remainingInterestBefore: number;
+  remainingInterestAfter: number;
+  newPrincipal: number;
+  earliestStartDate: string | null;
+}
+
+export interface MergeLoanScheduleParams {
+  existingInstallments: ScheduleInstallment[];
+  incomingInstallments: CustomInstallmentInput[];
+  totalPrepaidPrincipal?: number;
+  trackPaymentsFrom?: string | null;
+  referenceDate?: string;
+  markUnrecordedPastAsPaid?: boolean;
+}
+
+export interface MergeLoanScheduleResult {
+  mergedInstallments: ScheduleInstallment[];
+  items: MergedInstallmentItem[];
+  removedInstallmentIds: string[];
+  summary: LoanScheduleMergeSummary;
+}
+
+function validIsoDateOrNull(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * Merges an incoming month-by-month installment breakdown into an existing loan's installments.
+ * - Existing `paid` installments are always locked and preserved untouched.
+ * - Existing unpaid installments strictly earlier than the incoming schedule's start month are preserved untouched (supports refinance updates).
+ * - Matching unpaid installments from the incoming start month onward are updated (preserving valid delayed due dates).
+ * - Unmatched incoming installments are added (defaulting unrecorded past months to history-only paid with `transactionId: null`).
+ * - Unmatched existing unpaid installments from the incoming start month onward are marked for removal.
+ */
+export function mergeLoanSchedule(params: MergeLoanScheduleParams): MergeLoanScheduleResult {
+  if (!Array.isArray(params.incomingInstallments) || params.incomingInstallments.length === 0) {
+    throw new Error("Incoming schedule must include at least one installment");
+  }
+
+  const refDate =
+    validIsoDateOrNull(params.referenceDate) ?? new Date().toISOString().slice(0, 10);
+  const trackPaymentsFrom = validIsoDateOrNull(params.trackPaymentsFrom);
+  const markUnrecordedPastAsPaid = params.markUnrecordedPastAsPaid ?? true;
+
+  type NormalizedIncoming = {
+    scheduledDueDate: string;
+    principalAmount: number;
+    interestAmount: number;
+    feeAmount: number;
+    totalAmount: number;
+    aprApplied?: number;
+    status?: InstallmentStatus;
+    paidDate: string | null;
+    notes?: string;
+  };
+
+  const dedupedByDate = new Map<string, NormalizedIncoming>();
+  params.incomingInstallments.forEach((row, idx) => {
+    const scheduledDueDate = String(row.scheduledDueDate || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(scheduledDueDate)) {
+      throw new Error(`Incoming installment #${idx + 1} has an invalid due date (expected YYYY-MM-DD)`);
+    }
+    const principalAmount = round2(Math.max(0, Number(row.principalAmount) || 0));
+    const interestAmount = round2(Math.max(0, Number(row.interestAmount) || 0));
+    const feeAmount = round2(Math.max(0, Number(row.feeAmount) || 0));
+    const totalAmount = round2(principalAmount + interestAmount + feeAmount);
+    if (totalAmount <= 0 && row.status !== "paid") {
+      throw new Error(`Incoming installment #${idx + 1} total must be greater than 0`);
+    }
+    const paidDate = validIsoDateOrNull(row.paidDate);
+    dedupedByDate.set(scheduledDueDate, {
+      scheduledDueDate,
+      principalAmount,
+      interestAmount,
+      feeAmount,
+      totalAmount,
+      aprApplied:
+        row.aprApplied !== undefined ? round2(Math.max(0, Number(row.aprApplied) || 0)) : undefined,
+      status: row.status,
+      paidDate,
+      notes: row.notes !== undefined ? String(row.notes).trim() : undefined,
+    });
+  });
+
+  const incoming = [...dedupedByDate.values()].sort((a, b) =>
+    a.scheduledDueDate.localeCompare(b.scheduledDueDate)
+  );
+  const firstIncomingMonth = incoming[0].scheduledDueDate.slice(0, 7);
+
+  const existingSorted = [...params.existingInstallments].sort(
+    (a, b) =>
+      a.scheduledDueDate.localeCompare(b.scheduledDueDate) ||
+      a.installmentNumber - b.installmentNumber
+  );
+
+  const existingPaid = existingSorted.filter((r) => r.status === "paid");
+  const existingUnpaidBefore = existingSorted.filter(
+    (r) => r.status !== "paid" && r.scheduledDueDate.slice(0, 7) < firstIncomingMonth
+  );
+  const existingUnpaidInRange = existingSorted.filter(
+    (r) => r.status !== "paid" && r.scheduledDueDate.slice(0, 7) >= firstIncomingMonth
+  );
+
+  interface PoolEntry {
+    row: ScheduleInstallment;
+    used: boolean;
+  }
+
+  const buildPool = (rows: ScheduleInstallment[]) => {
+    const byDate = new Map<string, PoolEntry[]>();
+    const byMonth = new Map<string, PoolEntry[]>();
+    const entries: PoolEntry[] = rows.map((row) => ({ row, used: false }));
+    for (const entry of entries) {
+      const dateKey = entry.row.scheduledDueDate;
+      const monthKey = dateKey.slice(0, 7);
+      const dateList = byDate.get(dateKey);
+      if (dateList) dateList.push(entry);
+      else byDate.set(dateKey, [entry]);
+      const monthList = byMonth.get(monthKey);
+      if (monthList) monthList.push(entry);
+      else byMonth.set(monthKey, [entry]);
+    }
+    return { entries, byDate, byMonth };
+  };
+
+  const consumeMatch = (
+    pool: ReturnType<typeof buildPool>,
+    dueDate: string
+  ): ScheduleInstallment | null => {
+    const exactList = pool.byDate.get(dueDate);
+    if (exactList) {
+      for (const entry of exactList) {
+        if (!entry.used) {
+          entry.used = true;
+          return entry.row;
+        }
+      }
+    }
+    const monthList = pool.byMonth.get(dueDate.slice(0, 7));
+    if (monthList) {
+      for (const entry of monthList) {
+        if (!entry.used) {
+          entry.used = true;
+          return entry.row;
+        }
+      }
+    }
+    return null;
+  };
+
+  const paidPool = buildPool(existingPaid);
+  const unpaidPool = buildPool(existingUnpaidInRange);
+
+  const survivingItems: MergedInstallmentItem[] = [];
+  for (const row of existingPaid) {
+    survivingItems.push({
+      action: "kept_paid",
+      installment: { ...row },
+      previousInstallment: row,
+    });
+  }
+  for (const row of existingUnpaidBefore) {
+    survivingItems.push({
+      action: "kept_unpaid",
+      installment: { ...row },
+      previousInstallment: row,
+    });
+  }
+
+  let skippedPaidMatchesCount = 0;
+  let updatedCount = 0;
+  let addedCount = 0;
+  let addedPastPaidCount = 0;
+  let addedScheduledCount = 0;
+
+  for (const inc of incoming) {
+    const paidMatch = consumeMatch(paidPool, inc.scheduledDueDate);
+    if (paidMatch) {
+      skippedPaidMatchesCount++;
+      continue;
+    }
+
+    const unpaidMatch = consumeMatch(unpaidPool, inc.scheduledDueDate);
+    if (unpaidMatch) {
+      updatedCount++;
+      if (inc.status === "paid") {
+        const paidDate = inc.paidDate ?? inc.scheduledDueDate;
+        survivingItems.push({
+          action: "updated",
+          previousInstallment: unpaidMatch,
+          installment: {
+            id: unpaidMatch.id,
+            installmentNumber: unpaidMatch.installmentNumber,
+            scheduledDueDate: inc.scheduledDueDate,
+            delayedDueDate: null,
+            effectiveDueDate: inc.scheduledDueDate,
+            principalAmount: inc.principalAmount,
+            interestAmount: inc.interestAmount,
+            feeAmount: inc.feeAmount,
+            totalAmount: inc.totalAmount,
+            remainingBalance: 0,
+            aprApplied: inc.aprApplied ?? unpaidMatch.aprApplied,
+            status: "paid",
+            paidDate,
+            transactionId: null,
+            notes: inc.notes !== undefined ? inc.notes : unpaidMatch.notes,
+          },
+        });
+      } else {
+        const keptDelay =
+          unpaidMatch.delayedDueDate && unpaidMatch.delayedDueDate >= inc.scheduledDueDate
+            ? unpaidMatch.delayedDueDate
+            : null;
+        const effectiveDueDate = keptDelay ?? inc.scheduledDueDate;
+        survivingItems.push({
+          action: "updated",
+          previousInstallment: unpaidMatch,
+          installment: {
+            id: unpaidMatch.id,
+            installmentNumber: unpaidMatch.installmentNumber,
+            scheduledDueDate: inc.scheduledDueDate,
+            delayedDueDate: keptDelay,
+            effectiveDueDate,
+            principalAmount: inc.principalAmount,
+            interestAmount: inc.interestAmount,
+            feeAmount: inc.feeAmount,
+            totalAmount: inc.totalAmount,
+            remainingBalance: 0,
+            aprApplied: inc.aprApplied ?? unpaidMatch.aprApplied,
+            status: keptDelay ? "delayed" : "scheduled",
+            paidDate: null,
+            transactionId: null,
+            notes: inc.notes !== undefined ? inc.notes : unpaidMatch.notes,
+          },
+        });
+      }
+      continue;
+    }
+
+    const isPast =
+      inc.scheduledDueDate < refDate ||
+      Boolean(trackPaymentsFrom && inc.scheduledDueDate < trackPaymentsFrom);
+    const shouldBePaid = inc.status === "paid" || (markUnrecordedPastAsPaid && isPast);
+    const paidDate = shouldBePaid ? (inc.paidDate ?? inc.scheduledDueDate) : null;
+
+    addedCount++;
+    if (shouldBePaid) addedPastPaidCount++;
+    else addedScheduledCount++;
+
+    survivingItems.push({
+      action: "added",
+      isPast,
+      installment: {
+        installmentNumber: 0,
+        scheduledDueDate: inc.scheduledDueDate,
+        delayedDueDate: null,
+        effectiveDueDate: inc.scheduledDueDate,
+        principalAmount: inc.principalAmount,
+        interestAmount: inc.interestAmount,
+        feeAmount: inc.feeAmount,
+        totalAmount: inc.totalAmount,
+        remainingBalance: 0,
+        aprApplied: inc.aprApplied ?? 0,
+        status: shouldBePaid ? "paid" : "scheduled",
+        paidDate,
+        transactionId: null,
+        notes: inc.notes ?? "",
+      },
+    });
+  }
+
+  const removedItems: MergedInstallmentItem[] = [];
+  const removedInstallmentIds: string[] = [];
+  for (const entry of unpaidPool.entries) {
+    if (!entry.used) {
+      removedItems.push({
+        action: "removed",
+        installment: { ...entry.row },
+        previousInstallment: entry.row,
+      });
+      if (entry.row.id) {
+        removedInstallmentIds.push(entry.row.id);
+      }
+    }
+  }
+
+  survivingItems.sort(
+    (a, b) =>
+      a.installment.scheduledDueDate.localeCompare(b.installment.scheduledDueDate) ||
+      a.installment.effectiveDueDate.localeCompare(b.installment.effectiveDueDate) ||
+      a.installment.installmentNumber - b.installment.installmentNumber ||
+      (a.installment.id ?? "").localeCompare(b.installment.id ?? "")
+  );
+
+  for (let i = 0; i < survivingItems.length; i++) {
+    survivingItems[i].installment.installmentNumber = i + 1;
+  }
+
+  let runningBalance = 0;
+  for (let i = survivingItems.length - 1; i >= 0; i--) {
+    survivingItems[i].installment.remainingBalance = round2(runningBalance);
+    runningBalance = round2(runningBalance + survivingItems[i].installment.principalAmount);
+  }
+
+  const mergedInstallments = survivingItems.map((item) => item.installment);
+
+  const allItems = [...survivingItems, ...removedItems].sort(
+    (a, b) =>
+      a.installment.scheduledDueDate.localeCompare(b.installment.scheduledDueDate) ||
+      a.installment.effectiveDueDate.localeCompare(b.installment.effectiveDueDate) ||
+      a.installment.installmentNumber - b.installment.installmentNumber
+  );
+
+  const remainingPrincipalBefore = round2(
+    existingSorted
+      .filter((r) => r.status !== "paid")
+      .reduce((sum, r) => sum + r.principalAmount, 0)
+  );
+  const remainingPrincipalAfter = round2(
+    mergedInstallments
+      .filter((r) => r.status !== "paid")
+      .reduce((sum, r) => sum + r.principalAmount, 0)
+  );
+  const remainingInterestBefore = round2(
+    existingSorted
+      .filter((r) => r.status !== "paid")
+      .reduce((sum, r) => sum + r.interestAmount, 0)
+  );
+  const remainingInterestAfter = round2(
+    mergedInstallments
+      .filter((r) => r.status !== "paid")
+      .reduce((sum, r) => sum + r.interestAmount, 0)
+  );
+  const newPrincipal = round2(
+    mergedInstallments.reduce((sum, r) => sum + r.principalAmount, 0) +
+      Math.max(0, Number(params.totalPrepaidPrincipal) || 0)
+  );
+
+  return {
+    mergedInstallments,
+    items: allItems,
+    removedInstallmentIds,
+    summary: {
+      keptPaidCount: existingPaid.length,
+      skippedPaidMatchesCount,
+      keptEarlierUnpaidCount: existingUnpaidBefore.length,
+      updatedCount,
+      addedCount,
+      addedPastPaidCount,
+      addedScheduledCount,
+      removedCount: removedItems.length,
+      totalInstallmentsBefore: existingSorted.length,
+      totalInstallmentsAfter: mergedInstallments.length,
+      remainingPrincipalBefore,
+      remainingPrincipalAfter,
+      remainingInterestBefore,
+      remainingInterestAfter,
+      newPrincipal,
+      earliestStartDate: mergedInstallments[0]?.scheduledDueDate ?? null,
+    },
+  };
+}

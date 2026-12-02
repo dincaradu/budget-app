@@ -4,6 +4,8 @@ import {
   getInstallmentInterestSharePct,
   sortInstallmentsByDueDate,
 } from "../src/components/LoansTab";
+import { computeLoanMergePreview, type LoanMergeRowDraft } from "../src/components/LoanModals";
+import type { LoanInstallment } from "../src/types";
 
 describe("LoansTab installment interest share helpers", () => {
   test("computes and formats typical amortization installment interest percentage", () => {
@@ -242,5 +244,109 @@ describe("LoansTab sortInstallmentsByDueDate helper", () => {
 
     const sorted = sortInstallmentsByDueDate(input);
     expect(sorted.map((i) => i.id)).toEqual(["sched_earlier", "sched_later", "missing"]);
+  });
+});
+
+describe("LoanModals computeLoanMergePreview helper", () => {
+  const makeInst = (
+    id: string,
+    num: number,
+    date: string,
+    principal: number,
+    interest: number,
+    status: "scheduled" | "delayed" | "paid" = "scheduled",
+    txId: string | null = null
+  ): LoanInstallment => ({
+    id,
+    loan_id: "loan_1",
+    installment_number: num,
+    scheduled_due_date: date,
+    delayed_due_date: null,
+    effective_due_date: date,
+    principal_amount: principal,
+    interest_amount: interest,
+    fee_amount: 0,
+    total_amount: principal + interest,
+    remaining_balance: 0,
+    apr_applied: 5.5,
+    status,
+    paid_date: status === "paid" ? date : null,
+    transaction_id: txId,
+    notes: "",
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  });
+
+  const makeDraft = (
+    date: string,
+    principal: string,
+    interest: string,
+    status: "scheduled" | "paid",
+    isPastCandidate = false
+  ): LoanMergeRowDraft => ({
+    key: date,
+    scheduledDueDate: date,
+    principalAmount: principal,
+    interestAmount: interest,
+    feeAmount: "0",
+    status,
+    paidDate: status === "paid" ? date : null,
+    notes: "",
+    isPastCandidate,
+  });
+
+  test("locks existing paid rows and classifies history-only past additions and future additions", () => {
+    const existing = [
+      makeInst("li_mar", 1, "2026-03-15", 800, 200, "paid", "tx_1"),
+      makeInst("li_apr", 2, "2026-04-15", 810, 190, "scheduled"),
+    ];
+    const drafts = [
+      makeDraft("2026-01-15", "780", "220", "paid", true),
+      makeDraft("2026-02-15", "790", "210", "paid", true),
+      makeDraft("2026-03-15", "999", "999", "paid", true),
+      makeDraft("2026-04-15", "820", "180", "scheduled", false),
+      makeDraft("2026-05-15", "830", "170", "scheduled", false),
+    ];
+
+    const preview = computeLoanMergePreview({
+      existingInstallments: existing,
+      drafts,
+      referenceDate: "2026-04-01",
+    });
+
+    expect(preview.summary.keptPaidCount).toBe(1);
+    expect(preview.summary.skippedPaidMatchesCount).toBe(1);
+    expect(preview.summary.updatedCount).toBe(1);
+    expect(preview.summary.addedCount).toBe(3);
+    expect(preview.summary.addedPastPaidCount).toBe(2);
+    expect(preview.summary.addedScheduledCount).toBe(1);
+
+    const marRow = preview.rows.find((r) => r.scheduledDueDate === "2026-03-15");
+    expect(marRow?.action).toBe("kept_paid");
+    expect(marRow?.principalAmount).toBe(800); // untouched despite draft having 999
+    expect(marRow?.hasTransaction).toBe(true);
+  });
+
+  test("handles future-only refinance preview with kept earlier unpaid and removed tail rows", () => {
+    const existing = [
+      makeInst("li_1", 1, "2026-01-15", 1000, 300, "paid", "tx_1"),
+      makeInst("li_2", 2, "2026-02-15", 1000, 290, "scheduled"),
+      makeInst("li_3", 3, "2026-03-15", 1000, 280, "scheduled"),
+      makeInst("li_4", 4, "2026-04-15", 1000, 270, "scheduled"),
+    ];
+    const drafts = [makeDraft("2026-03-15", "2000", "150", "scheduled", false)];
+
+    const preview = computeLoanMergePreview({
+      existingInstallments: existing,
+      drafts,
+      referenceDate: "2026-02-01",
+    });
+
+    expect(preview.summary.keptPaidCount).toBe(1);
+    expect(preview.summary.keptEarlierUnpaidCount).toBe(1);
+    expect(preview.summary.updatedCount).toBe(1);
+    expect(preview.summary.removedCount).toBe(1);
+    expect(preview.summary.remainingPrincipalAfter).toBe(3000);
+    expect(preview.rows.find((r) => r.scheduledDueDate === "2026-04-15")?.action).toBe("removed");
   });
 });

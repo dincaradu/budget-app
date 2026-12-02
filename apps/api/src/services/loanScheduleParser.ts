@@ -37,6 +37,14 @@ export interface UploadedScheduleFile {
   mimeType?: string;
 }
 
+export interface ExistingLoanParserContext {
+  name: string;
+  lender: string;
+  currency: string;
+  dueDay: number;
+  startDate: string;
+}
+
 export interface ParsedLoanScheduleResult {
   name: string;
   lender: string;
@@ -863,21 +871,46 @@ function parseTabularSchedule(
   }>;
   warnings: string[];
 } | null {
+  const HEADER_CELL_RE =
+    /^(#|nr|no|rata|installment|date|data|scadenta|due|principal|capital|dobanda|interest|fee|comision|total|amount|suma|status|stare)/;
+
   const parsed = parseCsvText(text);
-  const allRows = parsed.headers.length > 0 ? [parsed.headers, ...parsed.rows] : parsed.rows;
+  let headers = parsed.headers;
+  let rows = parsed.rows;
+  let allRows = headers.length > 0 ? [headers, ...rows] : rows;
   if (allRows.length === 0) return null;
 
-  const headerLower = parsed.headers.map((h) => stripDiacritics(h).toLowerCase().trim());
-  const looksLikeHeader = headerLower.some((h) =>
-    /^(#|nr|no|rata|installment|date|data|scadenta|due|principal|capital|dobanda|interest|fee|comision|total|amount|suma|status|stare)/.test(
-      h
-    )
-  );
+  const singleColCount = allRows.filter((r) => r.length <= 1).length;
+  if (singleColCount >= Math.ceil(allRows.length * 0.7)) {
+    const spaceRows = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => l.split(/\s{2,}/).map((c) => c.trim()))
+      .filter((r) => r.length > 0);
+    const multiColRows = spaceRows.filter((r) => r.length >= 3);
+    if (multiColRows.length >= 2) {
+      const headerIdx = spaceRows.findIndex(
+        (r) =>
+          r.length >= 3 &&
+          r.some((c) => HEADER_CELL_RE.test(stripDiacritics(c).toLowerCase().trim()))
+      );
+      const tableRows = headerIdx >= 0 ? spaceRows.slice(headerIdx) : multiColRows;
+      if (tableRows.length >= 2) {
+        headers = tableRows[0];
+        rows = tableRows.slice(1);
+        allRows = tableRows;
+      }
+    }
+  }
+
+  const headerLower = headers.map((h) => stripDiacritics(h).toLowerCase().trim());
+  const looksLikeHeader = headerLower.some((h) => HEADER_CELL_RE.test(h));
 
   const findCol = (patterns: RegExp[]) =>
     headerLower.findIndex((h) => patterns.some((p) => p.test(h)));
 
-  let dataRows = looksLikeHeader ? parsed.rows : allRows;
+  let dataRows = looksLikeHeader ? rows : allRows;
   if (dataRows.length === 0) return null;
 
   let numCol = looksLikeHeader ? findCol([/^#$/, /^nr/, /^no$/, /installment/, /rata/]) : -1;
@@ -1054,6 +1087,7 @@ export function parseLoanScheduleHeuristic(
     sourceLabel?: string;
     expectedInstallments?: number | null;
     referenceDate?: string;
+    fallbackCurrency?: string;
   }
 ): ParsedLoanScheduleResult {
   const refDate = todayIso(options?.referenceDate);
@@ -1121,7 +1155,7 @@ export function parseLoanScheduleHeuristic(
 
   const lender = inferLender(trimmed);
   const loanType = inferLoanType(trimmed);
-  const currency = inferCurrency(trimmed, "RON");
+  const currency = inferCurrency(trimmed, options?.fallbackCurrency || "RON");
   const name = inferLoanName(trimmed, options?.filename, lender, loanType);
   const principal = round2(installments.reduce((s, r) => s + r.principalAmount, 0));
   const startDate = installments[0]?.scheduledDueDate ?? refDate;
@@ -1161,16 +1195,26 @@ function buildSourceLabel(files: UploadedScheduleFile[], fallback = "Pasted text
 function buildLoanAiPrompt(
   referenceDate: string,
   expectedInstallments?: number | null,
-  knownLenders?: string[]
+  knownLenders?: string[],
+  existingLoanContext?: ExistingLoanParserContext
 ): string {
   const knownLendersHint =
     knownLenders && knownLenders.length > 0
       ? `\nKnown lenders already in the user's app (use exact spelling if the document matches one): ${knownLenders.join(", ")}`
       : "";
+  const existingContextHint = existingLoanContext
+    ? `\nExisting loan being updated:
+- Loan name: ${existingLoanContext.name}
+- Lender: ${existingLoanContext.lender || "(not specified)"}
+- Currency: ${existingLoanContext.currency}
+- Due day: ${existingLoanContext.dueDay}
+- Start date: ${existingLoanContext.startDate}
+Extract EVERY installment row (both past and future) without summarizing or omitting any rows, and leave "notes" as "" unless there is an important remark.`
+    : "";
   return `You are a financial loan installment extraction assistant.
 Extract the loan metadata and every month-by-month installment into valid JSON ONLY (no markdown fences, no commentary).
 Reference date (today): ${referenceDate}
-${expectedInstallments ? `User hint - expected total installments: ${expectedInstallments}` : ""}${knownLendersHint}
+${expectedInstallments ? `User hint - expected total installments: ${expectedInstallments}` : ""}${knownLendersHint}${existingContextHint}
 
 Rules:
 1. Support Romanian and English loan schedules (e.g. "Detalii plan de rate", "Rata 1", "Valoare principal", "Comision de acordare credit", "Dobândă", "Total rămas de plată", "Achitat", "Plătit parțial", CSV tables, bank PDFs).
@@ -1228,6 +1272,7 @@ function normalizeAiLoanPayload(
     expectedInstallments?: number | null;
     referenceDate: string;
     rawTextHint?: string;
+    fallbackCurrency?: string;
   }
 ): ParsedLoanScheduleResult {
   const refDate = options.referenceDate;
@@ -1298,7 +1343,8 @@ function normalizeAiLoanPayload(
   const rawLoanType = String(raw.loanType ?? "personal").toLowerCase() as LoanType;
   const loanType: LoanType = VALID_LOAN_TYPES.includes(rawLoanType) ? rawLoanType : "personal";
   const rawCurrencyStr = String(raw.currency ?? "").trim().toUpperCase();
-  const currency = rawCurrencyStr === "LEI" ? "RON" : rawCurrencyStr || "RON";
+  const currency =
+    rawCurrencyStr === "LEI" ? "RON" : rawCurrencyStr || options.fallbackCurrency || "RON";
   const lenderStr = String(raw.lender ?? "").trim();
   const principal = round2(installments.reduce((s, r) => s + r.principalAmount, 0));
   const apr = round2(Math.max(0, Number(raw.annualInterestRate) || expanded.impliedApr || 0));
@@ -1373,6 +1419,7 @@ export async function parseLoanScheduleWithAi(
     files?: UploadedScheduleFile[];
     expectedInstallments?: number | null;
     referenceDate?: string;
+    existingLoanContext?: ExistingLoanParserContext;
   }
 ): Promise<ParsedLoanScheduleResult> {
   const refDate = todayIso(input.referenceDate);
@@ -1449,7 +1496,12 @@ export async function parseLoanScheduleWithAi(
     (geminiKey ? "gemini" : openaiKey ? "openai" : hasSelfHostedConfig ? "self_hosted" : "");
 
   const knownLenders = await getKnownLenders(db, 15, input.budgetId);
-  const prompt = buildLoanAiPrompt(refDate, input.expectedInstallments, knownLenders);
+  const prompt = buildLoanAiPrompt(
+    refDate,
+    input.expectedInstallments,
+    knownLenders,
+    input.existingLoanContext
+  );
   let aiError: string | null = null;
 
   // Try Gemini first if configured & preferred (supports native PDF + multiple images via inline_data)
@@ -1490,7 +1542,7 @@ export async function parseLoanScheduleWithAi(
           generationConfig: {
             responseMimeType: "application/json",
             temperature: 0.1,
-            maxOutputTokens: 8192,
+            maxOutputTokens: 65536,
           },
         }),
       });
@@ -1528,8 +1580,10 @@ export async function parseLoanScheduleWithAi(
         expectedInstallments: input.expectedInstallments,
         referenceDate: refDate,
         rawTextHint: combinedText,
+        fallbackCurrency: input.existingLoanContext?.currency,
       });
       if (normalized.installments.length > 0) {
+        if (input.existingLoanContext) return normalized;
         return applyLoanLearning(db, normalized, {
           fieldConfidence: normalized.fieldConfidence,
           budgetId: input.budgetId,
@@ -1633,8 +1687,10 @@ export async function parseLoanScheduleWithAi(
         expectedInstallments: input.expectedInstallments,
         referenceDate: refDate,
         rawTextHint: combinedText,
+        fallbackCurrency: input.existingLoanContext?.currency,
       });
       if (normalized.installments.length > 0) {
+        if (input.existingLoanContext) return normalized;
         return applyLoanLearning(db, normalized, {
           fieldConfidence: normalized.fieldConfidence,
           budgetId: input.budgetId,
@@ -1756,8 +1812,10 @@ export async function parseLoanScheduleWithAi(
         expectedInstallments: input.expectedInstallments,
         referenceDate: refDate,
         rawTextHint: combinedText,
+        fallbackCurrency: input.existingLoanContext?.currency,
       });
       if (normalized.installments.length > 0) {
+        if (input.existingLoanContext) return normalized;
         return applyLoanLearning(db, normalized, {
           fieldConfidence: normalized.fieldConfidence,
           budgetId: input.budgetId,
@@ -1787,6 +1845,7 @@ export async function parseLoanScheduleWithAi(
       sourceLabel,
       expectedInstallments: input.expectedInstallments,
       referenceDate: refDate,
+      fallbackCurrency: input.existingLoanContext?.currency,
     });
     heuristic.aiConfigured = aiConfigured;
     if (aiError) {
@@ -1799,6 +1858,7 @@ export async function parseLoanScheduleWithAi(
       );
     }
     if (heuristic.installments.length > 0) {
+      if (input.existingLoanContext) return heuristic;
       return applyLoanLearning(db, heuristic, {
         budgetId: input.budgetId,
         fieldConfidence: {
@@ -1820,11 +1880,11 @@ export async function parseLoanScheduleWithAi(
     : aiError || "Could not extract any installments from the uploaded documents.";
 
   return {
-    name: inferLoanName("", primaryFilename, "", "personal"),
-    lender: "",
+    name: input.existingLoanContext?.name || inferLoanName("", primaryFilename, "", "personal"),
+    lender: input.existingLoanContext?.lender || "",
     loanType: "personal",
     scheduleMode: "custom",
-    currency: "RON",
+    currency: input.existingLoanContext?.currency || "RON",
     principal: 0,
     annualInterestRate: 0,
     termMonths: 0,

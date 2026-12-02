@@ -4156,4 +4156,185 @@ Dobândă690 lei`;
     expect(migratedRec?.can_be_postponed).toBe(0);
     expect(migratedRec?.max_postpone_days).toBeNull();
   });
+
+  test("POST /api/loans/:id/import-schedule backfills past/future installments without touching paid rows or card balances, and supports refinance updates", async () => {
+    const { app, db } = await makeTestApp();
+
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Mortgage Card",
+        cardType: "debit",
+        initialBalanceRon: 10000,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    // 1. Create a generated mortgage with only 3 installments configured starting 2026-06-01
+    const createRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Home Mortgage",
+        lender: "ING",
+        loanType: "mortgage",
+        scheduleMode: "generated",
+        principal: 3000,
+        currency: "RON",
+        annualInterestRate: 6,
+        termMonths: 3,
+        startDate: "2026-06-01",
+        dueDay: 15,
+        defaultCardId: cardId,
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    const loanId = createRes.data.loan.id as string;
+    const juneInst = createRes.data.installments[0];
+    expect(juneInst.scheduled_due_date).toBe("2026-06-15");
+
+    // Pay June installment via card -> creates transaction and reduces card balance
+    const payRes = await req(app, `/api/loans/${loanId}/installments/${juneInst.id}/pay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        paidDate: "2026-06-16",
+        cardId,
+      }),
+    });
+    expect(payRes.status).toBe(200);
+    const paidJuneBefore = payRes.data.installments.find(
+      (i: { id: string }) => i.id === juneInst.id
+    );
+    expect(paidJuneBefore.status).toBe("paid");
+    expect(paidJuneBefore.transaction_id).toBeTruthy();
+
+    const cardsBefore = await req(app, "/api/cards");
+    const cardBefore = cardsBefore.data.find((c: { id: string }) => c.id === cardId);
+    const balanceBefore = cardBefore.current_balance_ron as number;
+    const txCountBefore = (
+      await db.queryOne<{ count: number }>("SELECT CAST(COUNT(*) AS INTEGER) as count FROM transactions")
+    )!.count;
+
+    // 2. Parse schedule with loanId context
+    const form = new FormData();
+    form.append("loanId", loanId);
+    form.append(
+      "text",
+      `Due Date,Principal,Interest,Fee
+2026-04-15,900,150,10
+2026-05-15,910,140,10
+2026-06-15,920,130,10
+2026-07-15,930,120,10
+2026-08-15,940,110,10
+2026-09-15,950,100,10`
+    );
+    const parseRes = await req(app, "/api/loans/parse-schedule", {
+      method: "POST",
+      body: form,
+    });
+    expect(parseRes.status).toBe(200);
+    expect(parseRes.data.installments.length).toBe(6);
+
+    const incomingPayload = parseRes.data.installments.map(
+      (inst: {
+        scheduledDueDate: string;
+        principalAmount: number;
+        interestAmount: number;
+        feeAmount: number;
+      }) => ({
+        scheduledDueDate: inst.scheduledDueDate,
+        principalAmount: inst.principalAmount,
+        interestAmount: inst.interestAmount,
+        feeAmount: inst.feeAmount,
+      })
+    );
+
+    // 3. Preview merge without mutating DB
+    const previewRes = await req(app, `/api/loans/${loanId}/import-schedule`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        installments: incomingPayload,
+        referenceDate: "2026-07-01",
+        preview: true,
+      }),
+    });
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.data.summary.keptPaidCount).toBe(1);
+    expect(previewRes.data.summary.skippedPaidMatchesCount).toBe(1);
+    expect(previewRes.data.summary.updatedCount).toBe(2);
+    expect(previewRes.data.summary.addedCount).toBe(3);
+    expect(previewRes.data.summary.addedPastPaidCount).toBe(2);
+    expect(previewRes.data.summary.addedScheduledCount).toBe(1);
+
+    // 4. Apply merge
+    const applyRes = await req(app, `/api/loans/${loanId}/import-schedule`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        installments: incomingPayload,
+        referenceDate: "2026-07-01",
+        annualInterestRate: 5.5,
+      }),
+    });
+    expect(applyRes.status).toBe(200);
+    expect(applyRes.data.loan.schedule_mode).toBe("custom");
+    expect(applyRes.data.loan.start_date).toBe("2026-04-15");
+    expect(applyRes.data.installments.length).toBe(6);
+
+    // Paid June row remained completely untouched
+    const paidJuneAfter = applyRes.data.installments.find(
+      (i: { id: string }) => i.id === juneInst.id
+    );
+    expect(paidJuneAfter.principal_amount).toBe(paidJuneBefore.principal_amount);
+    expect(paidJuneAfter.interest_amount).toBe(paidJuneBefore.interest_amount);
+    expect(paidJuneAfter.paid_date).toBe("2026-06-16");
+    expect(paidJuneAfter.transaction_id).toBe(paidJuneBefore.transaction_id);
+
+    // Backfilled April & May rows are paid in history with transaction_id = null
+    const aprRow = applyRes.data.installments[0];
+    const mayRow = applyRes.data.installments[1];
+    expect(aprRow.status).toBe("paid");
+    expect(aprRow.transaction_id).toBeNull();
+    expect(mayRow.status).toBe("paid");
+    expect(mayRow.transaction_id).toBeNull();
+
+    // Card balance & transactions count did NOT change
+    const cardsAfter = await req(app, "/api/cards");
+    const cardAfter = cardsAfter.data.find((c: { id: string }) => c.id === cardId);
+    expect(cardAfter.current_balance_ron).toBe(balanceBefore);
+    const txCountAfter = (
+      await db.queryOne<{ count: number }>("SELECT CAST(COUNT(*) AS INTEGER) as count FROM transactions")
+    )!.count;
+    expect(txCountAfter).toBe(txCountBefore);
+
+    // 5. Refinance upload starting 2026-08-15 (updates Aug, drops Sep, leaves Jul unpaid & Apr-Jun paid untouched)
+    const refiRes = await req(app, `/api/loans/${loanId}/import-schedule`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        referenceDate: "2026-07-01",
+        installments: [
+          {
+            scheduledDueDate: "2026-08-15",
+            principalAmount: 1890,
+            interestAmount: 65,
+            feeAmount: 0,
+          },
+        ],
+      }),
+    });
+    expect(refiRes.status).toBe(200);
+    expect(refiRes.data.mergeSummary.keptPaidCount).toBe(3);
+    expect(refiRes.data.mergeSummary.keptEarlierUnpaidCount).toBe(1); // 2026-07-15
+    expect(refiRes.data.mergeSummary.updatedCount).toBe(1); // 2026-08-15
+    expect(refiRes.data.mergeSummary.removedCount).toBe(1); // 2026-09-15
+    expect(refiRes.data.installments.length).toBe(5);
+    expect(refiRes.data.installments[3].principal_amount).toBe(930); // Jul untouched
+    expect(refiRes.data.installments[4].principal_amount).toBe(1890); // Aug updated
+    expect(refiRes.data.installments[4].remaining_balance).toBe(0);
+  });
 });

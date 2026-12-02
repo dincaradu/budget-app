@@ -31,6 +31,7 @@ import {
   DelayLoanInstallmentDialog,
   LoanFormModal,
   LoanImportModal,
+  LoanScheduleMergeModal,
   PayLoanInstallmentDialog,
   PrepaymentModal,
   RateChangeModal,
@@ -134,6 +135,9 @@ export function LoansTab({
   const [creatingLoan, setCreatingLoan] = useState(false);
   const [importingLoan, setImportingLoan] = useState(false);
   const [prefilledLoan, setPrefilledLoan] = useState<ParsedLoanScheduleResult | null>(null);
+  const [updatingScheduleWithAi, setUpdatingScheduleWithAi] = useState(false);
+  const [parsedScheduleUpdate, setParsedScheduleUpdate] =
+    useState<ParsedLoanScheduleResult | null>(null);
   const [editingDetail, setEditingDetail] = useState<LoanDetail | null>(null);
   const [changingApr, setChangingApr] = useState(false);
   const [prepaying, setPrepaying] = useState(false);
@@ -155,6 +159,8 @@ export function LoansTab({
   }, []);
 
   useEffect(() => {
+    setUpdatingScheduleWithAi(false);
+    setParsedScheduleUpdate(null);
     if (selectedLoanId) {
       loadDetail(selectedLoanId);
     } else {
@@ -358,6 +364,18 @@ export function LoansTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setParsedScheduleUpdate(null);
+                setUpdatingScheduleWithAi(true);
+              }}
+              title="Update Schedule from Text or Document (AI)"
+              aria-label="Update Loan Schedule from Text or Document"
+              className="inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 hover:border-indigo-300 dark:hover:border-indigo-600 transition"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+            </button>
             {loan.schedule_mode === "generated" && loan.remaining_installments_count > 0 && (
               <button
                 type="button"
@@ -672,16 +690,23 @@ export function LoansTab({
                               Scheduled
                             </span>
                           )}
-                          {loan.track_payments_from &&
+                          {((loan.track_payments_from &&
                             (inst.paid_date ?? inst.effective_due_date) <
-                              loan.track_payments_from && (
-                              <span
-                                title={`Excluded from balances & reports (before ${loan.track_payments_from})`}
-                                className="inline-flex items-center rounded-full bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400"
-                              >
-                                History only
-                              </span>
-                            )}
+                              loan.track_payments_from) ||
+                            (inst.status === "paid" && !inst.transaction_id)) && (
+                            <span
+                              title={
+                                loan.track_payments_from &&
+                                (inst.paid_date ?? inst.effective_due_date) <
+                                  loan.track_payments_from
+                                  ? `Excluded from balances & reports (before ${loan.track_payments_from})`
+                                  : "Recorded in loan history only (no card transaction)"
+                              }
+                              className="inline-flex items-center rounded-full bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400"
+                            >
+                              History only
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-2.5 text-right whitespace-nowrap">
@@ -808,6 +833,34 @@ export function LoansTab({
             onClose={() => setPayTarget(null)}
             onSaved={(updated) => {
               setPayTarget(null);
+              setDetail(updated);
+              onChanged();
+            }}
+          />
+        )}
+
+        {updatingScheduleWithAi && (
+          <LoanImportModal
+            targetLoan={{ id: loan.id, name: loan.name }}
+            onClose={() => setUpdatingScheduleWithAi(false)}
+            onParsed={(result) => {
+              setUpdatingScheduleWithAi(false);
+              setParsedScheduleUpdate(result);
+            }}
+          />
+        )}
+
+        {parsedScheduleUpdate && (
+          <LoanScheduleMergeModal
+            loanDetail={detail}
+            parsed={parsedScheduleUpdate}
+            onClose={() => setParsedScheduleUpdate(null)}
+            onBack={() => {
+              setParsedScheduleUpdate(null);
+              setUpdatingScheduleWithAi(true);
+            }}
+            onApplied={(updated) => {
+              setParsedScheduleUpdate(null);
               setDetail(updated);
               onChanged();
             }}
