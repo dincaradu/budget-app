@@ -39,6 +39,55 @@ import { PersonalLoansSection } from "./PersonalLoansSection";
 
 type ScheduleFilter = "all" | "unpaid" | "delayed" | "paid";
 
+/** Computes the percentage of an installment's total payment that goes toward interest. */
+export function getInstallmentInterestSharePct(
+  inst: Pick<LoanInstallment, "interest_amount" | "total_amount">
+): number | null {
+  if (
+    !Number.isFinite(inst.total_amount) ||
+    inst.total_amount <= 0 ||
+    !Number.isFinite(inst.interest_amount)
+  ) {
+    return null;
+  }
+  const pct = (Math.max(0, inst.interest_amount) / inst.total_amount) * 100;
+  return Math.min(100, Math.max(0, pct));
+}
+
+/** Formats an installment's interest share as a one-decimal percentage string (or "—" if unavailable). */
+export function formatInstallmentInterestShare(
+  inst: Pick<LoanInstallment, "interest_amount" | "total_amount">
+): string {
+  const pct = getInstallmentInterestSharePct(inst);
+  return pct === null ? "—" : `${pct.toFixed(1)}%`;
+}
+
+/** Sorts loan installments chronologically by effective due date (falling back to scheduled due date), without mutating the input array. */
+export function sortInstallmentsByDueDate<
+  T extends Pick<
+    LoanInstallment,
+    "effective_due_date" | "scheduled_due_date" | "installment_number" | "id"
+  >,
+>(installments: readonly T[]): T[] {
+  const compareDates = (a: string, b: string): number => {
+    if (!a && !b) return 0;
+    if (!a) return 1;
+    if (!b) return -1;
+    return a.localeCompare(b);
+  };
+
+  return [...installments].sort((a, b) => {
+    const dueA = a.effective_due_date || a.scheduled_due_date || "";
+    const dueB = b.effective_due_date || b.scheduled_due_date || "";
+    return (
+      compareDates(dueA, dueB) ||
+      compareDates(a.scheduled_due_date || "", b.scheduled_due_date || "") ||
+      a.installment_number - b.installment_number ||
+      a.id.localeCompare(b.id)
+    );
+  });
+}
+
 /** Loans portfolio view and detailed month-by-month amortization schedule manager. */
 export function LoansTab({
   month,
@@ -253,7 +302,7 @@ export function LoansTab({
         ? Math.min(100, Math.round(((loan.principal - loan.remaining_principal) / loan.principal) * 100))
         : 0;
 
-    const visibleInstallments = installments.filter((inst) => {
+    const visibleInstallments = sortInstallmentsByDueDate(installments).filter((inst) => {
       if (scheduleFilter === "unpaid") return inst.status !== "paid";
       if (scheduleFilter === "delayed") return inst.status === "delayed";
       if (scheduleFilter === "paid") return inst.status === "paid";
@@ -535,6 +584,12 @@ export function LoansTab({
                   <th className="px-4 py-2.5">Due Date</th>
                   <th className="px-4 py-2.5 text-right">Principal</th>
                   <th className="px-4 py-2.5 text-right">Interest</th>
+                  <th
+                    className="px-4 py-2.5 text-right whitespace-nowrap"
+                    title="Share of installment going to interest"
+                  >
+                    Interest %
+                  </th>
                   <th className="px-4 py-2.5 text-right">Fees</th>
                   <th className="px-4 py-2.5 text-right">Total ({loan.currency})</th>
                   <th className="px-4 py-2.5 text-right">Remaining</th>
@@ -546,7 +601,7 @@ export function LoansTab({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {visibleInstallments.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="px-4 py-8 text-center text-slate-400">
+                    <td colSpan={11} className="px-4 py-8 text-center text-slate-400">
                       No installments match this filter.
                     </td>
                   </tr>
@@ -576,6 +631,9 @@ export function LoansTab({
                       </td>
                       <td className="px-4 py-2.5 text-right tabular-nums text-slate-600 dark:text-slate-400">
                         {inst.interest_amount.toFixed(2)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {formatInstallmentInterestShare(inst)}
                       </td>
                       <td className="px-4 py-2.5 text-right tabular-nums text-rose-600 dark:text-rose-400">
                         {inst.fee_amount > 0 ? inst.fee_amount.toFixed(2) : "—"}
