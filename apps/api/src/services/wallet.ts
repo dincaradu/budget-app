@@ -26,6 +26,8 @@ export interface WalletSummary {
 
 export interface TimelineRowInput {
   id: string;
+  budget_id?: string | null;
+  created_by_user_id?: string | null;
   type: "income" | "expense";
   date: string;
   description: string;
@@ -84,6 +86,20 @@ export interface DynamicTimelineRow extends Omit<TimelineRowInput, "raw_fee_amou
   wallet_uncovered_amount: number | null;
   wallet_available_before: number | null;
   uncovered_ron: number | null;
+}
+
+export interface TimelineCardOpening {
+  id: string;
+  card_type: string;
+  initial_balance_ron: number;
+}
+
+export interface TimelineBalanceEvent {
+  id: string;
+  date: string;
+  created_at: string;
+  liquid_delta_ron: number;
+  card_deltas: Array<{ card_id: string; delta_ron: number }>;
 }
 
 /**
@@ -250,15 +266,37 @@ export async function getWalletSummary(
  * Dynamically recalculates simulated/planned timeline entries at show time:
  * - Resolves closest FX rate to each planned entry's date
  * - Checks live Cash Wallet holdings sequentially for foreign-currency wallet payments
- * - Computes running `balance_after_ron` across real + planned entries chronologically
+ * - Seeds running balances from liquid cards and Cash Wallet opening balances
+ * - Applies chronological card transfers and currency exchanges between transactions
+ * - Computes running `balance_after_ron` and per-card `card_balance_after_ron`
  */
 export function applyDynamicSimulationToTimeline(
   rows: TimelineRowInput[],
   walletSummary: WalletSummary,
   fxLookup: FxRateLookup,
-  cardInitialBalances?: Map<string, number>
+  cards: TimelineCardOpening[] = [],
+  balanceEvents: TimelineBalanceEvent[] = []
 ): DynamicTimelineRow[] {
-  const sorted = [...rows].sort((a, b) => {
+  type TimelineItem =
+    | { kind: "row"; date: string; created_at: string; id: string; row: TimelineRowInput }
+    | { kind: "event"; date: string; created_at: string; id: string; event: TimelineBalanceEvent };
+
+  const timelineItems: TimelineItem[] = [
+    ...rows.map((row) => ({
+      kind: "row" as const,
+      date: row.date,
+      created_at: row.created_at,
+      id: row.id,
+      row,
+    })),
+    ...balanceEvents.map((event) => ({
+      kind: "event" as const,
+      date: event.date,
+      created_at: event.created_at,
+      id: event.id,
+      event,
+    })),
+  ].sort((a, b) => {
     if (a.date !== b.date) return a.date < b.date ? -1 : 1;
     if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
     if (a.id !== b.id) return a.id < b.id ? -1 : 1;
@@ -270,17 +308,62 @@ export function applyDynamicSimulationToTimeline(
     remainingWallet.set(h.currency, Math.max(0, round2(h.current_balance)));
   }
 
-  const benefitCardBalance = new Map<string, number>();
-  if (cardInitialBalances) {
-    for (const [cardId, initBal] of cardInitialBalances.entries()) {
-      benefitCardBalance.set(cardId, round2(Number(initBal) || 0));
+  const cardBalance = new Map<string, number>();
+  let initialLiquidCardsRon = 0;
+  for (const c of cards) {
+    const opening = round2(Number(c.initial_balance_ron) || 0);
+    cardBalance.set(c.id, opening);
+    if (!isBenefitCardType(c.card_type)) {
+      initialLiquidCardsRon = round2(initialLiquidCardsRon + opening);
     }
   }
 
-  let runningBalanceRon = 0;
+  let initialWalletRon = 0;
+  for (const h of walletSummary.holdings) {
+    initialWalletRon = round2(
+      initialWalletRon + round2((Number(h.initial_balance) || 0) * (Number(h.fx_rate_to_ron) || 1))
+    );
+  }
+
+  let runningBalanceRon = round2(initialLiquidCardsRon + initialWalletRon);
   const result: DynamicTimelineRow[] = [];
 
-  for (const input of sorted) {
+  function applyRunningDelta(cardId: string | null, isBenefitCard: boolean, signedRon: number) {
+    let balanceAfterRon: number | null = null;
+    let cardBalanceAfterRon: number | null = null;
+
+    if (isBenefitCard) {
+      if (cardId) {
+        const next = round2((cardBalance.get(cardId) ?? 0) + signedRon);
+        cardBalance.set(cardId, next);
+        cardBalanceAfterRon = next;
+      }
+      return { balanceAfterRon, cardBalanceAfterRon };
+    }
+
+    runningBalanceRon = round2(runningBalanceRon + signedRon);
+    balanceAfterRon = runningBalanceRon;
+    if (cardId) {
+      const next = round2((cardBalance.get(cardId) ?? 0) + signedRon);
+      cardBalance.set(cardId, next);
+      cardBalanceAfterRon = next;
+    }
+    return { balanceAfterRon, cardBalanceAfterRon };
+  }
+
+  for (const item of timelineItems) {
+    if (item.kind === "event") {
+      runningBalanceRon = round2(runningBalanceRon + item.event.liquid_delta_ron);
+      for (const delta of item.event.card_deltas) {
+        cardBalance.set(
+          delta.card_id,
+          round2((cardBalance.get(delta.card_id) ?? 0) + delta.delta_ron)
+        );
+      }
+      continue;
+    }
+
+    const input = item.row;
     const { raw_fee_amount, ...base } = input;
     const isPlanned = Boolean(base.is_planned);
     const isUnsettled = Boolean(base.is_unsettled);
@@ -332,20 +415,11 @@ export function applyDynamicSimulationToTimeline(
 
     if (!isPlanned) {
       const signed = base.type === "income" ? Number(base.total_ron) : -Number(base.total_ron);
-      let balanceAfterRon: number | null = null;
-      let cardBalanceAfterRon: number | null = null;
-
-      if (isBenefitCard) {
-        if (base.card_id) {
-          const prev = benefitCardBalance.get(base.card_id) ?? 0;
-          const next = round2(prev + signed);
-          benefitCardBalance.set(base.card_id, next);
-          cardBalanceAfterRon = next;
-        }
-      } else {
-        runningBalanceRon = round2(runningBalanceRon + signed);
-        balanceAfterRon = runningBalanceRon;
-      }
+      const { balanceAfterRon, cardBalanceAfterRon } = applyRunningDelta(
+        base.card_id,
+        isBenefitCard,
+        signed
+      );
 
       result.push({
         ...base,
@@ -396,20 +470,11 @@ export function applyDynamicSimulationToTimeline(
     }
 
     const signed = base.type === "income" ? totalRon : -totalRon;
-    let balanceAfterRon: number | null = null;
-    let cardBalanceAfterRon: number | null = null;
-
-    if (isBenefitCard) {
-      if (base.card_id) {
-        const prev = benefitCardBalance.get(base.card_id) ?? 0;
-        const next = round2(prev + signed);
-        benefitCardBalance.set(base.card_id, next);
-        cardBalanceAfterRon = next;
-      }
-    } else {
-      runningBalanceRon = round2(runningBalanceRon + signed);
-      balanceAfterRon = runningBalanceRon;
-    }
+    const { balanceAfterRon, cardBalanceAfterRon } = applyRunningDelta(
+      base.card_id,
+      isBenefitCard,
+      signed
+    );
 
     result.push({
       ...base,

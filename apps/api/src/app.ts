@@ -2,7 +2,7 @@ import { cors } from "@elysiajs/cors";
 import { Elysia, t } from "elysia";
 import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
-import { newId, type CardType, type DbClient } from "./db";
+import { isBenefitCardType, newId, type CardType, type DbClient } from "./db";
 import { createAuthRoutes } from "./routes/authRoutes";
 import {
   canWriteBudget,
@@ -26,6 +26,8 @@ import {
   applyDynamicSimulationToTimeline,
   getWalletSummary,
   type DynamicTimelineRow,
+  type TimelineBalanceEvent,
+  type TimelineCardOpening,
   type TimelineRowInput,
   type WalletSummary,
 } from "./services/wallet";
@@ -92,50 +94,6 @@ export interface AppOptions {
   bnrFetch?: typeof fetch;
   aiFetch?: typeof fetch;
 }
-
-const TRANSACTION_LEDGER_CTE = `
-  WITH ledger AS (
-    SELECT t.*,
-           0 as is_planned,
-           li_paid.status as loan_installment_status,
-           li_paid.scheduled_due_date as loan_scheduled_due_date,
-           li_paid.installment_number as loan_installment_number,
-           ro_billed.status as recurring_occurrence_status,
-           re_billed.is_variable as recurring_is_variable,
-           re_billed.expense_type as recurring_expense_type,
-           re_billed.income_type as recurring_income_type,
-           ro_billed.period_month as recurring_period_month,
-           ro_billed.billed_date as recurring_billed_date,
-           ro_billed.settled_date as recurring_settled_date,
-           CASE WHEN ro_billed.id IS NOT NULL THEN 1 ELSE NULL END as recurring_is_settled,
-           CASE
-             WHEN t.is_unsettled = 1 THEN NULL
-             ELSE CAST(
-               ROUND(
-                 CAST(
-                   SUM(
-                     CASE
-                       WHEN t.is_unsettled = 1 THEN 0
-                       WHEN t.type = 'income' THEN t.total_ron
-                       ELSE -t.total_ron
-                     END
-                   )
-                   OVER (
-                     ORDER BY t.date ASC, t.created_at ASC, t.id ASC
-                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                   ) AS NUMERIC
-                 ),
-                 2
-               ) AS DOUBLE PRECISION
-             )
-           END as balance_after_ron
-    FROM transactions t
-    LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
-    LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
-    LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
-    WHERE t.budget_id = $2
-  )
-`;
 
 const CARDS_ENRICHED_SELECT = `
   SELECT c.*,
@@ -344,22 +302,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
   }
 
   async function getTransactionById(id: string, budgetId: string) {
-    return db.queryOne(
-      `${TRANSACTION_LEDGER_CTE}
-       SELECT t.*,
-              c.name as category_name,
-              c.color as category_color,
-              card.name as card_name,
-              card.card_type as card_type,
-              card.color as card_color,
-              card.last4 as card_last4,
-              (SELECT CAST(COUNT(*) AS INTEGER) FROM receipt_items ri WHERE ri.receipt_id = t.receipt_id) as receipt_item_count
-       FROM ledger t
-       LEFT JOIN categories c ON c.id = t.category_id
-       LEFT JOIN cards card ON card.id = t.card_id
-       WHERE t.id = $1`,
-      [id, budgetId]
-    );
+    const { rows } = await loadDynamicTimeline(budgetId, false);
+    return rows.find((r) => r.id === id) ?? null;
   }
 
   async function categoryExists(categoryId: string, budgetId: string): Promise<boolean> {
@@ -796,13 +740,49 @@ export function createApp(db: DbClient, options?: AppOptions) {
     const walletSummary =
       providedWalletSummary ?? (await getWalletSummary(db, budgetId, fxLookup));
 
-    const [benefitCards, realRows] = await Promise.all([
-      db.queryAll<{ id: string; initial_balance_ron: number }>(
-        "SELECT id, initial_balance_ron FROM cards WHERE budget_id = $1 AND card_type IN ('meal_ticket', 'vacation')",
+    const [allCards, transferRows, exchangeRows, realRows] = await Promise.all([
+      db.queryAll<TimelineCardOpening>(
+        "SELECT id, card_type, initial_balance_ron FROM cards WHERE budget_id = $1",
+        [budgetId]
+      ),
+      db.queryAll<{
+        id: string;
+        date: string;
+        created_at: string;
+        from_card_id: string | null;
+        to_card_id: string | null;
+        amount_ron: number;
+        fee_ron: number;
+      }>(
+        "SELECT id, date, created_at, from_card_id, to_card_id, amount_ron, fee_ron FROM card_transfers WHERE budget_id = $1",
+        [budgetId]
+      ),
+      db.queryAll<{
+        id: string;
+        date: string;
+        created_at: string;
+        from_source_type: string;
+        from_card_id: string | null;
+        from_currency: string;
+        from_amount: number;
+        from_amount_ron: number;
+        to_source_type: string;
+        to_card_id: string | null;
+        to_currency: string;
+        to_amount: number;
+        to_amount_ron: number;
+        fee_ron: number;
+      }>(
+        `SELECT id, date, created_at, from_source_type, from_card_id, from_currency, from_amount, from_amount_ron,
+                to_source_type, to_card_id, to_currency, to_amount, to_amount_ron, fee_ron
+         FROM currency_exchanges
+         WHERE budget_id = $1`,
         [budgetId]
       ),
       db.queryAll<TimelineRowInput>(
         `SELECT t.id,
+              t.budget_id,
+              t.created_by_user_id,
               t.type,
               t.date,
               t.description,
@@ -861,9 +841,77 @@ export function createApp(db: DbClient, options?: AppOptions) {
       ),
     ]);
 
-    const benefitCardInitialBalances = new Map<string, number>();
-    for (const bc of benefitCards) {
-      benefitCardInitialBalances.set(bc.id, Number(bc.initial_balance_ron) || 0);
+    const cardTypeById = new Map(allCards.map((c) => [c.id, c.card_type]));
+    const balanceEvents: TimelineBalanceEvent[] = [];
+
+    for (const tr of transferRows) {
+      const amount = Number(tr.amount_ron) || 0;
+      const fee = Number(tr.fee_ron) || 0;
+      const card_deltas: Array<{ card_id: string; delta_ron: number }> = [];
+      let liquidDelta = 0;
+
+      if (tr.from_card_id) {
+        const outRon = round2(amount + fee);
+        card_deltas.push({ card_id: tr.from_card_id, delta_ron: -outRon });
+        if (cardTypeById.has(tr.from_card_id) && !isBenefitCardType(cardTypeById.get(tr.from_card_id))) {
+          liquidDelta -= outRon;
+        }
+      }
+      if (tr.to_card_id) {
+        const inRon = round2(amount);
+        card_deltas.push({ card_id: tr.to_card_id, delta_ron: inRon });
+        if (cardTypeById.has(tr.to_card_id) && !isBenefitCardType(cardTypeById.get(tr.to_card_id))) {
+          liquidDelta += inRon;
+        }
+      }
+
+      balanceEvents.push({
+        id: tr.id,
+        date: tr.date,
+        created_at: tr.created_at,
+        liquid_delta_ron: round2(liquidDelta),
+        card_deltas,
+      });
+    }
+
+    for (const ex of exchangeRows) {
+      const fromAmount = Number(ex.from_amount) || 0;
+      const fromAmountRon = Number(ex.from_amount_ron) || 0;
+      const toAmount = Number(ex.to_amount) || 0;
+      const toAmountRon = Number(ex.to_amount_ron) || 0;
+      const fee = Number(ex.fee_ron) || 0;
+      const card_deltas: Array<{ card_id: string; delta_ron: number }> = [];
+      let liquidDelta = 0;
+
+      if (ex.from_source_type === "wallet") {
+        const fromRate = fxLookup.lookupForDate(ex.from_currency).rateToRon;
+        liquidDelta -= round2(fromAmount * fromRate) + fee;
+      } else if (ex.from_source_type === "card" && ex.from_card_id) {
+        const outRon = round2(fromAmountRon + fee);
+        card_deltas.push({ card_id: ex.from_card_id, delta_ron: -outRon });
+        if (cardTypeById.has(ex.from_card_id) && !isBenefitCardType(cardTypeById.get(ex.from_card_id))) {
+          liquidDelta -= outRon;
+        }
+      }
+
+      if (ex.to_source_type === "wallet") {
+        const toRate = fxLookup.lookupForDate(ex.to_currency).rateToRon;
+        liquidDelta += round2(toAmount * toRate);
+      } else if (ex.to_source_type === "card" && ex.to_card_id) {
+        const inRon = round2(toAmountRon);
+        card_deltas.push({ card_id: ex.to_card_id, delta_ron: inRon });
+        if (cardTypeById.has(ex.to_card_id) && !isBenefitCardType(cardTypeById.get(ex.to_card_id))) {
+          liquidDelta += inRon;
+        }
+      }
+
+      balanceEvents.push({
+        id: ex.id,
+        date: ex.date,
+        created_at: ex.created_at,
+        liquid_delta_ron: round2(liquidDelta),
+        card_deltas,
+      });
     }
 
     if (!includePlanned) {
@@ -872,7 +920,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
           realRows,
           walletSummary,
           fxLookup,
-          benefitCardInitialBalances
+          allCards,
+          balanceEvents
         ),
         fxLookup,
         walletSummary,
@@ -1065,7 +1114,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
       [...realRows, ...loanRows, ...recurringRows, ...unsettledRecurringRows],
       walletSummary,
       fxLookup,
-      benefitCardInitialBalances
+      allCards,
+      balanceEvents
     );
     return { rows, fxLookup, walletSummary };
   }

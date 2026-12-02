@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { api, formatCurrency, formatRon } from "../api";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
-import { isBenefitCardType, type Card, type Category, type FxRate, type Loan, type Transaction, type WalletSummary } from "../types";
+import { type Card, type Category, type FxRate, type Loan, type Transaction, type WalletSummary } from "../types";
 import {
   CategoryExcludeFilter,
   UNCATEGORIZED_CATEGORY_FILTER_ID,
@@ -356,9 +356,7 @@ export function TransactionsTab({
   }
 
   const selectedFilterCard = cards.find((c) => c.id === filterCardId);
-  const filteringBenefitCard = Boolean(
-    selectedFilterCard && isBenefitCardType(selectedFilterCard.card_type)
-  );
+  const filteringSpecificCard = Boolean(selectedFilterCard);
 
   const activeTransactions =
     isExpanded && rangeTransactions !== null ? rangeTransactions : transactions;
@@ -579,7 +577,9 @@ export function TransactionsTab({
                 <th className="px-4 py-3 whitespace-nowrap">Card</th>
                 <th className="px-4 py-3 text-right whitespace-nowrap">Original</th>
                 <th className="px-4 py-3 text-right whitespace-nowrap">Total (RON)</th>
-                <th className="px-4 py-3 text-right whitespace-nowrap">Balance (RON)</th>
+                <th className="px-4 py-3 text-right whitespace-nowrap">
+                  {selectedFilterCard ? "Card Balance (RON)" : "Balance (RON)"}
+                </th>
                 <th className="px-4 py-3 text-center whitespace-nowrap">Bank</th>
                 <th className="px-4 py-3 whitespace-nowrap" />
               </tr>
@@ -649,7 +649,7 @@ export function TransactionsTab({
                     </tr>
                   ) : (
                     group.transactions.map((tx) => {
-                      const displayedBalanceRaw = filteringBenefitCard
+                      const displayedBalanceRaw = filteringSpecificCard
                         ? tx.card_balance_after_ron
                         : tx.balance_after_ron;
                       const hasDisplayedBalance =

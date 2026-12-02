@@ -1440,9 +1440,9 @@ describe("Budget API end-to-end flows", () => {
     expect(simSalary.type).toBe("income");
     expect(simSalary.is_planned).toBe(1);
     expect(simSalary.total_ron).toBe(8000);
-    expect(simSalary.balance_after_ron).toBe(8000);
+    expect(simSalary.balance_after_ron).toBe(9000);
     expect(simFreelance.total_ron).toBe(2490);
-    expect(simFreelance.balance_after_ron).toBe(10490);
+    expect(simFreelance.balance_after_ron).toBe(11490);
 
     // Overview reflects simulated recurring income
     const ov1 = await req(app, "/api/reports/overview?month=2026-11");
@@ -1708,7 +1708,7 @@ describe("Budget API end-to-end flows", () => {
     );
     expect(groceriesCat?.spentRon).toBe(180);
 
-    // Check timeline running balances: liquid balance ignores benefit card transactions, while card_balance_after_ron tracks each benefit card
+    // Check timeline running balances: liquid balance ignores benefit card transactions, while card_balance_after_ron tracks each card
     const txList = await req(app, "/api/transactions?month=2026-11");
     expect(txList.status).toBe(200);
     const salaryTx = txList.data.find((t: { description: string }) => t.description === "Monthly Salary");
@@ -1716,13 +1716,13 @@ describe("Budget API end-to-end flows", () => {
     const voucherTx = txList.data.find((t: { description: string }) => t.description === "Annual holiday voucher");
     const rentTx = txList.data.find((t: { description: string }) => t.description === "Rent");
     expect(salaryTx.balance_after_ron).toBe(5000);
-    expect(salaryTx.card_balance_after_ron).toBeNull();
+    expect(salaryTx.card_balance_after_ron).toBe(5000);
     expect(groceryTx.balance_after_ron).toBeNull();
     expect(groceryTx.card_balance_after_ron).toBe(420);
     expect(voucherTx.balance_after_ron).toBeNull();
     expect(voucherTx.card_balance_after_ron).toBe(2000);
     expect(rentTx.balance_after_ron).toBe(3000);
-    expect(rentTx.card_balance_after_ron).toBeNull();
+    expect(rentTx.card_balance_after_ron).toBe(3000);
 
     // Update card type via PATCH (e.g. credit card -> vacation clears credit_limit_ron)
     const creditRes = await req(app, "/api/cards", {
@@ -1919,13 +1919,13 @@ describe("Budget API end-to-end flows", () => {
       "2026-10-10:October Bonus",
     ]);
 
-    // Cumulative balances start from -50 prior to October (September Coffee):
-    // Oct 10 +500 => 450
-    // Nov 12 -200 => 250
-    // Nov 15 -60 (simulated) => 190
-    // Dec 03 -100 => 90
-    // Dec 15 -60 (simulated) => 30
-    expect(items.map((t) => t.balance_after_ron)).toEqual([30, 90, 190, 250, 450]);
+    // Cumulative balances start from 950 prior to October (1000 card opening - 50 September Coffee):
+    // Oct 10 +500 => 1450
+    // Nov 12 -200 => 1250
+    // Nov 15 -60 (simulated) => 1190
+    // Dec 03 -100 => 1090
+    // Dec 15 -60 (simulated) => 1030
+    expect(items.map((t) => t.balance_after_ron)).toEqual([1030, 1090, 1190, 1250, 1450]);
     expect(items[0].is_planned).toBe(1);
     expect(items[2].is_planned).toBe(1);
   });
@@ -2082,8 +2082,8 @@ describe("Budget API end-to-end flows", () => {
     expect(orangeRow1.is_planned).toBe(0);
     expect(orangeRow1.total_ron).toBe(431.44);
     expect(orangeRow1.balance_after_ron).toBeNull();
-    // Day-to-day balance at Nov 25 salary: +5000 (salary) + 1000 (sim income) - 250 (sim power) = 5750 (Orange 431.44 NOT deducted!)
-    expect(salaryRow1.balance_after_ron).toBe(5750);
+    // Day-to-day balance at Nov 25 salary: 200 (card) + 500 (wallet) + 5000 (salary) + 1000 (sim income) - 250 (sim power) = 6450 (Orange 431.44 NOT deducted!)
+    expect(salaryRow1.balance_after_ron).toBe(6450);
 
     // Status filter 'unsettled' returns only unsettled bills
     const unsettledOnly = await req(app, "/api/transactions?month=2026-11&status=unsettled");
@@ -2154,9 +2154,9 @@ describe("Budget API end-to-end flows", () => {
     const salaryRow2 = txNov2.data.find(
       (t: { description: string }) => t.description === "November Salary"
     );
-    // On Nov 25 salary, Orange hasn't settled yet (settles Nov 27)! So Nov 25 balance is STILL 5750, and Nov 27 drops to 5310!
-    expect(salaryRow2.balance_after_ron).toBe(5750);
-    expect(orangeRow2.balance_after_ron).toBe(5310);
+    // On Nov 25 salary, Orange hasn't settled yet (settles Nov 27)! So Nov 25 balance is STILL 6450, and Nov 27 drops to 6010!
+    expect(salaryRow2.balance_after_ron).toBe(6450);
+    expect(orangeRow2.balance_after_ron).toBe(6010);
 
     // 4. Confirm Power Nov bill as unsettled (Cash Wallet = null), then settle in NEXT month (2026-12-02)
     await req(
@@ -2426,7 +2426,8 @@ describe("Budget API end-to-end flows", () => {
     const tl1 = await req(app, "/api/transactions?month=2026-11");
     const salary1 = tl1.data.find((t: { description: string }) => t.description === "Salary");
     const dentist1 = tl1.data.find((t: { id: string }) => t.id === dentistId);
-    expect(salary1.balance_after_ron).toBe(2000); // 2000 salary (unsettled Dentist 450 NOT deducted)
+    expect(salary1.balance_after_ron).toBe(3500); // 1000 card + 500 wallet + 2000 salary (unsettled Dentist 450 NOT deducted)
+    expect(salary1.card_balance_after_ron).toBe(3000);
     expect(dentist1.is_unsettled).toBe(1);
     expect(dentist1.balance_after_ron).toBeNull();
 
@@ -3638,5 +3639,222 @@ Dobândă690 lei`;
     const afterClear = await req(app, "/api/loans/ai-memory");
     expect(afterClear.status).toBe(200);
     expect(afterClear.data.totalRecords).toBe(0);
+  });
+
+  test("includes liquid card and Cash Wallet starting money in timeline balance_after_ron and per-card card_balance_after_ron", async () => {
+    const { app } = await makeTestApp();
+
+    const revolutRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Card Online Revolut",
+        cardType: "debit",
+        bankName: "Revolut",
+        last4: "1254",
+        initialBalanceRon: 7.67,
+      }),
+    });
+    expect(revolutRes.status).toBe(200);
+    const revolutId = revolutRes.data.id as string;
+
+    const mainDebitRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Main Debit",
+        cardType: "debit",
+        initialBalanceRon: 0,
+      }),
+    });
+    expect(mainDebitRes.status).toBe(200);
+    const mainDebitId = mainDebitRes.data.id as string;
+
+    const mealRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Pluxee Gusto",
+        cardType: "meal_ticket",
+        initialBalanceRon: 24.03,
+      }),
+    });
+    expect(mealRes.status).toBe(200);
+    const mealId = mealRes.data.id as string;
+
+    await req(app, "/api/wallet/balances/RON", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initialBalance: 62 }),
+    });
+
+    // 1. Unsettled expense on Revolut (excluded from running balances)
+    const unsettledRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-20",
+        description: "Dentist",
+        cardId: revolutId,
+        originalAmount: 400,
+        originalCurrency: "RON",
+        isUnsettled: true,
+        billedDate: "2026-11-20",
+      }),
+    });
+    expect(unsettledRes.status).toBe(200);
+    expect(unsettledRes.data.balance_after_ron).toBeNull();
+    expect(unsettledRes.data.card_balance_after_ron).toBeNull();
+
+    // 2. Salary on Main Debit on Nov 27: 7.67 + 62 + 1000 = 1069.67 global; 1000 on Main Debit
+    const salaryRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-11-27",
+        description: "Salary",
+        categoryId: "cat_salary",
+        cardId: mainDebitId,
+        originalAmount: 1000,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(salaryRes.status).toBe(200);
+    expect(salaryRes.data.balance_after_ron).toBe(1069.67);
+    expect(salaryRes.data.card_balance_after_ron).toBe(1000);
+
+    // 3. Revolut income +225 on Nov 28: global 1294.67, Revolut 7.67 + 225 = 232.67
+    const bonusRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        date: "2026-11-28",
+        description: "Bonus recomandare",
+        categoryId: "cat_other_income",
+        cardId: revolutId,
+        originalAmount: 225,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(bonusRes.status).toBe(200);
+    expect(bonusRes.data.balance_after_ron).toBe(1294.67);
+    expect(bonusRes.data.card_balance_after_ron).toBe(232.67);
+
+    // 4. Card transfer Main Debit -> Revolut (100 RON + 2 RON fee) on Nov 28 after bonus
+    await Bun.sleep(2);
+    const trfRes = await req(app, "/api/card-transfers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fromCardId: mainDebitId,
+        toCardId: revolutId,
+        date: "2026-11-28",
+        amountRon: 100,
+        feeRon: 2,
+      }),
+    });
+    expect(trfRes.status).toBe(200);
+
+    // 5. ATM cash withdrawal Main Debit -> RON Wallet (50 RON + 5 RON fee) on Nov 28
+    await Bun.sleep(2);
+    const exRes = await req(app, "/api/exchanges", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        date: "2026-11-28",
+        fromSourceType: "card",
+        fromCardId: mainDebitId,
+        fromCurrency: "RON",
+        fromAmount: 50,
+        toSourceType: "wallet",
+        toCurrency: "RON",
+        toAmount: 50,
+        feeRon: 5,
+      }),
+    });
+    expect(exRes.status).toBe(200);
+
+    // 6. Meal ticket expense -10 on Nov 29 (does NOT shift liquid balance, updates meal card: 24.03 - 10 = 14.03)
+    const mealTxRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-29",
+        description: "Lunch",
+        categoryId: "cat_groceries",
+        cardId: mealId,
+        originalAmount: 10,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(mealTxRes.status).toBe(200);
+    expect(mealTxRes.data.balance_after_ron).toBeNull();
+    expect(mealTxRes.data.card_balance_after_ron).toBe(14.03);
+
+    // 7. Revolut expense -120.58 on Nov 29
+    // Global: 1294.67 - 2 (trf fee) - 5 (ATM fee) - 120.58 = 1167.09
+    // Revolut: 232.67 + 100 (transfer in) - 120.58 = 212.09
+    const revExpRes = await req(app, "/api/transactions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "expense",
+        date: "2026-11-29",
+        description: "Transfer Raluca",
+        categoryId: "cat_other",
+        cardId: revolutId,
+        originalAmount: 120.58,
+        originalCurrency: "RON",
+      }),
+    });
+    expect(revExpRes.status).toBe(200);
+    expect(revExpRes.data.balance_after_ron).toBe(1167.09);
+    expect(revExpRes.data.card_balance_after_ron).toBe(212.09);
+
+    // Verify end balances match live cards + wallet totals
+    const [cardsRes, walletRes] = await Promise.all([
+      req(app, "/api/cards"),
+      req(app, "/api/wallet"),
+    ]);
+    const revolutCard = cardsRes.data.find((c: { id: string }) => c.id === revolutId);
+    const mainDebitCard = cardsRes.data.find((c: { id: string }) => c.id === mainDebitId);
+    expect(revolutCard.current_balance_ron).toBe(212.09);
+    expect(mainDebitCard.current_balance_ron).toBe(843); // 1000 - 102 - 55
+    const totalLiquidity =
+      revolutCard.current_balance_ron +
+      mainDebitCard.current_balance_ron +
+      walletRes.data.totalBalanceRon;
+    expect(Math.round(totalLiquidity * 100) / 100).toBe(1167.09);
+
+    // PATCH transaction updates returned balance_after_ron and card_balance_after_ron
+    const patchTx = await req(app, `/api/transactions/${revExpRes.data.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ originalAmount: 100.58 }),
+    });
+    expect(patchTx.status).toBe(200);
+    expect(patchTx.data.balance_after_ron).toBe(1187.09);
+    expect(patchTx.data.card_balance_after_ron).toBe(232.09);
+
+    // Updating Revolut's starting money via PATCH /api/cards/:id immediately updates timeline balances
+    const patchCard = await req(app, `/api/cards/${revolutId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initialBalanceRon: 107.67 }),
+    });
+    expect(patchCard.status).toBe(200);
+    expect(patchCard.data.current_balance_ron).toBe(332.09);
+
+    const tlAfterCardPatch = await req(app, `/api/transactions?month=2026-11&cardId=${revolutId}`);
+    expect(tlAfterCardPatch.status).toBe(200);
+    const revRowAfter = tlAfterCardPatch.data.find(
+      (t: { id: string }) => t.id === revExpRes.data.id
+    );
+    expect(revRowAfter.balance_after_ron).toBe(1287.09);
+    expect(revRowAfter.card_balance_after_ron).toBe(332.09);
   });
 });
