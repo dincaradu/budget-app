@@ -536,6 +536,29 @@ export interface LoanDetail {
   prepayments: LoanPrepayment[];
 }
 
+export interface LoanScheduleMergeSummary {
+  keptPaidCount: number;
+  skippedPaidMatchesCount: number;
+  keptEarlierUnpaidCount: number;
+  updatedCount: number;
+  addedCount: number;
+  addedPastPaidCount: number;
+  addedScheduledCount: number;
+  removedCount: number;
+  totalInstallmentsBefore: number;
+  totalInstallmentsAfter: number;
+  remainingPrincipalBefore: number;
+  remainingPrincipalAfter: number;
+  remainingInterestBefore: number;
+  remainingInterestAfter: number;
+  newPrincipal: number;
+  earliestStartDate: string | null;
+}
+
+export type LoanScheduleMergeResponse = LoanDetail & {
+  mergeSummary: LoanScheduleMergeSummary;
+};
+
 export type PersonalLoanDirection = "lent" | "borrowed";
 export type PersonalLoanStatus = "open" | "settled" | "forgiven";
 
@@ -1178,6 +1201,391 @@ export interface LoansAssistantResponse {
   kind: "answer" | "propose_action" | "clarify";
   reply: string;
   action: LoansAssistantAction | null;
+  quickReplies?: string[];
+  provider: "gemini" | "openai" | "self_hosted" | "heuristic";
+  aiConfigured: boolean;
+  warning?: string | null;
+}
+
+export interface TimelineAssistantHistoryItem {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface TimelineAssistantImpact {
+  label: string;
+  color?: string;
+  unit: string;
+  kind: "currency" | "date" | "text";
+  before: number | string;
+  after: number | string;
+  delta?: number | null;
+  sentiment?: "good" | "bad" | "neutral";
+}
+
+export type TimelineAssistantAction =
+  | {
+      type: "create_transaction";
+      title: string;
+      summary: string;
+      payload: {
+        type: "income" | "expense";
+        date: string;
+        description: string;
+        merchant: string;
+        categoryId: string | null;
+        cardId: string | null;
+        originalAmount: number;
+        originalCurrency: string;
+        commissionRon: number;
+        isUnsettled: boolean;
+        notes: string;
+      };
+      categoryName: string | null;
+      categoryColor?: string;
+      cardName: string | null;
+      cardColor?: string;
+      amountRon: number;
+      totalRon: number;
+      impacts: TimelineAssistantImpact[];
+    }
+  | {
+      type: "update_transaction";
+      title: string;
+      summary: string;
+      transactionId: string;
+      transactionLabel: string;
+      patch: {
+        type?: "income" | "expense";
+        date?: string;
+        description?: string;
+        merchant?: string;
+        categoryId?: string | null;
+        cardId?: string | null;
+        originalAmount?: number;
+        originalCurrency?: string;
+        commissionRon?: number;
+        isUnsettled?: boolean;
+        notes?: string;
+      };
+      previous: {
+        type: "income" | "expense";
+        date: string;
+        description: string;
+        merchant: string;
+        categoryId: string | null;
+        cardId: string | null;
+        originalAmount: number;
+        originalCurrency: string;
+        commissionRon: number;
+        isUnsettled: boolean;
+        notes: string;
+      };
+      impacts: TimelineAssistantImpact[];
+    }
+  | {
+      type: "delete_transaction";
+      title: string;
+      summary: string;
+      transactionId: string;
+      transactionLabel: string;
+      date: string;
+      amountRon: number;
+      previousPayload: {
+        type: "income" | "expense";
+        date: string;
+        description: string;
+        merchant: string;
+        categoryId: string | null;
+        cardId: string | null;
+        originalAmount: number;
+        originalCurrency: string;
+        commissionRon: number;
+        isUnsettled: boolean;
+        notes: string;
+      };
+      impacts: TimelineAssistantImpact[];
+    }
+  | {
+      type: "settle_transaction";
+      title: string;
+      summary: string;
+      transactionId: string;
+      transactionLabel: string;
+      settledDate: string;
+      amount: number;
+      currency: string;
+      cardId: string | null;
+      cardName: string | null;
+      cardColor?: string;
+      categoryId: string | null;
+      categoryName: string | null;
+      commissionRon: number;
+      notes: string;
+      impacts: TimelineAssistantImpact[];
+    }
+  | {
+      type: "unsettle_transaction";
+      title: string;
+      summary: string;
+      transactionId: string;
+      transactionLabel: string;
+      previousSettledDate: string;
+      previousAmount: number;
+      previousCardId: string | null;
+      previousCategoryId: string | null;
+      previousCommissionRon: number;
+      previousNotes: string;
+      impacts: TimelineAssistantImpact[];
+    };
+
+export interface TimelineAssistantResponse {
+  kind: "answer" | "propose_action" | "clarify";
+  reply: string;
+  action: TimelineAssistantAction | null;
+  quickReplies?: string[];
+  provider: "gemini" | "openai" | "self_hosted" | "heuristic";
+  aiConfigured: boolean;
+  warning?: string | null;
+}
+
+export interface RecurringAssistantHistoryItem {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface RecurringAssistantImpact {
+  label: string;
+  color?: string;
+  unit: string;
+  kind: "currency" | "months" | "date" | "text";
+  before: number | string;
+  after: number | string;
+  delta?: number | null;
+  sentiment?: "good" | "bad" | "neutral";
+}
+
+export type RecurringAssistantAction =
+  | {
+      type: "confirm_occurrence";
+      title: string;
+      summary: string;
+      recurringId: string;
+      recurringName: string;
+      recurringColor?: string;
+      flowType: RecurringFlowType;
+      occurrenceId: string;
+      periodMonth: string;
+      dueDate: string;
+      amount: number;
+      currency: string;
+      amountRon: number;
+      billedDate: string;
+      settledDate: string;
+      settle: boolean;
+      cardId: string | null;
+      cardName: string | null;
+      cardColor?: string;
+      categoryId: string | null;
+      categoryName: string | null;
+      commissionRon: number;
+      notes: string;
+      impacts: RecurringAssistantImpact[];
+    }
+  | {
+      type: "settle_occurrence";
+      title: string;
+      summary: string;
+      recurringId: string;
+      recurringName: string;
+      recurringColor?: string;
+      flowType: RecurringFlowType;
+      occurrenceId: string;
+      periodMonth: string;
+      settledDate: string;
+      amount: number;
+      currency: string;
+      amountRon: number;
+      cardId: string | null;
+      cardName: string | null;
+      cardColor?: string;
+      categoryId: string | null;
+      categoryName: string | null;
+      commissionRon: number;
+      notes: string;
+      impacts: RecurringAssistantImpact[];
+    }
+  | {
+      type: "unsettle_occurrence";
+      title: string;
+      summary: string;
+      recurringId: string;
+      recurringName: string;
+      recurringColor?: string;
+      occurrenceId: string;
+      periodMonth: string;
+      previousSettledDate: string | null;
+      previousAmount: number;
+      previousCardId: string | null;
+      previousCategoryId: string | null;
+      previousCommissionRon: number;
+      previousNotes: string;
+      impacts: RecurringAssistantImpact[];
+    }
+  | {
+      type: "unconfirm_occurrence";
+      title: string;
+      summary: string;
+      recurringId: string;
+      recurringName: string;
+      recurringColor?: string;
+      occurrenceId: string;
+      periodMonth: string;
+      previousAmount: number;
+      previousBilledDate: string | null;
+      previousSettledDate: string | null;
+      previousWasSettled: boolean;
+      previousCardId: string | null;
+      previousCategoryId: string | null;
+      previousCommissionRon: number;
+      previousNotes: string;
+      impacts: RecurringAssistantImpact[];
+    }
+  | {
+      type: "skip_occurrence";
+      title: string;
+      summary: string;
+      recurringId: string;
+      recurringName: string;
+      recurringColor?: string;
+      occurrenceId: string;
+      periodMonth: string;
+      dueDate: string;
+      amount: number;
+      currency: string;
+      impacts: RecurringAssistantImpact[];
+    }
+  | {
+      type: "unskip_occurrence";
+      title: string;
+      summary: string;
+      recurringId: string;
+      recurringName: string;
+      recurringColor?: string;
+      occurrenceId: string;
+      periodMonth: string;
+      dueDate: string;
+      amount: number;
+      currency: string;
+      impacts: RecurringAssistantImpact[];
+    }
+  | {
+      type: "toggle_recurring_active";
+      title: string;
+      summary: string;
+      recurringId: string;
+      recurringName: string;
+      recurringColor?: string;
+      flowType: RecurringFlowType;
+      isActive: boolean;
+      previousIsActive: boolean;
+      impacts: RecurringAssistantImpact[];
+    }
+  | {
+      type: "update_recurring";
+      title: string;
+      summary: string;
+      recurringId: string;
+      recurringName: string;
+      recurringColor?: string;
+      patch: {
+        type?: RecurringFlowType;
+        name?: string;
+        merchant?: string;
+        expenseType?: RecurringExpenseType;
+        incomeType?: RecurringIncomeType;
+        isVariable?: boolean;
+        amount?: number;
+        currency?: string;
+        frequency?: RecurringFrequency;
+        billingDay?: number;
+        startDate?: string;
+        endDate?: string | null;
+        isActive?: boolean;
+        defaultCategoryId?: string | null;
+        defaultCardId?: string | null;
+        canBePostponed?: boolean;
+        maxPostponeDays?: number | null;
+        color?: string;
+        notes?: string;
+      };
+      previous: {
+        type: RecurringFlowType;
+        name: string;
+        merchant: string;
+        expenseType: RecurringExpenseType;
+        incomeType: RecurringIncomeType;
+        isVariable: boolean;
+        amount: number;
+        currency: string;
+        frequency: RecurringFrequency;
+        billingDay: number;
+        startDate: string;
+        endDate: string | null;
+        isActive: boolean;
+        defaultCategoryId: string | null;
+        defaultCardId: string | null;
+        canBePostponed: boolean;
+        maxPostponeDays: number | null;
+        color: string;
+        notes: string;
+      };
+      impacts: RecurringAssistantImpact[];
+    }
+  | {
+      type: "create_recurring";
+      title: string;
+      summary: string;
+      payload: {
+        type: RecurringFlowType;
+        name: string;
+        merchant: string;
+        expenseType: RecurringExpenseType;
+        incomeType: RecurringIncomeType;
+        isVariable: boolean;
+        amount: number;
+        currency: string;
+        frequency: RecurringFrequency;
+        billingDay: number;
+        startDate: string;
+        endDate: string | null;
+        isActive: boolean;
+        defaultCategoryId: string | null;
+        defaultCardId: string | null;
+        canBePostponed: boolean;
+        maxPostponeDays: number | null;
+        color: string;
+        notes: string;
+      };
+      monthlyEquivalentRon: number;
+      impacts: RecurringAssistantImpact[];
+    }
+  | {
+      type: "delete_recurring";
+      title: string;
+      summary: string;
+      recurringId: string;
+      recurringName: string;
+      recurringColor?: string;
+      flowType: RecurringFlowType;
+      monthlyEquivalentRon: number;
+      impacts: RecurringAssistantImpact[];
+    };
+
+export interface RecurringAssistantResponse {
+  kind: "answer" | "propose_action" | "clarify";
+  reply: string;
+  action: RecurringAssistantAction | null;
   quickReplies?: string[];
   provider: "gemini" | "openai" | "self_hosted" | "heuristic";
   aiConfigured: boolean;

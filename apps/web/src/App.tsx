@@ -621,6 +621,7 @@ function AuthenticatedApp({
             wallet={wallet}
             fxRates={fxRates}
             loans={loans}
+            settings={settings}
             filterType={route.txType}
             filterStatus={route.txStatus}
             filterCardId={route.txCardId}
@@ -651,6 +652,7 @@ function AuthenticatedApp({
             cards={cards}
             categories={categories}
             fxRates={fxRates}
+            settings={settings}
             selectedRecurringId={route.recurringId}
             hrefForRecurring={hrefForRecurring}
             onSelectRecurring={setRecurringId}

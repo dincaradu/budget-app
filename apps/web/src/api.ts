@@ -28,6 +28,7 @@ import type {
   Loan,
   LoanAiPrefillSnapshot,
   LoanDetail,
+  LoanScheduleMergeResponse,
   LoanScheduleMode,
   LoanType,
   LoansAssistantHistoryItem,
@@ -42,6 +43,8 @@ import type {
   PrepaymentPreview,
   PrepaymentStrategy,
   Receipt,
+  RecurringAssistantHistoryItem,
+  RecurringAssistantResponse,
   RecurringExpense,
   RecurringExpenseDetail,
   RecurringExpenseType,
@@ -50,6 +53,8 @@ import type {
   RecurringIncomeType,
   SessionInfo,
   SettingsStatus,
+  TimelineAssistantHistoryItem,
+  TimelineAssistantResponse,
   Transaction,
   WalletAssistantHistoryItem,
   WalletAssistantResponse,
@@ -351,6 +356,19 @@ export const api = {
     }),
   deleteTransaction: (id: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/transactions/${id}`, { method: "DELETE" }),
+  timelineAssistant: (body: {
+    message: string;
+    history?: TimelineAssistantHistoryItem[];
+    today?: string;
+    month?: string;
+    fromMonth?: string;
+    toMonth?: string;
+  }) =>
+    jsonFetch<TimelineAssistantResponse>("/api/timeline-assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
 
   previewBankCsv: (csvText: string, delimiter?: string, mapping?: Partial<ColumnMapping>) =>
     jsonFetch<{
@@ -518,6 +536,7 @@ export const api = {
     file?: File | null;
     files?: File[];
     expectedInstallments?: number | null;
+    loanId?: string;
   }): Promise<ParsedLoanScheduleResult> => {
     const form = new FormData();
     if (body.text && body.text.trim()) {
@@ -532,6 +551,9 @@ export const api = {
     }
     if (body.expectedInstallments && body.expectedInstallments > 0) {
       form.append("expectedInstallments", String(body.expectedInstallments));
+    }
+    if (body.loanId && body.loanId.trim()) {
+      form.append("loanId", body.loanId.trim());
     }
     const res = await fetch("/api/loans/parse-schedule", {
       method: "POST",
@@ -548,6 +570,22 @@ export const api = {
     }
     return res.json() as Promise<ParsedLoanScheduleResult>;
   },
+  importLoanSchedule: (
+    loanId: string,
+    body: {
+      installments: CustomInstallmentInput[];
+      markUnrecordedPastAsPaid?: boolean;
+      referenceDate?: string;
+      dueDay?: number;
+      annualInterestRate?: number;
+      preview?: boolean;
+    }
+  ) =>
+    jsonFetch<LoanScheduleMergeResponse>(`/api/loans/${encodeURIComponent(loanId)}/import-schedule`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
   createLoan: (body: {
     name: string;
     lender?: string;
@@ -944,6 +982,18 @@ export const api = {
       `/api/recurring-expenses/${encodeURIComponent(recurringId)}/occurrences/${encodeURIComponent(occurrenceId)}/unskip`,
       { method: "POST" }
     ),
+  recurringAssistant: (body: {
+    message: string;
+    history?: RecurringAssistantHistoryItem[];
+    today?: string;
+    month?: string;
+    selectedRecurringId?: string | null;
+  }) =>
+    jsonFetch<RecurringAssistantResponse>("/api/recurring-assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
 
   // ---------------- Auth, Sessions, Budgets & Admin ----------------
   getAuthStatus: () => jsonFetch<AuthStatusResponse>("/api/auth/status"),

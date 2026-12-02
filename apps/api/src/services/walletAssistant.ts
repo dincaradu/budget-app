@@ -1735,7 +1735,7 @@ async function getSetting(db: DbClient, key: string): Promise<string> {
 export async function requestAssistantModelJson(
   db: DbClient,
   params: {
-    feature: "wallet_assistant" | "loans_assistant";
+    feature: "wallet_assistant" | "loans_assistant" | "timeline_assistant" | "recurring_assistant";
     systemPrompt: string;
     message: string;
     history?: WalletAssistantHistoryItem[];

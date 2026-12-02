@@ -26,7 +26,9 @@ import type {
   RecurringExpenseDetail,
   RecurringFlowType,
   RecurringOccurrence,
+  SettingsStatus,
 } from "../types";
+import { RecurringAssistantBar } from "./RecurringAssistantBar";
 import {
   ConfirmRecurringDialog,
   FREQUENCY_LABELS,
@@ -46,6 +48,7 @@ export function RecurringTab({
   cards,
   categories,
   fxRates,
+  settings,
   selectedRecurringId,
   hrefForRecurring,
   onSelectRecurring,
@@ -56,10 +59,11 @@ export function RecurringTab({
   cards: Card[];
   categories: Category[];
   fxRates: FxRate[];
+  settings?: SettingsStatus | null;
   selectedRecurringId: string | null;
   hrefForRecurring: (recurringId: string) => string;
   onSelectRecurring: (recurringId: string | null) => void;
-  onChanged: () => void;
+  onChanged: () => void | Promise<void>;
 }) {
   const [detail, setDetail] = useState<RecurringExpenseDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -440,6 +444,26 @@ export function RecurringTab({
             {recurring.notes}
           </div>
         )}
+
+        {/* Expanding Recurring Assistant (scoped to selected rule) */}
+        <RecurringAssistantBar
+          recurringExpenses={recurringExpenses}
+          selectedRecurring={recurring}
+          month={month}
+          settings={settings}
+          onDeletedRule={(id) => {
+            if (selectedRecurringId === id) {
+              onSelectRecurring(null);
+            }
+          }}
+          onChanged={async (info) => {
+            if (info?.deletedRuleId === recurring.id) {
+              await Promise.resolve(onChanged());
+              return;
+            }
+            await Promise.all([loadDetail(recurring.id), Promise.resolve(onChanged())]);
+          }}
+        />
 
         {/* Occurrences table */}
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
@@ -899,6 +923,14 @@ export function RecurringTab({
           </div>
         </div>
       </div>
+
+      {/* Expanding Recurring Assistant */}
+      <RecurringAssistantBar
+        recurringExpenses={recurringExpenses}
+        month={month}
+        settings={settings}
+        onChanged={onChanged}
+      />
 
       {/* Filters & Action Bar */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">

@@ -41,6 +41,7 @@ import {
   addDaysIso,
   computeDueDate,
   generateAmortizationSchedule,
+  mergeLoanSchedule,
   normalizeCustomSchedule,
   recalculateForAprChange,
   recalculateForPrepayment,
@@ -52,6 +53,7 @@ import {
 import { findMatchSuggestions, type BankEntryRecord } from "./services/reconciliation";
 import {
   parseLoanScheduleWithAi,
+  type ExistingLoanParserContext,
   type UploadedScheduleFile,
 } from "./services/loanScheduleParser";
 import {
@@ -76,6 +78,16 @@ import {
   type LoansAssistantPrepaymentRecord,
   type LoansAssistantRateChangeRecord,
 } from "./services/loansAssistant";
+import {
+  runTimelineAssistant,
+  type TimelineAssistantCategoryRecord,
+  type TimelineAssistantTransactionRecord,
+} from "./services/timelineAssistant";
+import {
+  runRecurringAssistant,
+  type RecurringAssistantOccurrenceRecord,
+  type RecurringAssistantRuleRecord,
+} from "./services/recurringAssistant";
 import {
   addMonthsYm,
   computeOccurrencesForRule,
@@ -2780,6 +2792,246 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
     // ---------------- Loans & Amortization ----------------
     .post(
+      "/api/timeline-assistant",
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const message = body.message.trim();
+        if (!message) {
+          set.status = 400;
+          return { error: "Message cannot be empty" };
+        }
+        const today =
+          body.today && /^\d{4}-\d{2}-\d{2}$/.test(body.today.trim())
+            ? body.today.trim()
+            : new Date().toISOString().slice(0, 10);
+        const month =
+          body.month && /^\d{4}-\d{2}$/.test(body.month.trim())
+            ? body.month.trim()
+            : today.slice(0, 7);
+        const fromMonth =
+          body.fromMonth && parseYearMonth(body.fromMonth)
+            ? body.fromMonth.trim()
+            : addMonthsYm(month, -1);
+        const toMonth =
+          body.toMonth && parseYearMonth(body.toMonth)
+            ? body.toMonth.trim()
+            : addMonthsYm(month, 1);
+
+        const horizon = toMonth >= fromMonth ? toMonth : fromMonth;
+        await ensureRecurringOccurrencesUpTo(budgetId, horizon);
+
+        const [{ rows, fxLookup, walletSummary }, categories, cards, fxRates] = await Promise.all([
+          loadDynamicTimeline(budgetId, true),
+          db.queryAll<TimelineAssistantCategoryRecord>(
+            "SELECT id, name, type, color FROM categories WHERE budget_id = $1 ORDER BY type ASC, name ASC",
+            [budgetId]
+          ),
+          db.queryAll<WalletAssistantCardRecord>(
+            `${CARDS_ENRICHED_SELECT}
+             WHERE c.budget_id = $1
+             ORDER BY CASE c.card_type
+               WHEN 'debit' THEN 1
+               WHEN 'credit' THEN 2
+               WHEN 'meal_ticket' THEN 3
+               WHEN 'vacation' THEN 4
+               ELSE 5
+             END, c.name ASC`,
+            [budgetId]
+          ),
+          db.queryAll<WalletAssistantFxRateRecord>(
+            "SELECT currency, rate_to_ron, rate_date, source FROM fx_rates ORDER BY currency ASC"
+          ),
+        ]);
+
+        const minMonth = fromMonth <= toMonth ? fromMonth : toMonth;
+        const maxMonth = fromMonth <= toMonth ? toMonth : fromMonth;
+        const windowTransactions: TimelineAssistantTransactionRecord[] = rows
+          .filter((r) => {
+            const m = r.date.slice(0, 7);
+            return m >= minMonth && m <= maxMonth;
+          })
+          .map((r) => ({
+            id: r.id,
+            type: r.type,
+            date: r.date,
+            description: r.description,
+            merchant: r.merchant,
+            category_id: r.category_id,
+            category_name: r.category_name ?? null,
+            category_color: r.category_color ?? null,
+            card_id: r.card_id,
+            card_name: r.card_name ?? null,
+            card_color: r.card_color ?? null,
+            original_amount: r.original_amount,
+            original_currency: r.original_currency,
+            amount_ron: r.amount_ron,
+            exchange_rate: r.exchange_rate,
+            commission_ron: r.commission_ron,
+            total_ron: r.total_ron,
+            source: r.source,
+            reconciliation_status: r.reconciliation_status,
+            is_planned: r.is_planned,
+            is_unsettled: r.is_unsettled,
+            billed_date: r.billed_date,
+            loan_id: r.loan_id,
+            loan_installment_id: r.loan_installment_id,
+            recurring_expense_id: r.recurring_expense_id,
+            recurring_occurrence_id: r.recurring_occurrence_id,
+            notes: r.notes,
+          }));
+
+        return runTimelineAssistant(db, {
+          message,
+          history: body.history,
+          today,
+          month,
+          fromMonth: minMonth,
+          toMonth: maxMonth,
+          snapshot: {
+            today,
+            month,
+            fromMonth: minMonth,
+            toMonth: maxMonth,
+            transactions: windowTransactions,
+            categories,
+            cards,
+            wallet: walletSummary,
+            fxRates,
+            fxLookup,
+          },
+          fetchFn: options?.aiFetch,
+        });
+      },
+      {
+        body: t.Object({
+          message: t.String({ minLength: 1 }),
+          history: t.Optional(
+            t.Array(
+              t.Object({
+                role: t.Union([t.Literal("user"), t.Literal("assistant")]),
+                content: t.String(),
+              })
+            )
+          ),
+          today: t.Optional(t.String()),
+          month: t.Optional(t.String()),
+          fromMonth: t.Optional(t.String()),
+          toMonth: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/recurring-assistant",
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const message = body.message.trim();
+        if (!message) {
+          set.status = 400;
+          return { error: "Message cannot be empty" };
+        }
+        const today =
+          body.today && /^\d{4}-\d{2}-\d{2}$/.test(body.today.trim())
+            ? body.today.trim()
+            : new Date().toISOString().slice(0, 10);
+        const month =
+          body.month && /^\d{4}-\d{2}$/.test(body.month.trim())
+            ? body.month.trim()
+            : today.slice(0, 7);
+        const selectedRecurringId = body.selectedRecurringId?.trim() || null;
+
+        const [enrichedRules, simCtx, rawOccurrences, cards, categories, fxRates] =
+          await Promise.all([
+            listRecurringEnriched(budgetId, month),
+            buildRecurringSimulationContext(budgetId),
+            db.queryAll<RecurringOccurrenceRow>(
+              `SELECT ro.*
+               FROM recurring_occurrences ro
+               JOIN recurring_expenses re ON re.id = ro.recurring_expense_id
+               WHERE re.budget_id = $1
+               ORDER BY ro.period_month ASC`,
+              [budgetId]
+            ),
+            db.queryAll<WalletAssistantCardRecord>(
+              `${CARDS_ENRICHED_SELECT}
+               WHERE c.budget_id = $1
+               ORDER BY CASE c.card_type
+                 WHEN 'debit' THEN 1
+                 WHEN 'credit' THEN 2
+                 WHEN 'meal_ticket' THEN 3
+                 WHEN 'vacation' THEN 4
+                 ELSE 5
+               END, c.name ASC`,
+              [budgetId]
+            ),
+            db.queryAll<TimelineAssistantCategoryRecord>(
+              "SELECT id, name, type, color FROM categories WHERE budget_id = $1 ORDER BY type ASC, name ASC",
+              [budgetId]
+            ),
+            db.queryAll<WalletAssistantFxRateRecord>(
+              "SELECT currency, rate_to_ron, rate_date, source FROM fx_rates ORDER BY currency ASC"
+            ),
+          ]);
+
+        const ruleById = new Map(enrichedRules.map((r) => [r.id, r]));
+        const occsByRule = new Map<string, RecurringAssistantOccurrenceRecord[]>();
+        for (const occ of rawOccurrences) {
+          const r = ruleById.get(occ.recurring_expense_id);
+          if (!r) continue;
+          const formatted = formatOccurrenceWithRule(
+            occ,
+            r as unknown as RecurringExpenseRow,
+            simCtx.fxLookup,
+            simCtx.simulatedMap,
+            simCtx.unsettledMap,
+            simCtx.billedTxMap
+          );
+          const list = occsByRule.get(occ.recurring_expense_id);
+          if (list) list.push(formatted as RecurringAssistantOccurrenceRecord);
+          else occsByRule.set(occ.recurring_expense_id, [formatted as RecurringAssistantOccurrenceRecord]);
+        }
+
+        const rules: RecurringAssistantRuleRecord[] = enrichedRules.map((r) => ({
+          ...(r as unknown as RecurringAssistantRuleRecord),
+          occurrences: occsByRule.get(r.id) ?? [],
+        }));
+
+        return runRecurringAssistant(db, {
+          message,
+          history: body.history,
+          today,
+          month,
+          selectedRecurringId,
+          snapshot: {
+            today,
+            month,
+            selectedRecurringId,
+            rules,
+            cards,
+            categories,
+            fxRates,
+            fxLookup: simCtx.fxLookup,
+          },
+          fetchFn: options?.aiFetch,
+        });
+      },
+      {
+        body: t.Object({
+          message: t.String({ minLength: 1 }),
+          history: t.Optional(
+            t.Array(
+              t.Object({
+                role: t.Union([t.Literal("user"), t.Literal("assistant")]),
+                content: t.String(),
+              })
+            )
+          ),
+          today: t.Optional(t.String()),
+          month: t.Optional(t.String()),
+          selectedRecurringId: t.Optional(t.Nullable(t.String())),
+        }),
+      }
+    )
+    .post(
       "/api/loans-assistant",
       async ({ auth, body, set }) => {
         const budgetId = auth!.activeBudget.id;
@@ -2998,12 +3250,39 @@ export function createApp(db: DbClient, options?: AppOptions) {
           }
         }
 
+        let existingLoanContext: ExistingLoanParserContext | undefined;
+        const rawLoanId = typeof body.loanId === "string" ? body.loanId.trim() : "";
+        if (rawLoanId) {
+          const targetLoan = await db.queryOne<{
+            name: string;
+            lender: string;
+            currency: string;
+            due_day: number;
+            start_date: string;
+          }>(
+            "SELECT name, lender, currency, due_day, start_date FROM loans WHERE id = $1 AND budget_id = $2",
+            [rawLoanId, auth!.activeBudget.id]
+          );
+          if (!targetLoan) {
+            set.status = 404;
+            return { error: "Loan not found" };
+          }
+          existingLoanContext = {
+            name: targetLoan.name,
+            lender: targetLoan.lender,
+            currency: targetLoan.currency,
+            dueDay: Number(targetLoan.due_day),
+            startDate: targetLoan.start_date,
+          };
+        }
+
         const result = await parseLoanScheduleWithAi(db, {
           budgetId: auth!.activeBudget.id,
           userId: auth!.user.id,
           text: text || undefined,
           files: uploadedFiles.length > 0 ? uploadedFiles : undefined,
           expectedInstallments,
+          existingLoanContext,
         });
 
         if (result.installments.length === 0) {
@@ -3023,6 +3302,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
           file: t.Optional(t.Any()),
           files: t.Optional(t.Any()),
           expectedInstallments: t.Optional(t.Union([t.String(), t.Number()])),
+          loanId: t.Optional(t.String()),
         }),
       }
     )
@@ -3513,6 +3793,173 @@ export function createApp(db: DbClient, options?: AppOptions) {
       await db.execute("DELETE FROM loans WHERE id = $1 AND budget_id = $2", [params.id, budgetId]);
       return { deleted: true };
     })
+    .post(
+      "/api/loans/:id/import-schedule",
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const loan = await db.queryOne<LoanRow>(
+          "SELECT * FROM loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        if (!loan) {
+          set.status = 404;
+          return { error: "Loan not found" };
+        }
+
+        const [rows, prepayRow] = await Promise.all([
+          db.queryAll<LoanInstallmentRow>(
+            "SELECT * FROM loan_installments WHERE loan_id = $1 ORDER BY installment_number ASC",
+            [loan.id]
+          ),
+          db.queryOne<{ total: number }>(
+            "SELECT COALESCE(SUM(amount), 0) as total FROM loan_prepayments WHERE loan_id = $1",
+            [loan.id]
+          ),
+        ]);
+
+        let result: ReturnType<typeof mergeLoanSchedule>;
+        try {
+          result = mergeLoanSchedule({
+            existingInstallments: toScheduleInstallments(rows),
+            incomingInstallments: body.installments,
+            totalPrepaidPrincipal: Number(prepayRow?.total ?? 0),
+            trackPaymentsFrom: loan.track_payments_from,
+            referenceDate: body.referenceDate,
+            markUnrecordedPastAsPaid: body.markUnrecordedPastAsPaid ?? true,
+          });
+        } catch (err) {
+          set.status = 400;
+          return { error: err instanceof Error ? err.message : "Invalid schedule update" };
+        }
+
+        if (body.preview === true) {
+          return {
+            summary: result.summary,
+            items: result.items,
+          };
+        }
+
+        const now = new Date().toISOString();
+
+        for (const removedId of result.removedInstallmentIds) {
+          await db.execute(
+            "DELETE FROM loan_installments WHERE id = $1 AND loan_id = $2 AND status != 'paid'",
+            [removedId, loan.id]
+          );
+        }
+
+        for (const item of result.items) {
+          if (item.action === "removed") continue;
+          const inst = item.installment;
+          if (item.action === "kept_paid") {
+            if (inst.id) {
+              await db.execute(
+                "UPDATE loan_installments SET installment_number = $1, remaining_balance = $2, updated_at = $3 WHERE id = $4 AND loan_id = $5 AND status = 'paid'",
+                [inst.installmentNumber, round2(inst.remainingBalance), now, inst.id, loan.id]
+              );
+            }
+          } else if (item.action === "kept_unpaid") {
+            if (inst.id) {
+              await db.execute(
+                "UPDATE loan_installments SET installment_number = $1, remaining_balance = $2, updated_at = $3 WHERE id = $4 AND loan_id = $5 AND status != 'paid'",
+                [inst.installmentNumber, round2(inst.remainingBalance), now, inst.id, loan.id]
+              );
+            }
+          } else if (item.action === "updated") {
+            if (inst.id) {
+              await db.execute(
+                `UPDATE loan_installments SET
+                  installment_number = $1, scheduled_due_date = $2, delayed_due_date = $3, effective_due_date = $4,
+                  principal_amount = $5, interest_amount = $6, fee_amount = $7, total_amount = $8,
+                  remaining_balance = $9, apr_applied = $10, status = $11, paid_date = $12, notes = $13, updated_at = $14
+                 WHERE id = $15 AND loan_id = $16 AND status != 'paid'`,
+                [
+                  inst.installmentNumber,
+                  inst.scheduledDueDate,
+                  inst.delayedDueDate,
+                  inst.effectiveDueDate,
+                  round2(inst.principalAmount),
+                  round2(inst.interestAmount),
+                  round2(inst.feeAmount),
+                  round2(inst.totalAmount),
+                  round2(inst.remainingBalance),
+                  round2(inst.aprApplied),
+                  inst.status,
+                  inst.paidDate ?? null,
+                  inst.notes ?? "",
+                  now,
+                  inst.id,
+                  loan.id,
+                ]
+              );
+            }
+          } else if (item.action === "added") {
+            await insertLoanInstallments(loan.id, [inst], now);
+          }
+        }
+
+        const nextPrincipal =
+          result.summary.newPrincipal > 0 ? result.summary.newPrincipal : Number(loan.principal);
+        const nextStartDate =
+          result.summary.earliestStartDate && result.summary.earliestStartDate < loan.start_date
+            ? result.summary.earliestStartDate
+            : loan.start_date;
+        const nextDueDay =
+          body.dueDay !== undefined
+            ? Math.min(31, Math.max(1, Math.floor(body.dueDay)))
+            : loan.due_day;
+        const nextApr =
+          body.annualInterestRate !== undefined && body.annualInterestRate > 0
+            ? round2(body.annualInterestRate)
+            : Number(loan.annual_interest_rate);
+
+        await db.execute(
+          `UPDATE loans SET
+            schedule_mode = 'custom', principal = $1, term_months = $2, start_date = $3,
+            due_day = $4, annual_interest_rate = $5, updated_at = $6
+           WHERE id = $7 AND budget_id = $8`,
+          [
+            nextPrincipal,
+            result.mergedInstallments.length,
+            nextStartDate,
+            nextDueDay,
+            nextApr,
+            now,
+            loan.id,
+            budgetId,
+          ]
+        );
+
+        const detail = await getLoanDetail(loan.id, budgetId);
+        return {
+          ...detail!,
+          mergeSummary: result.summary,
+        };
+      },
+      {
+        body: t.Object({
+          installments: t.Array(
+            t.Object({
+              installmentNumber: t.Optional(t.Integer({ minimum: 1 })),
+              scheduledDueDate: t.String({ minLength: 10 }),
+              principalAmount: t.Number({ minimum: 0 }),
+              interestAmount: t.Number({ minimum: 0 }),
+              feeAmount: t.Optional(t.Number({ minimum: 0 })),
+              aprApplied: t.Optional(t.Number({ minimum: 0 })),
+              status: t.Optional(t.Union([t.Literal("scheduled"), t.Literal("paid")])),
+              paidDate: t.Optional(t.Nullable(t.String())),
+              notes: t.Optional(t.String()),
+            }),
+            { minLength: 1 }
+          ),
+          markUnrecordedPastAsPaid: t.Optional(t.Boolean()),
+          referenceDate: t.Optional(t.String()),
+          dueDay: t.Optional(t.Integer({ minimum: 1, maximum: 31 })),
+          annualInterestRate: t.Optional(t.Number({ minimum: 0 })),
+          preview: t.Optional(t.Boolean()),
+        }),
+      }
+    )
     .post(
       "/api/loans/:id/rate-change",
       async ({ auth, params, body, set }) => {

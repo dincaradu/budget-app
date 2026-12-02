@@ -67,7 +67,13 @@ export async function recordAiUsage(
     budgetId?: string | null;
     provider: AiProvider;
     model: string;
-    feature: "receipt" | "loan_schedule" | "wallet_assistant" | "loans_assistant";
+    feature:
+      | "receipt"
+      | "loan_schedule"
+      | "wallet_assistant"
+      | "loans_assistant"
+      | "timeline_assistant"
+      | "recurring_assistant";
     promptTokens?: number;
     completionTokens?: number;
     totalTokens?: number;

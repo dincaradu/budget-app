@@ -20,7 +20,7 @@ import {
 import { api, formatCurrency, formatRon } from "../api";
 import { addDaysIso } from "../utils/date";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
-import { type Card, type Category, type FxRate, type Loan, type Transaction, type WalletSummary } from "../types";
+import { type Card, type Category, type FxRate, type Loan, type SettingsStatus, type Transaction, type WalletSummary } from "../types";
 import {
   CategoryExcludeFilter,
   UNCATEGORIZED_CATEGORY_FILTER_ID,
@@ -28,6 +28,7 @@ import {
 import { DelayLoanInstallmentDialog, PayLoanInstallmentDialog } from "./LoanModals";
 import { formatMonthLabel, shiftMonth } from "./MonthPicker";
 import { ConfirmRecurringDialog, SettleRecurringDialog } from "./RecurringModals";
+import { TimelineAssistantBar } from "./TimelineAssistantBar";
 import { SettleTransactionDialog, TransactionModal } from "./TransactionModal";
 
 export { UNCATEGORIZED_CATEGORY_FILTER_ID };
@@ -235,6 +236,7 @@ export function TransactionsTab({
   wallet: _wallet,
   fxRates,
   loans,
+  settings,
   filterType,
   filterStatus,
   filterCardId,
@@ -258,6 +260,7 @@ export function TransactionsTab({
   wallet?: WalletSummary | null;
   fxRates: FxRate[];
   loans: Loan[];
+  settings?: SettingsStatus | null;
   filterType: TxTypeFilter;
   filterStatus: TxStatusFilter;
   filterCardId: string;
@@ -478,6 +481,18 @@ export function TransactionsTab({
 
   return (
     <div className="space-y-6">
+      {/* Expanding Timeline Assistant */}
+      <TimelineAssistantBar
+        month={month}
+        fromMonth={fromMonth}
+        toMonth={toMonth}
+        transactions={activeTransactions}
+        categories={categories}
+        cards={cards}
+        settings={settings}
+        onChanged={handleMutated}
+      />
+
       {/* Filters & Ledger */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-t-2xl border-b border-slate-200 dark:border-slate-800 p-4">
