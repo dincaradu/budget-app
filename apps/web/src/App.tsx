@@ -11,7 +11,6 @@ import {
   Plus,
   Receipt,
   Repeat,
-  Settings,
   Shield,
   User as UserIcon,
   Wallet,
@@ -27,7 +26,6 @@ import { MonthPicker } from "./components/MonthPicker";
 import { OverviewTab } from "./components/OverviewTab";
 import { ReceiptsTab } from "./components/ReceiptsTab";
 import { RecurringTab } from "./components/RecurringTab";
-import { ThemeSelector } from "./components/ThemeSelector";
 import { getDefaultTimelineRange, TransactionsTab } from "./components/TransactionsTab";
 import {
   createDefaultRoute,
@@ -484,26 +482,6 @@ function AuthenticatedApp({
 
           <div className="flex flex-wrap items-center gap-2.5">
             <MonthPicker value={month} onChange={setMonth} />
-            <ThemeSelector theme={theme} onChange={setTheme} />
-            <a
-              href={hrefForTab("settings")}
-              aria-label="Settings"
-              title="Settings"
-              aria-current={tab === "settings" ? "page" : undefined}
-              onClick={(e) => {
-                if (isPlainLeftClick(e)) {
-                  e.preventDefault();
-                  navigateToTab("settings");
-                }
-              }}
-              className={`h-8 w-8 inline-flex items-center justify-center rounded-lg border transition ${
-                tab === "settings"
-                  ? "border-indigo-600 bg-indigo-50 text-indigo-600 dark:border-indigo-400 dark:bg-indigo-950/60 dark:text-indigo-400"
-                  : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-slate-100"
-              }`}
-            >
-              <Settings className="h-4 w-4" />
-            </a>
 
             {/* User Menu */}
             <div ref={userMenuRef} className="relative">
@@ -555,7 +533,7 @@ function AuthenticatedApp({
                     className="w-full flex items-center gap-2 px-3 py-2 text-left text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70"
                   >
                     <UserIcon className="h-3.5 w-3.5 text-slate-400" />
-                    Account &amp; Security
+                    Account &amp; Settings
                   </button>
                   <button
                     type="button"
@@ -747,6 +725,8 @@ function AuthenticatedApp({
             settings={settings}
             user={user}
             activeBudget={activeBudget}
+            theme={theme}
+            onThemeChange={setTheme}
             onUserUpdated={onUserUpdated}
             onBudgetsChanged={handleBudgetsUpdated}
             onSignedOut={onSignedOut}

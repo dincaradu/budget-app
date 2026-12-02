@@ -13,9 +13,11 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: typeof Sun }
 export function ThemeSelector({
   theme,
   onChange,
+  showLabels = false,
 }: {
   theme: ThemeMode;
   onChange: (mode: ThemeMode) => void;
+  showLabels?: boolean;
 }) {
   return (
     <div
@@ -34,13 +36,18 @@ export function ThemeSelector({
             aria-label={`${label} theme`}
             title={`${label} theme`}
             onClick={() => onChange(value)}
-            className={`inline-flex h-6 w-7 items-center justify-center rounded-md transition ${
+            className={`${
+              showLabels
+                ? "inline-flex h-8 items-center gap-1.5 rounded-md px-3 transition"
+                : "inline-flex h-6 w-7 items-center justify-center rounded-md transition"
+            } ${
               active
                 ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
                 : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
             }`}
           >
             <Icon className="h-3.5 w-3.5" />
+            {showLabels && <span>{label}</span>}
           </button>
         );
       })}

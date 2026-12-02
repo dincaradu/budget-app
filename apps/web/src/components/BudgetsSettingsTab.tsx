@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ExternalLink,
   KeyRound,
+  Palette,
   Plus,
   RefreshCw,
   Save,
@@ -13,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { api, formatRon } from "../api";
+import type { ThemeMode } from "../theme";
 import type {
   AiModelOption,
   AiModelTier,
@@ -24,6 +26,7 @@ import type {
   SettingsStatus,
 } from "../types";
 import { AccountSecuritySection } from "./AccountSecuritySection";
+import { ThemeSelector } from "./ThemeSelector";
 
 function formatCompactTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -215,6 +218,8 @@ export function BudgetsSettingsTab({
   settings,
   user,
   activeBudget,
+  theme,
+  onThemeChange,
   onUserUpdated,
   onBudgetsChanged,
   onSignedOut,
@@ -224,6 +229,8 @@ export function BudgetsSettingsTab({
   settings: SettingsStatus | null;
   user: AuthUser;
   activeBudget: BudgetInfo;
+  theme: ThemeMode;
+  onThemeChange: (mode: ThemeMode) => void;
   onUserUpdated: (nextUser: AuthUser) => void;
   onBudgetsChanged: (nextActive: BudgetInfo, nextBudgets: BudgetInfo[], switched: boolean) => void;
   onSignedOut: () => void;
@@ -543,6 +550,22 @@ export function BudgetsSettingsTab({
 
   return (
     <div className="space-y-6">
+      {/* Appearance */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-start gap-2.5">
+          <Palette className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Appearance
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Choose how Budget RON looks on this device — light, dark, or synced with your system theme.
+            </p>
+          </div>
+        </div>
+        <ThemeSelector theme={theme} onChange={onThemeChange} showLabels />
+      </div>
+
       <AccountSecuritySection
         user={user}
         activeBudget={activeBudget}
