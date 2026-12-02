@@ -11,6 +11,7 @@ export type TabId =
   | "receipts"
   | "rates"
   | "settings";
+export type LoansSection = "bank" | "personal";
 export type TxTypeFilter = "all" | "income" | "expense";
 export type TxStatusFilter = "all" | "matched" | "unmatched" | "unsettled";
 export type BankStatusFilter = "unmatched" | "matched" | "all";
@@ -20,6 +21,8 @@ export interface AppRoute {
   month: string;
   receiptId: string | null;
   loanId: string | null;
+  loansSection: LoansSection;
+  personalLoanId: string | null;
   recurringId: string | null;
   txType: TxTypeFilter;
   txStatus: TxStatusFilter;
@@ -72,6 +75,8 @@ export function createDefaultRoute(tab: TabId, month: string): AppRoute {
     month: isValidMonth(month) ? month : getDefaultMonth(),
     receiptId: null,
     loanId: null,
+    loansSection: "bank",
+    personalLoanId: null,
     recurringId: null,
     txType: "all",
     txStatus: "all",
@@ -102,6 +107,8 @@ export function parseRoute(
   let tab: TabId = "overview";
   let receiptId: string | null = null;
   let loanId: string | null = null;
+  let loansSection: LoansSection = "bank";
+  let personalLoanId: string | null = null;
   let recurringId: string | null = null;
 
   if (segments.length === 0 || (segments.length === 1 && segments[0] === "overview")) {
@@ -117,8 +124,16 @@ export function parseRoute(
     (segments[0] === "wallet" || segments[0] === "cards")
   ) {
     tab = "cards";
+  } else if (segments[0] === "loans" && segments[1] === "people" && segments.length <= 3) {
+    tab = "loans";
+    loansSection = "personal";
+    if (segments.length === 3) {
+      const decoded = safeDecodeSegment(segments[2]);
+      personalLoanId = decoded.trim().length > 0 ? decoded : null;
+    }
   } else if (segments[0] === "loans" && segments.length <= 2) {
     tab = "loans";
+    loansSection = "bank";
     if (segments.length === 2) {
       const decoded = safeDecodeSegment(segments[1]);
       loanId = decoded.trim().length > 0 ? decoded : null;
@@ -148,7 +163,9 @@ export function parseRoute(
 
   const route = createDefaultRoute(tab, month);
   route.receiptId = tab === "receipts" ? receiptId : null;
-  route.loanId = tab === "loans" ? loanId : null;
+  route.loansSection = tab === "loans" ? loansSection : "bank";
+  route.loanId = tab === "loans" && loansSection === "bank" ? loanId : null;
+  route.personalLoanId = tab === "loans" && loansSection === "personal" ? personalLoanId : null;
   route.recurringId = tab === "recurring" ? recurringId : null;
 
   if (tab === "transactions") {
@@ -188,7 +205,13 @@ export function buildRouteUrl(route: AppRoute, defaultMonth = getDefaultMonth())
   } else if (route.tab === "cards") {
     pathname = "/wallet";
   } else if (route.tab === "loans") {
-    pathname = route.loanId ? `/loans/${encodeURIComponent(route.loanId)}` : "/loans";
+    if (route.loansSection === "personal") {
+      pathname = route.personalLoanId
+        ? `/loans/people/${encodeURIComponent(route.personalLoanId)}`
+        : "/loans/people";
+    } else {
+      pathname = route.loanId ? `/loans/${encodeURIComponent(route.loanId)}` : "/loans";
+    }
   } else if (route.tab === "transactions") {
     pathname = "/timeline";
   } else if (route.tab === "bank") {
@@ -336,7 +359,35 @@ export function useAppRoute() {
       navigate(
         {
           ...createDefaultRoute("loans", routeRef.current.month),
+          loansSection: "bank",
           loanId,
+        },
+        options
+      );
+    },
+    [navigate]
+  );
+
+  const setLoansSection = useCallback(
+    (loansSection: LoansSection, options?: { replace?: boolean }) => {
+      navigate(
+        {
+          ...createDefaultRoute("loans", routeRef.current.month),
+          loansSection,
+        },
+        options
+      );
+    },
+    [navigate]
+  );
+
+  const setPersonalLoanId = useCallback(
+    (personalLoanId: string | null, options?: { replace?: boolean }) => {
+      navigate(
+        {
+          ...createDefaultRoute("loans", routeRef.current.month),
+          loansSection: "personal",
+          personalLoanId,
         },
         options
       );
@@ -374,6 +425,8 @@ export function useAppRoute() {
           tab: "transactions",
           receiptId: null,
           loanId: null,
+          loansSection: "bank",
+          personalLoanId: null,
           recurringId: null,
           txType: patch.txType ?? current.txType,
           txStatus: patch.txStatus ?? current.txStatus,
@@ -397,6 +450,8 @@ export function useAppRoute() {
           tab: "bank",
           receiptId: null,
           loanId: null,
+          loansSection: "bank",
+          personalLoanId: null,
           recurringId: null,
           bankStatus,
         },
@@ -428,7 +483,33 @@ export function useAppRoute() {
       buildRouteUrl(
         {
           ...createDefaultRoute("loans", route.month),
+          loansSection: "bank",
           loanId,
+        },
+        defaultMonth
+      ),
+    [defaultMonth, route.month]
+  );
+
+  const hrefForLoansSection = useCallback(
+    (loansSection: LoansSection) =>
+      buildRouteUrl(
+        {
+          ...createDefaultRoute("loans", route.month),
+          loansSection,
+        },
+        defaultMonth
+      ),
+    [defaultMonth, route.month]
+  );
+
+  const hrefForPersonalLoan = useCallback(
+    (personalLoanId: string) =>
+      buildRouteUrl(
+        {
+          ...createDefaultRoute("loans", route.month),
+          loansSection: "personal",
+          personalLoanId,
         },
         defaultMonth
       ),
@@ -454,12 +535,16 @@ export function useAppRoute() {
     setMonth,
     setReceiptId,
     setLoanId,
+    setLoansSection,
+    setPersonalLoanId,
     setRecurringId,
     setTransactionFilters,
     setBankStatus,
     hrefForTab,
     hrefForReceipt,
     hrefForLoan,
+    hrefForLoansSection,
+    hrefForPersonalLoan,
     hrefForRecurring,
   };
 }

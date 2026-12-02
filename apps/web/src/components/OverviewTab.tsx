@@ -1,8 +1,10 @@
 import {
+  ArrowDownLeft,
   ArrowDownRight,
   ArrowUpRight,
   Banknote,
   CreditCard,
+  HandCoins,
   Landmark,
   Percent,
   Receipt,
@@ -10,8 +12,16 @@ import {
   Wallet,
 } from "lucide-react";
 import { formatCurrency, formatRon } from "../api";
-import { isPlainLeftClick, type TabId } from "../router";
-import { formatCardType, isBenefitCardType, type Card, type Loan, type OverviewReport, type WalletSummary } from "../types";
+import { isPlainLeftClick, type LoansSection, type TabId } from "../router";
+import {
+  formatCardType,
+  isBenefitCardType,
+  type Card,
+  type Loan,
+  type OverviewReport,
+  type PersonalLoan,
+  type WalletSummary,
+} from "../types";
 import {
   CategoryDonutChart,
   DailySpendingTrendChart,
@@ -23,19 +33,29 @@ export function OverviewTab({
   cards,
   wallet,
   loans,
+  personalLoans = [],
   hrefForTab,
   hrefForLoan,
+  hrefForLoansSection,
+  hrefForPersonalLoan,
   onNavigate,
   onOpenLoan,
+  onOpenLoansSection,
+  onOpenPersonalLoan,
 }: {
   report: OverviewReport | null;
   cards: Card[];
   wallet?: WalletSummary | null;
   loans: Loan[];
+  personalLoans?: PersonalLoan[];
   hrefForTab: (tab: TabId) => string;
   hrefForLoan: (loanId: string) => string;
+  hrefForLoansSection?: (section: LoansSection) => string;
+  hrefForPersonalLoan?: (personalLoanId: string) => string;
   onNavigate: (tab: TabId) => void;
   onOpenLoan: (loanId: string) => void;
+  onOpenLoansSection?: (section: LoansSection) => void;
+  onOpenPersonalLoan?: (personalLoanId: string) => void;
 }) {
   if (!report) {
     return <div className="py-16 text-center text-slate-500 dark:text-slate-400">Loading reports...</div>;
@@ -311,6 +331,118 @@ export function OverviewTab({
           </div>
         </div>
       )}
+
+      {/* Lending & Borrowing Strip */}
+      {personalLoans.length > 0 && (() => {
+        const openPersonal = personalLoans.filter((p) => p.status === "open");
+        const displayList = (openPersonal.length > 0 ? openPersonal : personalLoans).slice(0, 8);
+        const lentRon =
+          report.personalLoansSummary?.totalLentRemainingRon ??
+          openPersonal
+            .filter((p) => p.direction === "lent")
+            .reduce((s, p) => s + p.remaining_amount_ron, 0);
+        const borrowedRon =
+          report.personalLoansSummary?.totalBorrowedRemainingRon ??
+          openPersonal
+            .filter((p) => p.direction === "borrowed")
+            .reduce((s, p) => s + p.remaining_amount_ron, 0);
+        const netRon = lentRon - borrowedRon;
+
+        return (
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <HandCoins className="h-4 w-4 text-indigo-500 dark:text-indigo-400" />
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Lending &amp; Borrowing (
+                  {netRon >= 0 ? "+" : ""}
+                  {formatRon(netRon)} net)
+                </h3>
+                {lentRon > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 dark:bg-emerald-950/60 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    <ArrowUpRight className="h-3 w-3" />
+                    Owed to you: {formatRon(lentRon)}
+                  </span>
+                )}
+                {borrowedRon > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 dark:bg-rose-950/60 px-2 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300">
+                    <ArrowDownLeft className="h-3 w-3" />
+                    You owe: {formatRon(borrowedRon)}
+                  </span>
+                )}
+              </div>
+              <a
+                href={hrefForLoansSection ? hrefForLoansSection("personal") : hrefForTab("loans")}
+                onClick={(e) => {
+                  if (isPlainLeftClick(e)) {
+                    e.preventDefault();
+                    if (onOpenLoansSection) {
+                      onOpenLoansSection("personal");
+                    } else {
+                      onNavigate("loans");
+                    }
+                  }
+                }}
+                className="text-xs font-medium text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+              >
+                Manage lending &amp; borrowing →
+              </a>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {displayList.map((item) => (
+                <a
+                  key={item.id}
+                  href={hrefForPersonalLoan ? hrefForPersonalLoan(item.id) : hrefForTab("loans")}
+                  onClick={(e) => {
+                    if (isPlainLeftClick(e)) {
+                      e.preventDefault();
+                      if (onOpenPersonalLoan) {
+                        onOpenPersonalLoan(item.id);
+                      } else if (onOpenLoansSection) {
+                        onOpenLoansSection("personal");
+                      } else {
+                        onNavigate("loans");
+                      }
+                    }
+                  }}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 px-3.5 py-2.5 flex items-center justify-between gap-2 hover:border-indigo-300 dark:hover:border-indigo-700 transition"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                      <span
+                        className="h-2 w-2 rounded-full shrink-0"
+                        style={{ backgroundColor: item.color }}
+                      />
+                      <span className="truncate">{item.person_name}</span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+                      {item.direction === "lent" ? "Lent" : "Borrowed"}
+                      {item.title ? ` · ${item.title}` : ""}
+                      {item.is_overdue ? " · Overdue" : ""}
+                    </div>
+                  </div>
+                  <div className="text-right whitespace-nowrap">
+                    <div
+                      className={`text-sm font-bold tabular-nums ${
+                        item.status !== "open"
+                          ? "text-slate-500 dark:text-slate-400"
+                          : item.direction === "lent"
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-rose-600 dark:text-rose-400"
+                      }`}
+                    >
+                      {formatCurrency(
+                        item.status === "open" ? item.remaining_amount : item.principal,
+                        item.currency
+                      )}
+                    </div>
+                  </div>
+                </a>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Main Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

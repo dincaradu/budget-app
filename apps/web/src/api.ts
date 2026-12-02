@@ -34,6 +34,11 @@ import type {
   LoansAssistantResponse,
   OverviewReport,
   ParsedLoanScheduleResult,
+  PersonalLoan,
+  PersonalLoanDetail,
+  PersonalLoanDirection,
+  PersonalLoanPayment,
+  PersonalLoanStatus,
   PrepaymentPreview,
   PrepaymentStrategy,
   Receipt,
@@ -684,6 +689,101 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+
+  getPersonalLoans: (params?: { direction?: PersonalLoanDirection; status?: PersonalLoanStatus }) => {
+    const qs = new URLSearchParams(
+      Object.entries(params ?? {}).filter(([, v]) => Boolean(v)) as Array<[string, string]>
+    ).toString();
+    return jsonFetch<PersonalLoan[]>(`/api/personal-loans${qs ? `?${qs}` : ""}`);
+  },
+  getPersonalLoanDetail: (id: string) =>
+    jsonFetch<PersonalLoanDetail>(`/api/personal-loans/${encodeURIComponent(id)}`),
+  createPersonalLoan: (body: {
+    direction: PersonalLoanDirection;
+    personName: string;
+    title?: string;
+    principal: number;
+    currency?: string;
+    loanDate: string;
+    dueDate?: string | null;
+    defaultCardId?: string | null;
+    defaultCategoryId?: string | null;
+    amountRon?: number;
+    exchangeRate?: number;
+    commissionRon?: number;
+    recordInitialTransaction?: boolean;
+    color?: string;
+    notes?: string;
+  }) =>
+    jsonFetch<PersonalLoanDetail>("/api/personal-loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  updatePersonalLoan: (
+    id: string,
+    body: {
+      personName?: string;
+      title?: string;
+      principal?: number;
+      loanDate?: string;
+      dueDate?: string | null;
+      defaultCardId?: string | null;
+      defaultCategoryId?: string | null;
+      color?: string;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<PersonalLoanDetail>(`/api/personal-loans/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  recordPersonalLoanPayment: (
+    id: string,
+    body: {
+      amount: number;
+      paymentDate?: string;
+      cardId?: string | null;
+      categoryId?: string | null;
+      amountRon?: number;
+      exchangeRate?: number;
+      commissionRon?: number;
+      recordTransaction?: boolean;
+      notes?: string;
+    }
+  ) =>
+    jsonFetch<
+      PersonalLoanDetail & {
+        payment: PersonalLoanPayment | null;
+        transaction: Transaction | null;
+      }
+    >(`/api/personal-loans/${encodeURIComponent(id)}/payments`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deletePersonalLoanPayment: (id: string, paymentId: string) =>
+    jsonFetch<PersonalLoanDetail>(
+      `/api/personal-loans/${encodeURIComponent(id)}/payments/${encodeURIComponent(paymentId)}`,
+      { method: "DELETE" }
+    ),
+  updatePersonalLoanStatus: (
+    id: string,
+    body: { status: "forgiven" | "open"; settledDate?: string | null; notes?: string }
+  ) =>
+    jsonFetch<PersonalLoanDetail>(`/api/personal-loans/${encodeURIComponent(id)}/status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deletePersonalLoan: (id: string, options?: { keepTransactions?: boolean }) =>
+    jsonFetch<{ deleted: boolean }>(
+      `/api/personal-loans/${encodeURIComponent(id)}${
+        options?.keepTransactions ? "?keepTransactions=true" : ""
+      }`,
+      { method: "DELETE" }
+    ),
 
   getRecurringExpenses: (month?: string) =>
     jsonFetch<RecurringExpense[]>(

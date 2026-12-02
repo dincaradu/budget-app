@@ -4,6 +4,7 @@ import {
   CalendarClock,
   CheckCircle2,
   FastForward,
+  HandCoins,
   Landmark,
   Pencil,
   Percent,
@@ -13,7 +14,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, formatRon } from "../api";
-import { isPlainLeftClick } from "../router";
+import { isPlainLeftClick, type LoansSection } from "../router";
 import type {
   Card,
   Category,
@@ -22,6 +23,7 @@ import type {
   LoanDetail,
   LoanInstallment,
   ParsedLoanScheduleResult,
+  PersonalLoan,
   SettingsStatus,
 } from "../types";
 import { LoansAssistantBar } from "./LoansAssistantBar";
@@ -33,6 +35,7 @@ import {
   PrepaymentModal,
   RateChangeModal,
 } from "./LoanModals";
+import { PersonalLoansSection } from "./PersonalLoansSection";
 
 type ScheduleFilter = "all" | "unpaid" | "delayed" | "paid";
 
@@ -40,24 +43,38 @@ type ScheduleFilter = "all" | "unpaid" | "delayed" | "paid";
 export function LoansTab({
   month,
   loans,
+  personalLoans,
   cards,
   categories,
   fxRates,
   settings,
+  loansSection,
   selectedLoanId,
+  selectedPersonalLoanId,
+  hrefForLoansSection,
   hrefForLoan,
+  hrefForPersonalLoan,
+  onSelectLoansSection,
   onSelectLoan,
+  onSelectPersonalLoan,
   onChanged,
 }: {
   month: string;
   loans: Loan[];
+  personalLoans: PersonalLoan[];
   cards: Card[];
   categories: Category[];
   fxRates: FxRate[];
   settings?: SettingsStatus | null;
+  loansSection: LoansSection;
   selectedLoanId: string | null;
+  selectedPersonalLoanId: string | null;
+  hrefForLoansSection: (section: LoansSection) => string;
   hrefForLoan: (loanId: string) => string;
+  hrefForPersonalLoan: (personalLoanId: string) => string;
+  onSelectLoansSection: (section: LoansSection) => void;
   onSelectLoan: (loanId: string | null) => void;
+  onSelectPersonalLoan: (personalLoanId: string | null) => void;
   onChanged: () => void | Promise<void>;
 }) {
   const [detail, setDetail] = useState<LoanDetail | null>(null);
@@ -127,6 +144,79 @@ export function LoansTab({
     const updated = await api.unpayLoanInstallment(detail.loan.id, inst.id);
     setDetail(updated);
     onChanged();
+  }
+
+  const activeBankCount = loans.filter((l) => l.remaining_installments_count > 0).length;
+  const openPersonalCount = personalLoans.filter((l) => l.status === "open").length;
+  const showPersonalSection = loansSection === "personal" || Boolean(selectedPersonalLoanId);
+
+  const sectionSwitcher = (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800/90 p-1 text-xs font-semibold">
+        <a
+          href={hrefForLoansSection("bank")}
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              onSelectLoansSection("bank");
+            }
+          }}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 transition ${
+            !showPersonalSection
+              ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs"
+              : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+          }`}
+        >
+          <Landmark className="h-3.5 w-3.5" />
+          Bank &amp; Scheduled Loans
+          {activeBankCount > 0 && (
+            <span className="rounded-full bg-slate-200/80 dark:bg-slate-700 px-1.5 py-0.2 text-[10px] font-bold">
+              {activeBankCount}
+            </span>
+          )}
+        </a>
+        <a
+          href={hrefForLoansSection("personal")}
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              onSelectLoansSection("personal");
+            }
+          }}
+          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 transition ${
+            showPersonalSection
+              ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs"
+              : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+          }`}
+        >
+          <HandCoins className="h-3.5 w-3.5" />
+          Lending &amp; Borrowing
+          {openPersonalCount > 0 && (
+            <span className="rounded-full bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.2 text-[10px] font-bold">
+              {openPersonalCount}
+            </span>
+          )}
+        </a>
+      </div>
+    </div>
+  );
+
+  if (showPersonalSection) {
+    return (
+      <div className="space-y-6">
+        {sectionSwitcher}
+        <PersonalLoansSection
+          personalLoans={personalLoans}
+          cards={cards}
+          categories={categories}
+          fxRates={fxRates}
+          selectedPersonalLoanId={selectedPersonalLoanId}
+          hrefForPersonalLoan={hrefForPersonalLoan}
+          onSelectPersonalLoan={onSelectPersonalLoan}
+          onChanged={onChanged}
+        />
+      </div>
+    );
   }
 
   // ---------------- Detail View ----------------
@@ -659,6 +749,7 @@ export function LoansTab({
   // ---------------- Portfolio List View ----------------
   return (
     <div className="space-y-6">
+      {sectionSwitcher}
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">

@@ -53,6 +53,21 @@ describe("URL router helpers", () => {
     expect(parseRoute("/loans", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("loans", DEFAULT_MONTH)
     );
+    expect(parseRoute("/loans/people", "", DEFAULT_MONTH)).toEqual({
+      ...createDefaultRoute("loans", DEFAULT_MONTH),
+      loansSection: "personal",
+      personalLoanId: null,
+    });
+    expect(parseRoute("/loans/people/ploan_123", "", DEFAULT_MONTH)).toEqual({
+      ...createDefaultRoute("loans", DEFAULT_MONTH),
+      loansSection: "personal",
+      personalLoanId: "ploan_123",
+    });
+    expect(parseRoute("/loans/people/ploan%201%2B2", "", DEFAULT_MONTH)).toEqual({
+      ...createDefaultRoute("loans", DEFAULT_MONTH),
+      loansSection: "personal",
+      personalLoanId: "ploan 1+2",
+    });
     expect(parseRoute("/recurring", "", DEFAULT_MONTH)).toEqual(
       createDefaultRoute("recurring", DEFAULT_MONTH)
     );
@@ -121,6 +136,8 @@ describe("URL router helpers", () => {
       month: "2026-08",
       receiptId: null,
       loanId: null,
+      loansSection: "bank",
+      personalLoanId: null,
       recurringId: null,
       txType: "expense",
       txStatus: "unmatched",
@@ -204,6 +221,8 @@ describe("URL router helpers", () => {
       "/wallet?month=2026-03",
       "/loans",
       "/loans/loan_abc_123?month=2026-04",
+      "/loans/people",
+      "/loans/people/ploan_abc_123?month=2026-04",
       "/recurring",
       "/recurring/rec_abc_123?month=2026-04",
       "/timeline",

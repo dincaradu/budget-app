@@ -174,6 +174,8 @@ export function TransactionsTab({
   onOpenReceipt,
   hrefForLoan,
   onOpenLoan,
+  hrefForPersonalLoan,
+  onOpenPersonalLoan,
   hrefForRecurring,
   onOpenRecurring,
   onChanged,
@@ -203,6 +205,8 @@ export function TransactionsTab({
   onOpenReceipt: (id: string) => void;
   hrefForLoan: (id: string) => string;
   onOpenLoan: (id: string) => void;
+  hrefForPersonalLoan?: (id: string) => string;
+  onOpenPersonalLoan?: (id: string) => void;
   hrefForRecurring: (id: string) => string;
   onOpenRecurring: (id: string) => void;
   onChanged: () => void | Promise<void>;
@@ -776,6 +780,39 @@ export function TransactionsTab({
                                 >
                                   View loan
                                 </a>
+                              )}
+                              {tx.personal_loan_id && (
+                                <>
+                                  <span
+                                    className={`uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold ${
+                                      tx.personal_loan_payment_id
+                                        ? "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300"
+                                        : tx.personal_loan_direction === "lent"
+                                          ? "bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300"
+                                          : "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300"
+                                    }`}
+                                  >
+                                    {tx.personal_loan_payment_id
+                                      ? "Repayment"
+                                      : tx.personal_loan_direction === "lent"
+                                        ? "Lent"
+                                        : "Borrowed"}
+                                  </span>
+                                  {hrefForPersonalLoan && onOpenPersonalLoan && (
+                                    <a
+                                      href={hrefForPersonalLoan(tx.personal_loan_id)}
+                                      onClick={(e) => {
+                                        if (isPlainLeftClick(e)) {
+                                          e.preventDefault();
+                                          onOpenPersonalLoan(tx.personal_loan_id!);
+                                        }
+                                      }}
+                                      className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                                    >
+                                      View IOU
+                                    </a>
+                                  )}
+                                </>
                               )}
                               {tx.receipt_item_count ? (
                                 tx.receipt_id ? (

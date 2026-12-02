@@ -49,6 +49,7 @@ import type {
   FxRate,
   Loan,
   OverviewReport,
+  PersonalLoan,
   Receipt as ReceiptType,
   RecurringExpense,
   SettingsStatus,
@@ -210,12 +211,16 @@ function AuthenticatedApp({
     setMonth,
     setReceiptId,
     setLoanId,
+    setLoansSection,
+    setPersonalLoanId,
     setRecurringId,
     setTransactionFilters,
     setBankStatus,
     hrefForTab,
     hrefForReceipt,
     hrefForLoan,
+    hrefForLoansSection,
+    hrefForPersonalLoan,
     hrefForRecurring,
   } = useAppRoute();
   const tab = route.tab;
@@ -228,6 +233,7 @@ function AuthenticatedApp({
   const [wallet, setWallet] = useState<WalletSummary | null>(null);
   const [exchanges, setExchanges] = useState<CurrencyExchange[]>([]);
   const [loans, setLoans] = useState<Loan[]>([]);
+  const [personalLoans, setPersonalLoans] = useState<PersonalLoan[]>([]);
   const [recurringExpenses, setRecurringExpenses] = useState<RecurringExpense[]>([]);
   const [fxRates, setFxRates] = useState<FxRate[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -276,6 +282,7 @@ function AuthenticatedApp({
       walletSummary,
       exchangeList,
       loanList,
+      personalLoanList,
       recurringList,
       rates,
       txs,
@@ -292,6 +299,7 @@ function AuthenticatedApp({
       api.getWallet(),
       api.getExchanges(),
       api.getLoans(),
+      api.getPersonalLoans(),
       api.getRecurringExpenses(month),
       api.getFxRates(),
       api.getTransactions({ fromMonth, toMonth }),
@@ -308,6 +316,7 @@ function AuthenticatedApp({
     setWallet(walletSummary);
     setExchanges(exchangeList);
     setLoans(loanList);
+    setPersonalLoans(personalLoanList);
     setRecurringExpenses(recurringList);
     setFxRates(rates);
     setTransactions(txs);
@@ -325,12 +334,20 @@ function AuthenticatedApp({
 
   const handleBudgetsUpdated = useCallback(
     (nextActive: BudgetInfo, nextBudgets: BudgetInfo[], switched: boolean) => {
-      if (switched && (route.loanId || route.receiptId || route.recurringId)) {
+      if (switched && (route.loanId || route.personalLoanId || route.receiptId || route.recurringId)) {
         navigateToTab(route.tab, { replace: true });
       }
       onBudgetsChanged(nextActive, nextBudgets);
     },
-    [route.loanId, route.receiptId, route.recurringId, route.tab, navigateToTab, onBudgetsChanged]
+    [
+      route.loanId,
+      route.personalLoanId,
+      route.receiptId,
+      route.recurringId,
+      route.tab,
+      navigateToTab,
+      onBudgetsChanged,
+    ]
   );
 
   async function handleSwitchBudgetFromHeader(budgetId: string) {
@@ -351,6 +368,8 @@ function AuthenticatedApp({
 
   const unmatchedBankCount = bankEntries.filter((b) => b.status === "unmatched").length;
   const activeLoansCount = loans.filter((l) => l.remaining_installments_count > 0).length;
+  const openPersonalLoansCount = personalLoans.filter((l) => l.status === "open").length;
+  const totalLoansBadge = activeLoansCount + openPersonalLoansCount;
   const activeRecurringCount = recurringExpenses.filter((r) => r.is_active).length;
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof BarChart3; badge?: number }> = [
@@ -358,7 +377,7 @@ function AuthenticatedApp({
     { id: "transactions", label: "Timeline", icon: ArrowLeftRight },
     { id: "recurring", label: "Recurring", icon: Repeat, badge: activeRecurringCount || undefined },
     { id: "cards", label: "Wallet", icon: Wallet, badge: cards.length || undefined },
-    { id: "loans", label: "Loans", icon: Banknote, badge: activeLoansCount || undefined },
+    { id: "loans", label: "Loans", icon: Banknote, badge: totalLoansBadge || undefined },
     { id: "bank", label: "Bank Matching", icon: Landmark, badge: unmatchedBankCount },
     { id: "receipts", label: "Receipts & Items", icon: Receipt },
     { id: "rates", label: "Exchange Rates", icon: Coins },
@@ -602,12 +621,17 @@ function AuthenticatedApp({
             cards={cards}
             wallet={wallet}
             loans={loans}
+            personalLoans={personalLoans}
             hrefForTab={hrefForTab}
             hrefForLoan={hrefForLoan}
+            hrefForLoansSection={hrefForLoansSection}
+            hrefForPersonalLoan={hrefForPersonalLoan}
             onNavigate={navigateToTab}
             onOpenLoan={(id) =>
-              navigate({ ...createDefaultRoute("loans", month), loanId: id })
+              navigate({ ...createDefaultRoute("loans", month), loansSection: "bank", loanId: id })
             }
+            onOpenLoansSection={(section) => setLoansSection(section)}
+            onOpenPersonalLoan={(id) => setPersonalLoanId(id)}
           />
         )}
         {tab === "transactions" && (
@@ -631,8 +655,10 @@ function AuthenticatedApp({
             }
             hrefForLoan={hrefForLoan}
             onOpenLoan={(id) =>
-              navigate({ ...createDefaultRoute("loans", month), loanId: id })
+              navigate({ ...createDefaultRoute("loans", month), loansSection: "bank", loanId: id })
             }
+            hrefForPersonalLoan={hrefForPersonalLoan}
+            onOpenPersonalLoan={(id) => setPersonalLoanId(id)}
             hrefForRecurring={hrefForRecurring}
             onOpenRecurring={(id) =>
               navigate({ ...createDefaultRoute("recurring", month), recurringId: id })
@@ -671,13 +697,20 @@ function AuthenticatedApp({
           <LoansTab
             month={month}
             loans={loans}
+            personalLoans={personalLoans}
             cards={cards}
             categories={categories}
             fxRates={fxRates}
             settings={settings}
+            loansSection={route.loansSection}
             selectedLoanId={route.loanId}
+            selectedPersonalLoanId={route.personalLoanId}
+            hrefForLoansSection={hrefForLoansSection}
             hrefForLoan={hrefForLoan}
+            hrefForPersonalLoan={hrefForPersonalLoan}
+            onSelectLoansSection={setLoansSection}
             onSelectLoan={setLoanId}
+            onSelectPersonalLoan={setPersonalLoanId}
             onChanged={refreshAll}
           />
         )}

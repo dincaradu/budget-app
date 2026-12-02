@@ -86,6 +86,20 @@ import {
   type RecurringIncomeType,
   type RecurringOccurrenceStatus,
 } from "./services/recurring";
+import {
+  buildInitialTransactionDescription,
+  buildRepaymentTransactionDescription,
+  computeNextPersonalLoanStatus,
+  computePersonalLoanMetrics,
+  computePersonalLoansOverview,
+  getInitialTransactionType,
+  getRepaymentTransactionType,
+  sortPersonalLoans,
+  type EnrichedPersonalLoan,
+  type PersonalLoanDirection,
+  type PersonalLoanPaymentRow,
+  type PersonalLoanRow,
+} from "./services/personalLoans";
 
 export interface AppOptions {
   uploadsDir?: string;
@@ -341,6 +355,173 @@ export function createApp(db: DbClient, options?: AppOptions) {
       [budgetId]
     );
     return fallback?.id ?? null;
+  }
+
+  async function resolvePersonalLoanCategoryId(
+    budgetId: string,
+    txType: "income" | "expense",
+    requestedId?: string | null
+  ): Promise<string | null> {
+    if (requestedId && requestedId.trim()) {
+      return requestedId.trim();
+    }
+    if (txType === "expense") {
+      return resolveLoanCategoryId(budgetId, null);
+    }
+    const otherIncome = await resolveCategoryBySlugOrId(budgetId, "cat_other_income");
+    if (otherIncome) return otherIncome;
+    const fallback = await db.queryOne<{ id: string }>(
+      "SELECT id FROM categories WHERE budget_id = $1 AND type = 'income' ORDER BY name ASC LIMIT 1",
+      [budgetId]
+    );
+    return fallback?.id ?? null;
+  }
+
+  async function recomputePersonalLoanStatus(
+    personalLoanId: string,
+    budgetId: string,
+    forceReopen = false
+  ): Promise<void> {
+    const loan = await db.queryOne<PersonalLoanRow>(
+      "SELECT * FROM personal_loans WHERE id = $1 AND budget_id = $2",
+      [personalLoanId, budgetId]
+    );
+    if (!loan) return;
+
+    const agg = await db.queryOne<{ repaid: number; last_date: string | null }>(
+      `SELECT COALESCE(SUM(amount), 0) as repaid, MAX(payment_date) as last_date
+       FROM personal_loan_payments
+       WHERE personal_loan_id = $1`,
+      [personalLoanId]
+    );
+    const repaidAmount = round2(Number(agg?.repaid) || 0);
+    const currentStatus = forceReopen ? "open" : loan.status;
+    const next = computeNextPersonalLoanStatus(
+      currentStatus,
+      Number(loan.principal) || 0,
+      repaidAmount,
+      agg?.last_date ?? loan.settled_date ?? null
+    );
+    const now = new Date().toISOString();
+    await db.execute(
+      `UPDATE personal_loans SET status = $1, settled_date = $2, updated_at = $3 WHERE id = $4 AND budget_id = $5`,
+      [next.status, next.settledDate, now, personalLoanId, budgetId]
+    );
+  }
+
+  async function listPersonalLoansEnriched(
+    budgetId: string,
+    providedFxLookup?: FxRateLookup
+  ): Promise<EnrichedPersonalLoan[]> {
+    const fxLookup = providedFxLookup ?? (await buildFxRateLookup(db));
+    const [loanRows, paymentAggRows] = await Promise.all([
+      db.queryAll<
+        PersonalLoanRow & {
+          default_card_name: string | null;
+          default_card_color: string | null;
+          default_category_name: string | null;
+          default_category_color: string | null;
+        }
+      >(
+        `SELECT pl.*,
+                c.name as default_card_name,
+                c.color as default_card_color,
+                cat.name as default_category_name,
+                cat.color as default_category_color
+         FROM personal_loans pl
+         LEFT JOIN cards c ON c.id = pl.default_card_id
+         LEFT JOIN categories cat ON cat.id = pl.default_category_id
+         WHERE pl.budget_id = $1`,
+        [budgetId]
+      ),
+      db.queryAll<{
+        personal_loan_id: string;
+        repaid_amount: number;
+        payment_count: number;
+        last_payment_date: string | null;
+      }>(
+        `SELECT p.personal_loan_id,
+                CAST(ROUND(CAST(SUM(p.amount) AS NUMERIC), 2) AS DOUBLE PRECISION) as repaid_amount,
+                CAST(COUNT(*) AS INTEGER) as payment_count,
+                MAX(p.payment_date) as last_payment_date
+         FROM personal_loan_payments p
+         JOIN personal_loans pl ON pl.id = p.personal_loan_id
+         WHERE pl.budget_id = $1
+         GROUP BY p.personal_loan_id`,
+        [budgetId]
+      ),
+    ]);
+
+    const aggByLoan = new Map(paymentAggRows.map((a) => [a.personal_loan_id, a]));
+    const todayIso = new Date().toISOString().slice(0, 10);
+
+    const enriched: EnrichedPersonalLoan[] = loanRows.map((row) => {
+      const agg = aggByLoan.get(row.id);
+      const fxRateToRon = fxLookup.lookupForDate(row.currency).rateToRon;
+      const metrics = computePersonalLoanMetrics({
+        principal: Number(row.principal) || 0,
+        status: row.status,
+        dueDate: row.due_date,
+        repaidAmount: Number(agg?.repaid_amount) || 0,
+        fxRateToRon,
+        todayIso,
+      });
+
+      return {
+        ...row,
+        principal: round2(Number(row.principal) || 0),
+        fx_rate_to_ron: fxRateToRon,
+        principal_ron: metrics.principalRon,
+        repaid_amount: metrics.repaidAmount,
+        repaid_amount_ron: metrics.repaidAmountRon,
+        remaining_amount: metrics.remainingAmount,
+        remaining_amount_ron: metrics.remainingAmountRon,
+        payment_count: Number(agg?.payment_count) || 0,
+        last_payment_date: agg?.last_payment_date ?? null,
+        is_overdue: metrics.isOverdue,
+        progress_pct: metrics.progressPct,
+      };
+    });
+
+    return sortPersonalLoans(enriched);
+  }
+
+  async function getPersonalLoanDetail(id: string, budgetId: string) {
+    const loans = await listPersonalLoansEnriched(budgetId);
+    const loan = loans.find((l) => l.id === id);
+    if (!loan) return null;
+
+    const [payments, initialTransaction] = await Promise.all([
+      db.queryAll<
+        PersonalLoanPaymentRow & {
+          card_name: string | null;
+          card_color: string | null;
+          category_name: string | null;
+          category_color: string | null;
+        }
+      >(
+        `SELECT p.*,
+                c.name as card_name,
+                c.color as card_color,
+                cat.name as category_name,
+                cat.color as category_color
+         FROM personal_loan_payments p
+         LEFT JOIN cards c ON c.id = p.card_id
+         LEFT JOIN categories cat ON cat.id = p.category_id
+         WHERE p.personal_loan_id = $1
+         ORDER BY p.payment_date DESC, p.created_at DESC`,
+        [id]
+      ),
+      loan.initial_transaction_id
+        ? getTransactionById(loan.initial_transaction_id, budgetId)
+        : Promise.resolve(null),
+    ]);
+
+    return {
+      loan,
+      payments,
+      initialTransaction,
+    };
   }
 
   interface LoanRow {
@@ -806,6 +987,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
               t.loan_prepayment_id,
               t.recurring_expense_id,
               t.recurring_occurrence_id,
+              t.personal_loan_id,
+              t.personal_loan_payment_id,
+              pl.direction as personal_loan_direction,
+              pl.person_name as personal_loan_person,
               t.notes,
               t.created_at,
               t.updated_at,
@@ -834,6 +1019,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
        LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
        LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
        LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
+       LEFT JOIN personal_loans pl ON pl.id = t.personal_loan_id
        LEFT JOIN categories c ON c.id = t.category_id
        LEFT JOIN cards card ON card.id = t.card_id
        WHERE t.budget_id = $1`,
@@ -961,6 +1147,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 CAST(NULL AS TEXT) as loan_prepayment_id,
                 CAST(NULL AS TEXT) as recurring_expense_id,
                 CAST(NULL AS TEXT) as recurring_occurrence_id,
+                CAST(NULL AS TEXT) as personal_loan_id,
+                CAST(NULL AS TEXT) as personal_loan_payment_id,
+                CAST(NULL AS TEXT) as personal_loan_direction,
+                CAST(NULL AS TEXT) as personal_loan_person,
                 li.notes as notes,
                 li.created_at as created_at,
                 li.updated_at as updated_at,
@@ -1020,6 +1210,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 CAST(NULL AS TEXT) as loan_prepayment_id,
                 re.id as recurring_expense_id,
                 ro.id as recurring_occurrence_id,
+                CAST(NULL AS TEXT) as personal_loan_id,
+                CAST(NULL AS TEXT) as personal_loan_payment_id,
+                CAST(NULL AS TEXT) as personal_loan_direction,
+                CAST(NULL AS TEXT) as personal_loan_person,
                 ro.notes as notes,
                 ro.created_at as created_at,
                 ro.updated_at as updated_at,
@@ -1077,6 +1271,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 CAST(NULL AS TEXT) as loan_prepayment_id,
                 re.id as recurring_expense_id,
                 ro.id as recurring_occurrence_id,
+                CAST(NULL AS TEXT) as personal_loan_id,
+                CAST(NULL AS TEXT) as personal_loan_payment_id,
+                CAST(NULL AS TEXT) as personal_loan_direction,
+                CAST(NULL AS TEXT) as personal_loan_person,
                 ro.notes as notes,
                 ro.created_at as created_at,
                 ro.updated_at as updated_at,
@@ -3781,6 +3979,588 @@ export function createApp(db: DbClient, options?: AppOptions) {
       return getLoanDetail(params.id, budgetId);
     })
 
+    // ---------------- Personal Lending & Borrowing ----------------
+    .get("/api/personal-loans", async ({ auth, query }) => {
+      const budgetId = auth!.activeBudget.id;
+      let items = await listPersonalLoansEnriched(budgetId);
+      if (query.direction === "lent" || query.direction === "borrowed") {
+        items = items.filter((l) => l.direction === query.direction);
+      }
+      if (
+        query.status === "open" ||
+        query.status === "settled" ||
+        query.status === "forgiven"
+      ) {
+        items = items.filter((l) => l.status === query.status);
+      }
+      return items;
+    })
+    .get("/api/personal-loans/:id", async ({ auth, params, set }) => {
+      const detail = await getPersonalLoanDetail(params.id, auth!.activeBudget.id);
+      if (!detail) {
+        set.status = 404;
+        return { error: "Personal loan not found" };
+      }
+      return detail;
+    })
+    .post(
+      "/api/personal-loans",
+      async ({ auth, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const personName = body.personName.trim();
+        if (!personName) {
+          set.status = 400;
+          return { error: "Person name is required" };
+        }
+        const principal = round2(body.principal);
+        if (!Number.isFinite(principal) || principal <= 0) {
+          set.status = 400;
+          return { error: "Amount must be greater than 0" };
+        }
+
+        const direction: PersonalLoanDirection = body.direction;
+        const currency = (body.currency ?? "RON").trim().toUpperCase() || "RON";
+        const loanDate = body.loanDate.trim() || new Date().toISOString().slice(0, 10);
+        const dueDate = body.dueDate && body.dueDate.trim() ? body.dueDate.trim() : null;
+        const title = (body.title ?? "").trim();
+        const defaultCardId = normalizeCardId(body.defaultCardId);
+
+        if (defaultCardId && !(await cardExists(defaultCardId, budgetId))) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+        if (body.defaultCategoryId && !(await categoryExists(body.defaultCategoryId, budgetId))) {
+          set.status = 400;
+          return { error: "Category not found" };
+        }
+
+        const txType = getInitialTransactionType(direction);
+        const categoryId = await resolvePersonalLoanCategoryId(
+          budgetId,
+          txType,
+          body.defaultCategoryId ?? null
+        );
+        const defaultColor = direction === "lent" ? "#10b981" : "#f43f5e";
+        const color = body.color?.trim() || defaultColor;
+        const notes = (body.notes ?? "").trim();
+        const now = new Date().toISOString();
+        const id = newId("ploan");
+        const recordInitial = body.recordInitialTransaction !== false;
+
+        await db.execute(
+          `INSERT INTO personal_loans (
+            id, budget_id, direction, person_name, title, principal, currency,
+            loan_date, due_date, status, settled_date, default_card_id, default_category_id,
+            initial_transaction_id, color, notes, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'open', NULL, $10, $11, NULL, $12, $13, $14, $15)`,
+          [
+            id,
+            budgetId,
+            direction,
+            personName,
+            title,
+            principal,
+            currency,
+            loanDate,
+            dueDate,
+            defaultCardId,
+            categoryId,
+            color,
+            notes,
+            now,
+            now,
+          ]
+        );
+
+        if (recordInitial) {
+          const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+            await normalizeToRon(
+              db,
+              principal,
+              currency,
+              body.amountRon,
+              body.exchangeRate,
+              loanDate
+            );
+          const commissionRon = round2(body.commissionRon ?? 0);
+          const totalRon = computeTotalRon(txType, amountRon, commissionRon);
+          const txId = newId("tx");
+          const description = buildInitialTransactionDescription(direction, personName, title);
+
+          await db.execute(
+            `INSERT INTO transactions (
+              id, budget_id, created_by_user_id, type, date, description, merchant, category_id, card_id,
+              original_amount, original_currency, amount_ron, exchange_rate,
+              exchange_rate_source, exchange_rate_date,
+              commission_ron, total_ron, source, reconciliation_status,
+              receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
+              personal_loan_id, personal_loan_payment_id,
+              notes, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'manual', 'unmatched', NULL, NULL, NULL, NULL, NULL, $18, NULL, $19, $20, $21)`,
+            [
+              txId,
+              budgetId,
+              auth!.user.id,
+              txType,
+              loanDate,
+              description,
+              personName,
+              categoryId,
+              defaultCardId,
+              principal,
+              currency,
+              amountRon,
+              exchangeRate,
+              exchangeRateSource,
+              exchangeRateDate,
+              commissionRon,
+              totalRon,
+              id,
+              notes,
+              now,
+              now,
+            ]
+          );
+
+          await db.execute(
+            "UPDATE personal_loans SET initial_transaction_id = $1 WHERE id = $2 AND budget_id = $3",
+            [txId, id, budgetId]
+          );
+        }
+
+        set.status = 201;
+        return getPersonalLoanDetail(id, budgetId);
+      },
+      {
+        body: t.Object({
+          direction: t.Union([t.Literal("lent"), t.Literal("borrowed")]),
+          personName: t.String({ minLength: 1 }),
+          title: t.Optional(t.String()),
+          principal: t.Number({ minimum: 0.01 }),
+          currency: t.Optional(t.String()),
+          loanDate: t.String({ minLength: 4 }),
+          dueDate: t.Optional(t.Nullable(t.String())),
+          defaultCardId: t.Optional(t.Nullable(t.String())),
+          defaultCategoryId: t.Optional(t.Nullable(t.String())),
+          amountRon: t.Optional(t.Number({ minimum: 0 })),
+          exchangeRate: t.Optional(t.Number({ minimum: 0 })),
+          commissionRon: t.Optional(t.Number({ minimum: 0 })),
+          recordInitialTransaction: t.Optional(t.Boolean()),
+          color: t.Optional(t.String()),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .patch(
+      "/api/personal-loans/:id",
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const existing = await db.queryOne<PersonalLoanRow>(
+          "SELECT * FROM personal_loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        if (!existing) {
+          set.status = 404;
+          return { error: "Personal loan not found" };
+        }
+
+        const personName =
+          body.personName !== undefined ? body.personName.trim() : existing.person_name;
+        if (!personName) {
+          set.status = 400;
+          return { error: "Person name is required" };
+        }
+
+        const nextPrincipal =
+          body.principal !== undefined ? round2(body.principal) : round2(Number(existing.principal));
+        if (!Number.isFinite(nextPrincipal) || nextPrincipal <= 0) {
+          set.status = 400;
+          return { error: "Amount must be greater than 0" };
+        }
+
+        const agg = await db.queryOne<{ repaid: number }>(
+          "SELECT COALESCE(SUM(amount), 0) as repaid FROM personal_loan_payments WHERE personal_loan_id = $1",
+          [existing.id]
+        );
+        const repaidAmount = round2(Number(agg?.repaid) || 0);
+        if (nextPrincipal + 0.005 < repaidAmount) {
+          set.status = 400;
+          return {
+            error: `Principal (${nextPrincipal.toFixed(2)}) cannot be less than already repaid amount (${repaidAmount.toFixed(2)})`,
+          };
+        }
+
+        const nextDefaultCardId =
+          body.defaultCardId !== undefined
+            ? normalizeCardId(body.defaultCardId)
+            : existing.default_card_id;
+        if (nextDefaultCardId && !(await cardExists(nextDefaultCardId, budgetId))) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+
+        const nextDefaultCategoryId =
+          body.defaultCategoryId !== undefined
+            ? body.defaultCategoryId || null
+            : existing.default_category_id;
+        if (nextDefaultCategoryId && !(await categoryExists(nextDefaultCategoryId, budgetId))) {
+          set.status = 400;
+          return { error: "Category not found" };
+        }
+
+        const nextTitle = body.title !== undefined ? body.title.trim() : existing.title;
+        const nextLoanDate =
+          body.loanDate !== undefined && body.loanDate.trim()
+            ? body.loanDate.trim()
+            : existing.loan_date;
+        const nextDueDate =
+          body.dueDate !== undefined
+            ? body.dueDate && body.dueDate.trim()
+              ? body.dueDate.trim()
+              : null
+            : existing.due_date;
+        const nextColor =
+          body.color !== undefined && body.color.trim() ? body.color.trim() : existing.color;
+        const nextNotes = body.notes !== undefined ? body.notes.trim() : existing.notes;
+        const now = new Date().toISOString();
+
+        await db.execute(
+          `UPDATE personal_loans SET
+            person_name = $1,
+            title = $2,
+            principal = $3,
+            loan_date = $4,
+            due_date = $5,
+            default_card_id = $6,
+            default_category_id = $7,
+            color = $8,
+            notes = $9,
+            updated_at = $10
+           WHERE id = $11 AND budget_id = $12`,
+          [
+            personName,
+            nextTitle,
+            nextPrincipal,
+            nextLoanDate,
+            nextDueDate,
+            nextDefaultCardId,
+            nextDefaultCategoryId,
+            nextColor,
+            nextNotes,
+            now,
+            existing.id,
+            budgetId,
+          ]
+        );
+
+        await recomputePersonalLoanStatus(existing.id, budgetId);
+        return getPersonalLoanDetail(existing.id, budgetId);
+      },
+      {
+        body: t.Object({
+          personName: t.Optional(t.String()),
+          title: t.Optional(t.String()),
+          principal: t.Optional(t.Number({ minimum: 0.01 })),
+          loanDate: t.Optional(t.String()),
+          dueDate: t.Optional(t.Nullable(t.String())),
+          defaultCardId: t.Optional(t.Nullable(t.String())),
+          defaultCategoryId: t.Optional(t.Nullable(t.String())),
+          color: t.Optional(t.String()),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .post(
+      "/api/personal-loans/:id/payments",
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const loan = await db.queryOne<PersonalLoanRow>(
+          "SELECT * FROM personal_loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        if (!loan) {
+          set.status = 404;
+          return { error: "Personal loan not found" };
+        }
+        if (loan.status !== "open") {
+          set.status = 400;
+          return { error: `Cannot record repayment on a ${loan.status} item` };
+        }
+
+        const agg = await db.queryOne<{ repaid: number }>(
+          "SELECT COALESCE(SUM(amount), 0) as repaid FROM personal_loan_payments WHERE personal_loan_id = $1",
+          [loan.id]
+        );
+        const repaidBefore = round2(Number(agg?.repaid) || 0);
+        const remainingBefore = round2(Math.max(0, Number(loan.principal) - repaidBefore));
+        const requestedAmount = round2(body.amount);
+
+        if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+          set.status = 400;
+          return { error: "Repayment amount must be greater than 0" };
+        }
+        if (requestedAmount > remainingBefore + 0.01) {
+          set.status = 400;
+          return {
+            error: `Repayment amount (${requestedAmount.toFixed(2)}) exceeds remaining balance (${remainingBefore.toFixed(2)})`,
+          };
+        }
+
+        const appliedAmount = round2(Math.min(requestedAmount, remainingBefore));
+        const cardId =
+          body.cardId !== undefined ? normalizeCardId(body.cardId) : loan.default_card_id;
+        if (cardId && !(await cardExists(cardId, budgetId))) {
+          set.status = 400;
+          return { error: "Card not found" };
+        }
+        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
+          set.status = 400;
+          return { error: "Category not found" };
+        }
+
+        const txType = getRepaymentTransactionType(loan.direction);
+        const categoryId = await resolvePersonalLoanCategoryId(
+          budgetId,
+          txType,
+          body.categoryId !== undefined ? body.categoryId : null
+        );
+        const paymentDate =
+          body.paymentDate?.trim() || new Date().toISOString().slice(0, 10);
+        const commissionRon = round2(body.commissionRon ?? 0);
+        const notes = (body.notes ?? "").trim();
+        const now = new Date().toISOString();
+        const paymentId = newId("plpay");
+        const recordTx = body.recordTransaction !== false;
+        let txId: string | null = null;
+
+        if (recordTx) {
+          const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
+            await normalizeToRon(
+              db,
+              appliedAmount,
+              loan.currency,
+              body.amountRon,
+              body.exchangeRate,
+              paymentDate
+            );
+          const totalRon = computeTotalRon(txType, amountRon, commissionRon);
+          txId = newId("tx");
+          const description = buildRepaymentTransactionDescription(
+            loan.direction,
+            loan.person_name,
+            loan.title
+          );
+
+          await db.execute(
+            `INSERT INTO transactions (
+              id, budget_id, created_by_user_id, type, date, description, merchant, category_id, card_id,
+              original_amount, original_currency, amount_ron, exchange_rate,
+              exchange_rate_source, exchange_rate_date,
+              commission_ron, total_ron, source, reconciliation_status,
+              receipt_id, bank_entry_id, loan_id, loan_installment_id, loan_prepayment_id,
+              personal_loan_id, personal_loan_payment_id,
+              notes, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'manual', 'unmatched', NULL, NULL, NULL, NULL, NULL, $18, $19, $20, $21, $22)`,
+            [
+              txId,
+              budgetId,
+              auth!.user.id,
+              txType,
+              paymentDate,
+              description,
+              loan.person_name,
+              categoryId,
+              cardId,
+              appliedAmount,
+              loan.currency,
+              amountRon,
+              exchangeRate,
+              exchangeRateSource,
+              exchangeRateDate,
+              commissionRon,
+              totalRon,
+              loan.id,
+              paymentId,
+              notes,
+              now,
+              now,
+            ]
+          );
+        }
+
+        await db.execute(
+          `INSERT INTO personal_loan_payments (
+            id, personal_loan_id, payment_date, amount, card_id, category_id,
+            commission_ron, transaction_id, notes, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [
+            paymentId,
+            loan.id,
+            paymentDate,
+            appliedAmount,
+            cardId,
+            categoryId,
+            commissionRon,
+            txId,
+            notes,
+            now,
+          ]
+        );
+
+        await recomputePersonalLoanStatus(loan.id, budgetId);
+
+        const detail = await getPersonalLoanDetail(loan.id, budgetId);
+        const payment = detail?.payments.find((p) => p.id === paymentId) ?? null;
+        const transaction = txId ? await getTransactionById(txId, budgetId) : null;
+        return {
+          ...detail,
+          payment,
+          transaction,
+        };
+      },
+      {
+        body: t.Object({
+          amount: t.Number({ minimum: 0.01 }),
+          paymentDate: t.Optional(t.String()),
+          cardId: t.Optional(t.Nullable(t.String())),
+          categoryId: t.Optional(t.Nullable(t.String())),
+          amountRon: t.Optional(t.Number({ minimum: 0 })),
+          exchangeRate: t.Optional(t.Number({ minimum: 0 })),
+          commissionRon: t.Optional(t.Number({ minimum: 0 })),
+          recordTransaction: t.Optional(t.Boolean()),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .delete(
+      "/api/personal-loans/:id/payments/:paymentId",
+      async ({ auth, params, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const loan = await db.queryOne<{ id: string }>(
+          "SELECT id FROM personal_loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        if (!loan) {
+          set.status = 404;
+          return { error: "Personal loan not found" };
+        }
+        const payment = await db.queryOne<PersonalLoanPaymentRow>(
+          "SELECT * FROM personal_loan_payments WHERE id = $1 AND personal_loan_id = $2",
+          [params.paymentId, params.id]
+        );
+        if (!payment) {
+          set.status = 404;
+          return { error: "Repayment not found" };
+        }
+
+        if (payment.transaction_id) {
+          await db.execute(
+            "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+            [payment.transaction_id, budgetId]
+          );
+          await db.execute("DELETE FROM transactions WHERE id = $1 AND budget_id = $2", [
+            payment.transaction_id,
+            budgetId,
+          ]);
+        }
+
+        await db.execute(
+          "DELETE FROM personal_loan_payments WHERE id = $1 AND personal_loan_id = $2",
+          [payment.id, loan.id]
+        );
+        await recomputePersonalLoanStatus(loan.id, budgetId);
+        return getPersonalLoanDetail(loan.id, budgetId);
+      }
+    )
+    .post(
+      "/api/personal-loans/:id/status",
+      async ({ auth, params, body, set }) => {
+        const budgetId = auth!.activeBudget.id;
+        const existing = await db.queryOne<PersonalLoanRow>(
+          "SELECT * FROM personal_loans WHERE id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        if (!existing) {
+          set.status = 404;
+          return { error: "Personal loan not found" };
+        }
+
+        const now = new Date().toISOString();
+        if (body.status === "forgiven") {
+          if (existing.status !== "open") {
+            set.status = 400;
+            return { error: `Only open items can be forgiven (current: ${existing.status})` };
+          }
+          const settledDate =
+            body.settledDate && body.settledDate.trim()
+              ? body.settledDate.trim()
+              : now.slice(0, 10);
+          const nextNotes =
+            body.notes !== undefined ? body.notes.trim() : existing.notes;
+          await db.execute(
+            `UPDATE personal_loans SET status = 'forgiven', settled_date = $1, notes = $2, updated_at = $3
+             WHERE id = $4 AND budget_id = $5`,
+            [settledDate, nextNotes, now, existing.id, budgetId]
+          );
+          return getPersonalLoanDetail(existing.id, budgetId);
+        }
+
+        if (existing.status !== "forgiven") {
+          set.status = 400;
+          return { error: "Only forgiven items can be reopened" };
+        }
+        await recomputePersonalLoanStatus(existing.id, budgetId, true);
+        return getPersonalLoanDetail(existing.id, budgetId);
+      },
+      {
+        body: t.Object({
+          status: t.Union([t.Literal("forgiven"), t.Literal("open")]),
+          settledDate: t.Optional(t.Nullable(t.String())),
+          notes: t.Optional(t.String()),
+        }),
+      }
+    )
+    .delete("/api/personal-loans/:id", async ({ auth, params, query, set }) => {
+      const budgetId = auth!.activeBudget.id;
+      const existing = await db.queryOne<{ id: string }>(
+        "SELECT id FROM personal_loans WHERE id = $1 AND budget_id = $2",
+        [params.id, budgetId]
+      );
+      if (!existing) {
+        set.status = 404;
+        return { error: "Personal loan not found" };
+      }
+
+      const keepTransactions = query.keepTransactions === "true";
+      if (keepTransactions) {
+        await db.execute(
+          "UPDATE transactions SET personal_loan_id = NULL, personal_loan_payment_id = NULL WHERE personal_loan_id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+      } else {
+        const linkedTxs = await db.queryAll<{ id: string }>(
+          "SELECT id FROM transactions WHERE personal_loan_id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+        for (const tx of linkedTxs) {
+          await db.execute(
+            "UPDATE bank_entries SET status = 'unmatched', matched_transaction_id = NULL WHERE matched_transaction_id = $1 AND budget_id = $2",
+            [tx.id, budgetId]
+          );
+        }
+        await db.execute(
+          "DELETE FROM transactions WHERE personal_loan_id = $1 AND budget_id = $2",
+          [params.id, budgetId]
+        );
+      }
+
+      await db.execute("DELETE FROM personal_loans WHERE id = $1 AND budget_id = $2", [
+        params.id,
+        budgetId,
+      ]);
+      return { deleted: true };
+    })
+
     // ---------------- Recurring Expenses & Income ----------------
     .get("/api/recurring-expenses", async ({ auth, query }) => {
       const currentMonth = new Date().toISOString().slice(0, 7);
@@ -5285,8 +6065,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
         id: string;
         loan_installment_id: string | null;
         recurring_occurrence_id: string | null;
+        personal_loan_id: string | null;
+        personal_loan_payment_id: string | null;
       }>(
-        "SELECT id, loan_installment_id, recurring_occurrence_id FROM transactions WHERE id = $1 AND budget_id = $2",
+        "SELECT id, loan_installment_id, recurring_occurrence_id, personal_loan_id, personal_loan_payment_id FROM transactions WHERE id = $1 AND budget_id = $2",
         [params.id, budgetId]
       );
       if (!tx) {
@@ -5320,6 +6102,20 @@ export function createApp(db: DbClient, options?: AppOptions) {
             updated_at = $1
            WHERE id = $2`,
           [now, tx.recurring_occurrence_id]
+        );
+      }
+      if (tx.personal_loan_payment_id) {
+        await db.execute("DELETE FROM personal_loan_payments WHERE id = $1", [
+          tx.personal_loan_payment_id,
+        ]);
+        if (tx.personal_loan_id) {
+          await recomputePersonalLoanStatus(tx.personal_loan_id, budgetId);
+        }
+      } else if (tx.personal_loan_id) {
+        const now = new Date().toISOString();
+        await db.execute(
+          "UPDATE personal_loans SET initial_transaction_id = NULL, updated_at = $1 WHERE id = $2 AND initial_transaction_id = $3 AND budget_id = $4",
+          [now, tx.personal_loan_id, tx.id, budgetId]
         );
       }
       await db.execute(
@@ -6637,6 +7433,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
         benefitBalanceRon,
       };
 
+      const personalLoansList = await listPersonalLoansEnriched(budgetId, fxLookup);
+      const personalLoansSummary = computePersonalLoansOverview(personalLoansList);
+
       return {
         month,
         summary: {
@@ -6655,6 +7454,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
         cardsSummary,
         walletSummary,
         loansSummary,
+        personalLoansSummary,
         recurringSummary,
         categoryBreakdown,
         dailySeries,

@@ -51,6 +51,10 @@ export interface TimelineRowInput {
   loan_prepayment_id: string | null;
   recurring_expense_id: string | null;
   recurring_occurrence_id: string | null;
+  personal_loan_id?: string | null;
+  personal_loan_payment_id?: string | null;
+  personal_loan_direction?: "lent" | "borrowed" | null;
+  personal_loan_person?: string | null;
   notes: string;
   created_at: string;
   updated_at: string;

@@ -619,6 +619,38 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       updated_at TEXT NOT NULL,
       UNIQUE (recurring_expense_id, period_month)
     )`,
+    `CREATE TABLE IF NOT EXISTS personal_loans (
+      id TEXT PRIMARY KEY,
+      budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
+      direction TEXT NOT NULL CHECK (direction IN ('lent', 'borrowed')),
+      person_name TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      principal DOUBLE PRECISION NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'RON',
+      loan_date TEXT NOT NULL,
+      due_date TEXT,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'settled', 'forgiven')),
+      settled_date TEXT,
+      default_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      default_category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+      initial_transaction_id TEXT,
+      color TEXT NOT NULL DEFAULT '#10b981',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+    `CREATE TABLE IF NOT EXISTS personal_loan_payments (
+      id TEXT PRIMARY KEY,
+      personal_loan_id TEXT NOT NULL REFERENCES personal_loans(id) ON DELETE CASCADE,
+      payment_date TEXT NOT NULL,
+      amount DOUBLE PRECISION NOT NULL,
+      card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+      commission_ron DOUBLE PRECISION NOT NULL DEFAULT 0,
+      transaction_id TEXT,
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    )`,
     `CREATE TABLE IF NOT EXISTS transactions (
       id TEXT PRIMARY KEY,
       budget_id TEXT REFERENCES budgets(id) ON DELETE CASCADE,
@@ -646,6 +678,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       loan_prepayment_id TEXT,
       recurring_expense_id TEXT REFERENCES recurring_expenses(id) ON DELETE SET NULL,
       recurring_occurrence_id TEXT,
+      personal_loan_id TEXT REFERENCES personal_loans(id) ON DELETE SET NULL,
+      personal_loan_payment_id TEXT,
       is_unsettled INTEGER NOT NULL DEFAULT 0,
       billed_date TEXT,
       notes TEXT NOT NULL DEFAULT '',
@@ -724,6 +758,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS loan_prepayment_id TEXT",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recurring_expense_id TEXT REFERENCES recurring_expenses(id) ON DELETE SET NULL",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS recurring_occurrence_id TEXT",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS personal_loan_id TEXT REFERENCES personal_loans(id) ON DELETE SET NULL",
+      "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS personal_loan_payment_id TEXT",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS is_unsettled INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE transactions ADD COLUMN IF NOT EXISTS billed_date TEXT",
       "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'expense' CHECK (type IN ('income', 'expense'))",
@@ -881,6 +917,13 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "TEXT REFERENCES recurring_expenses(id) ON DELETE SET NULL"
     );
     await ensureSqliteColumn(db, "transactions", "recurring_occurrence_id", "TEXT");
+    await ensureSqliteColumn(
+      db,
+      "transactions",
+      "personal_loan_id",
+      "TEXT REFERENCES personal_loans(id) ON DELETE SET NULL"
+    );
+    await ensureSqliteColumn(db, "transactions", "personal_loan_payment_id", "TEXT");
     await ensureSqliteColumn(db, "transactions", "is_unsettled", "INTEGER NOT NULL DEFAULT 0");
     await ensureSqliteColumn(db, "transactions", "billed_date", "TEXT");
     await ensureSqliteColumn(
@@ -1080,6 +1123,11 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_expense ON recurring_occurrences(recurring_expense_id)",
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_due ON recurring_occurrences(due_date)",
     "CREATE INDEX IF NOT EXISTS idx_recurring_occurrences_status ON recurring_occurrences(status)",
+    "CREATE INDEX IF NOT EXISTS idx_personal_loans_budget ON personal_loans(budget_id)",
+    "CREATE INDEX IF NOT EXISTS idx_personal_loans_direction ON personal_loans(direction)",
+    "CREATE INDEX IF NOT EXISTS idx_personal_loans_status ON personal_loans(status)",
+    "CREATE INDEX IF NOT EXISTS idx_personal_loan_payments_loan ON personal_loan_payments(personal_loan_id)",
+    "CREATE INDEX IF NOT EXISTS idx_transactions_personal_loan ON transactions(personal_loan_id)",
     "CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_provider_created ON ai_usage_logs(provider, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_loan_ai_memory_lender ON loan_ai_memory(raw_lender_key, canonical_lender)",
   ];

@@ -231,6 +231,10 @@ export interface Transaction {
   recurring_billed_date?: string | null;
   recurring_settled_date?: string | null;
   recurring_is_settled?: number | boolean | null;
+  personal_loan_id?: string | null;
+  personal_loan_payment_id?: string | null;
+  personal_loan_direction?: PersonalLoanDirection | null;
+  personal_loan_person?: string | null;
   wallet_coverage_status?: WalletCoverageStatus | null;
   wallet_covered_amount?: number | null;
   wallet_uncovered_amount?: number | null;
@@ -526,6 +530,77 @@ export interface LoanDetail {
   prepayments: LoanPrepayment[];
 }
 
+export type PersonalLoanDirection = "lent" | "borrowed";
+export type PersonalLoanStatus = "open" | "settled" | "forgiven";
+
+export interface PersonalLoanPayment {
+  id: string;
+  personal_loan_id: string;
+  payment_date: string;
+  amount: number;
+  card_id: string | null;
+  card_name?: string | null;
+  card_color?: string | null;
+  category_id: string | null;
+  category_name?: string | null;
+  category_color?: string | null;
+  commission_ron: number;
+  transaction_id: string | null;
+  notes: string;
+  created_at: string;
+}
+
+export interface PersonalLoan {
+  id: string;
+  direction: PersonalLoanDirection;
+  person_name: string;
+  title: string;
+  principal: number;
+  currency: string;
+  loan_date: string;
+  due_date: string | null;
+  status: PersonalLoanStatus;
+  settled_date: string | null;
+  default_card_id: string | null;
+  default_card_name?: string | null;
+  default_card_color?: string | null;
+  default_category_id: string | null;
+  default_category_name?: string | null;
+  default_category_color?: string | null;
+  initial_transaction_id: string | null;
+  color: string;
+  notes: string;
+  fx_rate_to_ron: number;
+  principal_ron: number;
+  repaid_amount: number;
+  repaid_amount_ron: number;
+  remaining_amount: number;
+  remaining_amount_ron: number;
+  payment_count: number;
+  last_payment_date: string | null;
+  is_overdue: boolean;
+  progress_pct: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PersonalLoanDetail {
+  loan: PersonalLoan;
+  payments: PersonalLoanPayment[];
+  initialTransaction: Transaction | null;
+}
+
+export interface PersonalLoansOverviewSummary {
+  lentCount: number;
+  openLentCount: number;
+  totalLentRemainingRon: number;
+  borrowedCount: number;
+  openBorrowedCount: number;
+  totalBorrowedRemainingRon: number;
+  netPositionRon: number;
+  overdueCount: number;
+}
+
 export interface PrepaymentPreview {
   remainingPrincipalBefore: number;
   newRemainingPrincipal: number;
@@ -646,6 +721,7 @@ export interface OverviewReport {
     monthlyInstallmentsDueRon: number;
     delayedCount: number;
   };
+  personalLoansSummary?: PersonalLoansOverviewSummary;
   recurringSummary?: {
     activeCount: number;
     activeIncomeCount?: number;

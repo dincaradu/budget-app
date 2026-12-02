@@ -414,6 +414,7 @@ const LEGACY_BUDGET_TABLES = [
   "bank_imports",
   "bank_entries",
   "loans",
+  "personal_loans",
   "recurring_expenses",
   "transactions",
   "loan_ai_memory",
