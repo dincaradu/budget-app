@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   getDefaultTimelineRange,
   getMonthsDescending,
+  getTimelinePostponeInfo,
   getTransactionCategoryFilterKey,
   groupTransactionsByMonth,
   isTransactionExcludedByCategory,
@@ -9,6 +10,7 @@ import {
   shouldShowFloatingAddButton,
   UNCATEGORIZED_CATEGORY_FILTER_ID,
 } from "../src/components/TransactionsTab";
+import { addDaysIso } from "../src/utils/date";
 import type { Transaction } from "../src/types";
 
 function makeTx(overrides: Partial<Transaction>): Transaction {
@@ -253,5 +255,208 @@ describe("TransactionsTab timeline helpers", () => {
     expect(filtered[2].totalCount).toBe(1);
     expect(filtered[2].hiddenCount).toBe(1);
     expect(filtered[2].expenseRon).toBe(120.5);
+  });
+
+  test("addDaysIso shifts calendar dates across month-ends, leap years, and ignores invalid inputs", () => {
+    expect(addDaysIso("2026-11-15", 10)).toBe("2026-11-25");
+    expect(addDaysIso("2026-11-25", 10)).toBe("2026-12-05");
+    expect(addDaysIso("2024-02-27", 2)).toBe("2024-02-29");
+    expect(addDaysIso("2026-02-27", 2)).toBe("2026-03-01");
+    expect(addDaysIso("invalid", 5)).toBe("invalid");
+  });
+
+  test("getTimelinePostponeInfo marks upcoming scheduled loans/recurring expenses and ignores already-postponed or settled payments", () => {
+    // 1. Scheduled loan (default non-postponable)
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          is_planned: 1,
+          loan_id: "loan_1",
+          loan_installment_id: "li_1",
+          loan_installment_status: "scheduled",
+          loan_scheduled_due_date: "2026-12-15",
+          can_be_postponed: 0,
+          max_postpone_days: null,
+        })
+      )
+    ).toEqual({
+      applicable: true,
+      canBePostponed: false,
+      maxPostponeDays: null,
+      latestAllowedDate: null,
+    });
+
+    // 2. Scheduled loan (postponable without limit)
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          is_planned: 1,
+          loan_id: "loan_1",
+          loan_installment_id: "li_1",
+          loan_installment_status: "scheduled",
+          loan_scheduled_due_date: "2026-12-15",
+          can_be_postponed: 1,
+          max_postpone_days: null,
+        })
+      )
+    ).toEqual({
+      applicable: true,
+      canBePostponed: true,
+      maxPostponeDays: null,
+      latestAllowedDate: null,
+    });
+
+    // 3. Scheduled loan (postponable with max days)
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          is_planned: 1,
+          loan_id: "loan_1",
+          loan_installment_id: "li_1",
+          loan_installment_status: "scheduled",
+          loan_scheduled_due_date: "2026-12-15",
+          can_be_postponed: 1,
+          max_postpone_days: 10,
+        })
+      )
+    ).toEqual({
+      applicable: true,
+      canBePostponed: true,
+      maxPostponeDays: 10,
+      latestAllowedDate: "2026-12-25",
+    });
+
+    // 4. Already-delayed loan installment -> ignored in timeline
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          is_planned: 1,
+          loan_id: "loan_1",
+          loan_installment_id: "li_1",
+          loan_installment_status: "delayed",
+          loan_scheduled_due_date: "2026-12-15",
+          date: "2026-12-22",
+          can_be_postponed: 1,
+          max_postpone_days: 10,
+        })
+      ).applicable
+    ).toBe(false);
+
+    // 5. Paid / settled loan installment -> ignored in timeline
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          is_planned: 0,
+          loan_id: "loan_1",
+          loan_installment_id: "li_1",
+          loan_installment_status: "paid",
+          can_be_postponed: 1,
+          max_postpone_days: 10,
+        })
+      ).applicable
+    ).toBe(false);
+
+    // 6. Simulated recurring expense (non-postponable & postponable)
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          type: "expense",
+          date: "2026-12-05",
+          is_planned: 1,
+          recurring_expense_id: "rec_1",
+          recurring_occurrence_id: "ro_1",
+          can_be_postponed: 0,
+          max_postpone_days: null,
+        })
+      )
+    ).toEqual({
+      applicable: true,
+      canBePostponed: false,
+      maxPostponeDays: null,
+      latestAllowedDate: null,
+    });
+
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          type: "expense",
+          date: "2026-12-05",
+          is_planned: 1,
+          recurring_expense_id: "rec_1",
+          recurring_occurrence_id: "ro_1",
+          can_be_postponed: 1,
+          max_postpone_days: 14,
+        })
+      )
+    ).toEqual({
+      applicable: true,
+      canBePostponed: true,
+      maxPostponeDays: 14,
+      latestAllowedDate: "2026-12-19",
+    });
+
+    // 7. Simulated recurring income -> ignored
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          type: "income",
+          date: "2026-12-25",
+          is_planned: 1,
+          recurring_expense_id: "rec_inc",
+          recurring_occurrence_id: "ro_inc",
+          can_be_postponed: 0,
+        })
+      ).applicable
+    ).toBe(false);
+
+    // 8. Already-postponed (unsettled) recurring expense -> ignored
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          type: "expense",
+          is_planned: 0,
+          is_unsettled: 1,
+          recurring_expense_id: "rec_1",
+          recurring_occurrence_id: "ro_1",
+          can_be_postponed: 1,
+          max_postpone_days: 14,
+        })
+      ).applicable
+    ).toBe(false);
+
+    // 9. Already-settled recurring expense -> ignored
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          type: "expense",
+          is_planned: 0,
+          is_unsettled: 0,
+          recurring_expense_id: "rec_1",
+          recurring_occurrence_id: "ro_1",
+          can_be_postponed: 1,
+          max_postpone_days: 14,
+        })
+      ).applicable
+    ).toBe(false);
+
+    // 10. Regular manual / unsettled transactions -> ignored
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          is_planned: 0,
+          is_unsettled: 0,
+          can_be_postponed: null,
+        })
+      ).applicable
+    ).toBe(false);
+    expect(
+      getTimelinePostponeInfo(
+        makeTx({
+          is_planned: 0,
+          is_unsettled: 1,
+          can_be_postponed: null,
+        })
+      ).applicable
+    ).toBe(false);
   });
 });

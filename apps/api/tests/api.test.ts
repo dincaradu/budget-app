@@ -961,6 +961,7 @@ describe("Budget API end-to-end flows", () => {
         startDate: "2026-11-01",
         dueDay: 15,
         defaultCardId: cardId,
+        canBePostponed: true,
       }),
     });
     expect(createRes.status).toBe(200);
@@ -1981,6 +1982,7 @@ describe("Budget API end-to-end flows", () => {
         billingDay: 12,
         startDate: "2026-11-01",
         defaultCardId: cardId,
+        canBePostponed: true,
       }),
     });
     const orangeId = orangeRes.data.recurring.id as string;
@@ -2002,6 +2004,7 @@ describe("Budget API end-to-end flows", () => {
         billingDay: 16,
         startDate: "2026-11-01",
         defaultCardId: null,
+        canBePostponed: true,
       }),
     });
     const powerId = powerRes.data.recurring.id as string;
@@ -3856,5 +3859,301 @@ Dobândă690 lei`;
     );
     expect(revRowAfter.balance_after_ron).toBe(1287.09);
     expect(revRowAfter.card_balance_after_ron).toBe(332.09);
+  });
+
+  test("defaults can_be_postponed to false on loans & recurring, enforces delay/postpone limits, exposes fields on timeline, and migrates legacy DBs", async () => {
+    const db = await createDatabase(":memory:");
+    openDbs.push(db);
+    const app = createApp(db);
+
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Main Debit",
+        cardType: "debit",
+        initialBalanceRon: 5000,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    // 1. Loan defaults to can_be_postponed = false, max_postpone_days = null
+    const loanRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Strict Mortgage",
+        lender: "BCR",
+        loanType: "mortgage",
+        scheduleMode: "generated",
+        principal: 12000,
+        currency: "RON",
+        annualInterestRate: 6,
+        termMonths: 12,
+        startDate: "2026-11-01",
+        dueDay: 15,
+        defaultCardId: cardId,
+      }),
+    });
+    expect(loanRes.status).toBe(200);
+    expect(loanRes.data.loan.can_be_postponed).toBe(false);
+    expect(loanRes.data.loan.max_postpone_days).toBeNull();
+
+    const loanId = loanRes.data.loan.id as string;
+    const inst1Id = loanRes.data.installments[0].id as string; // 2026-11-15
+
+    // Attempting to delay while can_be_postponed is false -> 400
+    const blockedDelay = await req(app, `/api/loans/${loanId}/installments/${inst1Id}/delay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delayedDueDate: "2026-11-20" }),
+    });
+    expect(blockedDelay.status).toBe(400);
+
+    // Enable postponing with max 10 days (2026-11-15 -> latest 2026-11-25)
+    const patchLoanEnable = await req(app, `/api/loans/${loanId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ canBePostponed: true, maxPostponeDays: 10 }),
+    });
+    expect(patchLoanEnable.status).toBe(200);
+    expect(patchLoanEnable.data.loan.can_be_postponed).toBe(true);
+    expect(patchLoanEnable.data.loan.max_postpone_days).toBe(10);
+
+    // Delay by 11 days -> 400
+    const tooFarDelay = await req(app, `/api/loans/${loanId}/installments/${inst1Id}/delay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delayedDueDate: "2026-11-26" }),
+    });
+    expect(tooFarDelay.status).toBe(400);
+
+    // Delay by exactly 10 days -> 200
+    const validDelay = await req(app, `/api/loans/${loanId}/installments/${inst1Id}/delay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delayedDueDate: "2026-11-25", notes: "Grace window" }),
+    });
+    expect(validDelay.status).toBe(200);
+    expect(validDelay.data.installments[0].status).toBe("delayed");
+    expect(validDelay.data.installments[0].effective_due_date).toBe("2026-11-25");
+
+    // Disable postponing -> clears max_postpone_days, but resetting already-delayed installment still succeeds
+    const patchLoanDisable = await req(app, `/api/loans/${loanId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ canBePostponed: false }),
+    });
+    expect(patchLoanDisable.status).toBe(200);
+    expect(patchLoanDisable.data.loan.can_be_postponed).toBe(false);
+    expect(patchLoanDisable.data.loan.max_postpone_days).toBeNull();
+
+    const resetAfterDisable = await req(
+      app,
+      `/api/loans/${loanId}/installments/${inst1Id}/delay`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ delayedDueDate: null }),
+      }
+    );
+    expect(resetAfterDisable.status).toBe(200);
+    expect(resetAfterDisable.data.installments[0].status).toBe("scheduled");
+
+    // Re-enable with maxPostponeDays: 10 so timeline reflects it on planned rows
+    await req(app, `/api/loans/${loanId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ canBePostponed: true, maxPostponeDays: 10 }),
+    });
+
+    // 2. Recurring expense defaults to can_be_postponed = false, max_postpone_days = null
+    const recRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Strict Rent",
+        merchant: "Landlord",
+        expenseType: "rent",
+        amount: 1500,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 5,
+        startDate: "2026-11-01",
+        defaultCardId: cardId,
+      }),
+    });
+    expect(recRes.status).toBe(200);
+    expect(recRes.data.recurring.can_be_postponed).toBe(false);
+    expect(recRes.data.recurring.max_postpone_days).toBeNull();
+
+    const recId = recRes.data.recurring.id as string;
+    const novOccId = recRes.data.occurrences.find(
+      (o: { period_month: string }) => o.period_month === "2026-11"
+    ).id as string;
+    const decOccId = recRes.data.occurrences.find(
+      (o: { period_month: string }) => o.period_month === "2026-12"
+    ).id as string;
+
+    // Confirming with settle: false while can_be_postponed is false -> 400
+    const blockedPostpone = await req(
+      app,
+      `/api/recurring-expenses/${recId}/occurrences/${novOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: 1500, billedDate: "2026-11-05", settle: false }),
+      }
+    );
+    expect(blockedPostpone.status).toBe(400);
+
+    // Confirming with settle: true succeeds
+    const settleNov = await req(
+      app,
+      `/api/recurring-expenses/${recId}/occurrences/${novOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: 1500, billedDate: "2026-11-05", settle: true }),
+      }
+    );
+    expect(settleNov.status).toBe(200);
+
+    // Enable canBePostponed with maxPostponeDays: 14, then postpone Dec occurrence
+    const patchRecEnable = await req(app, `/api/recurring-expenses/${recId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ canBePostponed: true, maxPostponeDays: 14 }),
+    });
+    expect(patchRecEnable.status).toBe(200);
+    expect(patchRecEnable.data.recurring.can_be_postponed).toBe(true);
+    expect(patchRecEnable.data.recurring.max_postpone_days).toBe(14);
+
+    // Recurring income ignores canBePostponed=true and forces false/null
+    const recIncomeRes = await req(app, "/api/recurring-expenses", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "income",
+        name: "Salary",
+        incomeType: "salary",
+        amount: 6000,
+        currency: "RON",
+        frequency: "monthly",
+        billingDay: 25,
+        startDate: "2026-11-01",
+        defaultCardId: cardId,
+        canBePostponed: true,
+        maxPostponeDays: 7,
+      }),
+    });
+    expect(recIncomeRes.status).toBe(200);
+    expect(recIncomeRes.data.recurring.can_be_postponed).toBe(false);
+    expect(recIncomeRes.data.recurring.max_postpone_days).toBeNull();
+
+    // 3. Timeline exposes can_be_postponed and max_postpone_days on planned rows
+    const tlDec = await req(app, "/api/transactions?month=2026-12");
+    expect(tlDec.status).toBe(200);
+    const loanDecRow = tlDec.data.find((t: { loan_id?: string }) => t.loan_id === loanId);
+    const recDecRow = tlDec.data.find(
+      (t: { recurring_occurrence_id?: string }) => t.recurring_occurrence_id === decOccId
+    );
+    const incomeDecRow = tlDec.data.find(
+      (t: { recurring_expense_id?: string }) =>
+        t.recurring_expense_id === recIncomeRes.data.recurring.id
+    );
+    expect(loanDecRow.can_be_postponed).toBe(1);
+    expect(loanDecRow.max_postpone_days).toBe(10);
+    expect(recDecRow.can_be_postponed).toBe(1);
+    expect(recDecRow.max_postpone_days).toBe(14);
+    expect(incomeDecRow.can_be_postponed).toBe(0);
+    expect(incomeDecRow.max_postpone_days).toBeNull();
+
+    // Postponing Dec recurring occurrence succeeds once enabled
+    const postponeDec = await req(
+      app,
+      `/api/recurring-expenses/${recId}/occurrences/${decOccId}/confirm`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: 1500, billedDate: "2026-12-05", settle: false }),
+      }
+    );
+    expect(postponeDec.status).toBe(200);
+
+    // 4. Legacy SQLite DB migration adds can_be_postponed=0 and max_postpone_days=NULL
+    const dir = mkdtempSync(join(tmpdir(), "budget-migrate-postpone-"));
+    const dbPath = join(dir, "legacy-postpone.db");
+    const legacySql = new SQL(`sqlite://${dbPath}`);
+    await legacySql.unsafe(`
+      CREATE TABLE loans (
+        id TEXT PRIMARY KEY,
+        budget_id TEXT,
+        name TEXT NOT NULL,
+        lender TEXT NOT NULL DEFAULT '',
+        loan_type TEXT NOT NULL DEFAULT 'personal',
+        schedule_mode TEXT NOT NULL DEFAULT 'generated',
+        principal DOUBLE PRECISION NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'RON',
+        annual_interest_rate DOUBLE PRECISION NOT NULL DEFAULT 0,
+        term_months INTEGER NOT NULL DEFAULT 1,
+        start_date TEXT NOT NULL,
+        due_day INTEGER NOT NULL DEFAULT 1,
+        default_card_id TEXT,
+        default_category_id TEXT,
+        color TEXT NOT NULL DEFAULT '#e11d48',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    await legacySql.unsafe(`
+      CREATE TABLE recurring_expenses (
+        id TEXT PRIMARY KEY,
+        budget_id TEXT,
+        name TEXT NOT NULL,
+        merchant TEXT NOT NULL DEFAULT '',
+        expense_type TEXT NOT NULL DEFAULT 'subscription',
+        is_variable INTEGER NOT NULL DEFAULT 0,
+        amount DOUBLE PRECISION NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'RON',
+        frequency TEXT NOT NULL DEFAULT 'monthly',
+        billing_day INTEGER NOT NULL DEFAULT 1,
+        start_date TEXT NOT NULL,
+        end_date TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        default_category_id TEXT,
+        default_card_id TEXT,
+        color TEXT NOT NULL DEFAULT '#6366f1',
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    await legacySql.unsafe(
+      `INSERT INTO loans (id, name, principal, start_date, created_at, updated_at)
+       VALUES ('loan_legacy', 'Legacy Loan', 5000, '2026-01-01', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    );
+    await legacySql.unsafe(
+      `INSERT INTO recurring_expenses (id, name, amount, start_date, created_at, updated_at)
+       VALUES ('rec_legacy', 'Legacy Sub', 100, '2026-01-01', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
+    );
+    await legacySql.close();
+
+    const migratedDb = await createDatabase(`sqlite://${dbPath}`);
+    openDbs.push(migratedDb);
+    const migratedLoan = await migratedDb.queryOne<{
+      can_be_postponed: number;
+      max_postpone_days: number | null;
+    }>("SELECT can_be_postponed, max_postpone_days FROM loans WHERE id = 'loan_legacy'");
+    const migratedRec = await migratedDb.queryOne<{
+      can_be_postponed: number;
+      max_postpone_days: number | null;
+    }>("SELECT can_be_postponed, max_postpone_days FROM recurring_expenses WHERE id = 'rec_legacy'");
+    expect(migratedLoan?.can_be_postponed).toBe(0);
+    expect(migratedLoan?.max_postpone_days).toBeNull();
+    expect(migratedRec?.can_be_postponed).toBe(0);
+    expect(migratedRec?.max_postpone_days).toBeNull();
   });
 });

@@ -64,6 +64,8 @@ export interface TimelineRowInput {
   loan_installment_status: string | null;
   loan_scheduled_due_date: string | null;
   loan_installment_number: number | null;
+  can_be_postponed?: number | null;
+  max_postpone_days?: number | null;
   recurring_occurrence_status: string | null;
   recurring_is_variable: number | null;
   recurring_expense_type: string | null;

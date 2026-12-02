@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { api, formatCurrency, formatRon } from "../api";
+import { addDaysIso } from "../utils/date";
 import { isPlainLeftClick, type TxStatusFilter, type TxTypeFilter } from "../router";
 import { type Card, type Category, type FxRate, type Loan, type Transaction, type WalletSummary } from "../types";
 import {
@@ -154,6 +155,76 @@ export function shouldShowFloatingAddButton(
   stickyHeaderBottom: number
 ): boolean {
   return buttonBottom <= Math.max(0, stickyHeaderBottom);
+}
+
+export interface TimelinePostponeInfo {
+  applicable: boolean;
+  canBePostponed: boolean;
+  maxPostponeDays: number | null;
+  latestAllowedDate: string | null;
+}
+
+const NOT_APPLICABLE_POSTPONE_INFO: TimelinePostponeInfo = {
+  applicable: false,
+  canBePostponed: false,
+  maxPostponeDays: null,
+  latestAllowedDate: null,
+};
+
+/**
+ * Computes Timeline postpone/delay metadata for upcoming scheduled loan installments
+ * and simulated recurring expenses, ignoring already-postponed and/or already-settled payments.
+ */
+export function getTimelinePostponeInfo(
+  tx: Pick<
+    Transaction,
+    | "type"
+    | "date"
+    | "is_planned"
+    | "is_unsettled"
+    | "loan_id"
+    | "loan_installment_id"
+    | "loan_installment_status"
+    | "loan_scheduled_due_date"
+    | "recurring_expense_id"
+    | "recurring_occurrence_id"
+    | "can_be_postponed"
+    | "max_postpone_days"
+  >
+): TimelinePostponeInfo {
+  const isPlanned = Boolean(tx.is_planned);
+  const isUnsettled = Boolean(tx.is_unsettled);
+
+  // Ignore already-settled and/or already-postponed (unsettled / delayed) payments
+  if (!isPlanned || isUnsettled) {
+    return NOT_APPLICABLE_POSTPONE_INFO;
+  }
+
+  const isScheduledLoan =
+    Boolean(tx.loan_id && tx.loan_installment_id) && tx.loan_installment_status !== "delayed";
+  const isSimulatedRecurringExpense =
+    Boolean(tx.recurring_expense_id && tx.recurring_occurrence_id) && tx.type === "expense";
+
+  if (!isScheduledLoan && !isSimulatedRecurringExpense) {
+    return NOT_APPLICABLE_POSTPONE_INFO;
+  }
+
+  const canBePostponed = Boolean(tx.can_be_postponed);
+  const rawMax = tx.max_postpone_days;
+  const maxPostponeDays =
+    canBePostponed && rawMax !== null && rawMax !== undefined && Number(rawMax) >= 1
+      ? Math.floor(Number(rawMax))
+      : null;
+  const baseDate = isScheduledLoan ? (tx.loan_scheduled_due_date ?? tx.date) : tx.date;
+  const latestAllowedDate =
+    maxPostponeDays !== null && baseDate ? addDaysIso(baseDate, maxPostponeDays) : null;
+
+  return {
+    applicable: true,
+    canBePostponed,
+    maxPostponeDays,
+    latestAllowedDate,
+  };
 }
 
 export function TransactionsTab({
@@ -671,6 +742,7 @@ export function TransactionsTab({
                       const isSettledRecurring = Boolean(
                         !isPlanned && !isUnsettled && tx.recurring_expense_id
                       );
+                      const postponeInfo = getTimelinePostponeInfo(tx);
                       return (
                         <tr
                           key={tx.id}
@@ -753,6 +825,31 @@ export function TransactionsTab({
                                   {tx.source}
                                 </span>
                               )}
+                              {postponeInfo.applicable &&
+                                (postponeInfo.canBePostponed ? (
+                                  <span
+                                    className="uppercase text-[10px] rounded px-1.5 py-0.5 font-semibold bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300"
+                                    title={
+                                      postponeInfo.maxPostponeDays
+                                        ? `Can be postponed/delayed by up to ${postponeInfo.maxPostponeDays} ${
+                                            postponeInfo.maxPostponeDays === 1 ? "day" : "days"
+                                          }${postponeInfo.latestAllowedDate ? ` (latest ${postponeInfo.latestAllowedDate})` : ""}`
+                                        : "Can be postponed/delayed"
+                                    }
+                                  >
+                                    Can postpone
+                                    {postponeInfo.maxPostponeDays
+                                      ? ` · ≤${postponeInfo.maxPostponeDays}d`
+                                      : ""}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className="uppercase text-[10px] rounded px-1.5 py-0.5 font-medium bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+                                    title="Marked as cannot be postponed/delayed"
+                                  >
+                                    Cannot postpone
+                                  </span>
+                                ))}
                               {tx.recurring_expense_id && (
                                 <a
                                   href={hrefForRecurring(tx.recurring_expense_id)}
@@ -1020,7 +1117,7 @@ export function TransactionsTab({
                                   <SkipForward className="h-3 w-3" />
                                   Skip
                                 </button>
-                                {tx.type === "expense" && (
+                                {tx.type === "expense" && postponeInfo.canBePostponed && (
                                   <button
                                     type="button"
                                     onClick={() => {
@@ -1053,15 +1150,17 @@ export function TransactionsTab({
                               </div>
                             ) : isPlanned && tx.loan_id && tx.loan_installment_id ? (
                               <div className="inline-flex items-center justify-end gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => setDelayTx(tx)}
-                                  title="Delay / reschedule installment"
-                                  className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
-                                >
-                                  <CalendarClock className="h-3 w-3" />
-                                  Delay
-                                </button>
+                                {(isDelayed || postponeInfo.canBePostponed) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDelayTx(tx)}
+                                    title="Delay / reschedule installment"
+                                    className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                                  >
+                                    <CalendarClock className="h-3 w-3" />
+                                    Delay
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => setPayTx(tx)}
@@ -1261,6 +1360,7 @@ export function TransactionsTab({
               : delayTx.original_amount
           }
           isDelayed={delayTx.loan_installment_status === "delayed"}
+          maxPostponeDays={delayTx.can_be_postponed ? (delayTx.max_postpone_days ?? null) : null}
           initialNotes={delayTx.notes}
           onClose={() => setDelayTx(null)}
           onSaved={() => {
@@ -1317,6 +1417,12 @@ export function TransactionsTab({
             isVariable={Boolean(confirmRecurringTx.recurring_is_variable)}
             defaultCardId={confirmRecurringTx.card_id}
             defaultCategoryId={confirmRecurringTx.category_id}
+            canBePostponed={Boolean(confirmRecurringTx.can_be_postponed)}
+            maxPostponeDays={
+              confirmRecurringTx.can_be_postponed
+                ? (confirmRecurringTx.max_postpone_days ?? null)
+                : null
+            }
             cards={cards}
             categories={categories}
             fxRates={fxRates}
@@ -1382,6 +1488,11 @@ export function TransactionsTab({
             defaultCategoryId={settleRecurringTx.category_id}
             initialCommissionRon={settleRecurringTx.commission_ron}
             initialNotes={settleRecurringTx.notes}
+            maxPostponeDays={
+              settleRecurringTx.can_be_postponed
+                ? (settleRecurringTx.max_postpone_days ?? null)
+                : null
+            }
             cards={cards}
             categories={categories}
             fxRates={fxRates}

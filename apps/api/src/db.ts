@@ -529,6 +529,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       track_payments_from TEXT,
       default_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
       default_category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+      can_be_postponed INTEGER NOT NULL DEFAULT 0,
+      max_postpone_days INTEGER,
       color TEXT NOT NULL DEFAULT '#e11d48',
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
@@ -596,6 +598,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       is_active INTEGER NOT NULL DEFAULT 1,
       default_category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
       default_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+      can_be_postponed INTEGER NOT NULL DEFAULT 0,
+      max_postpone_days INTEGER,
       color TEXT NOT NULL DEFAULT '#6366f1',
       notes TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
@@ -774,6 +778,10 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "ALTER TABLE bank_imports ADD COLUMN IF NOT EXISTS file_size INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE receipt_items ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE loans ADD COLUMN IF NOT EXISTS track_payments_from TEXT",
+      "ALTER TABLE loans ADD COLUMN IF NOT EXISTS can_be_postponed INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE loans ADD COLUMN IF NOT EXISTS max_postpone_days INTEGER",
+      "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS can_be_postponed INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS max_postpone_days INTEGER",
       "ALTER TABLE cards DROP CONSTRAINT IF EXISTS cards_card_type_check",
       "ALTER TABLE cards ADD CONSTRAINT cards_card_type_check CHECK (card_type IN ('debit', 'credit', 'meal_ticket', 'vacation'))",
     ];
@@ -968,6 +976,10 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
     await ensureSqliteColumn(db, "bank_imports", "file_size", "INTEGER NOT NULL DEFAULT 0");
     await ensureSqliteColumn(db, "receipt_items", "sort_order", "INTEGER NOT NULL DEFAULT 0");
     await ensureSqliteColumn(db, "loans", "track_payments_from", "TEXT");
+    await ensureSqliteColumn(db, "loans", "can_be_postponed", "INTEGER NOT NULL DEFAULT 0");
+    await ensureSqliteColumn(db, "loans", "max_postpone_days", "INTEGER");
+    await ensureSqliteColumn(db, "recurring_expenses", "can_be_postponed", "INTEGER NOT NULL DEFAULT 0");
+    await ensureSqliteColumn(db, "recurring_expenses", "max_postpone_days", "INTEGER");
 
     const cardsSchema = await db.queryOne<{ sql: string }>(
       "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cards'"

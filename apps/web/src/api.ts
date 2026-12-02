@@ -563,6 +563,8 @@ export const api = {
     markPastAsPaid?: boolean;
     defaultCardId?: string | null;
     defaultCategoryId?: string | null;
+    canBePostponed?: boolean;
+    maxPostponeDays?: number | null;
     color?: string;
     notes?: string;
     aiPrefillFeedback?: LoanAiPrefillSnapshot;
@@ -583,6 +585,8 @@ export const api = {
       trackPaymentsFrom?: string | null;
       defaultCardId?: string | null;
       defaultCategoryId?: string | null;
+      canBePostponed?: boolean;
+      maxPostponeDays?: number | null;
       color?: string;
       notes?: string;
       customInstallments?: CustomInstallmentInput[];
@@ -811,6 +815,8 @@ export const api = {
     isActive?: boolean;
     defaultCategoryId?: string | null;
     defaultCardId?: string | null;
+    canBePostponed?: boolean;
+    maxPostponeDays?: number | null;
     color?: string;
     notes?: string;
   }) =>
@@ -837,6 +843,8 @@ export const api = {
       isActive?: boolean;
       defaultCategoryId?: string | null;
       defaultCardId?: string | null;
+      canBePostponed?: boolean;
+      maxPostponeDays?: number | null;
       color?: string;
       notes?: string;
     }

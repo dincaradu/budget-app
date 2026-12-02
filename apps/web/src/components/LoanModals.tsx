@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { api, formatRon } from "../api";
+import { addDaysIso } from "../utils/date";
 import type {
   Card,
   Category,
@@ -487,6 +488,14 @@ export function LoanFormModal({
   const [defaultCategoryId, setDefaultCategoryId] = useState(
     existingLoan?.default_category_id ?? prefill?.defaultCategoryId ?? defaultCatId
   );
+  const [canBePostponed, setCanBePostponed] = useState<boolean>(
+    Boolean(existingLoan?.can_be_postponed)
+  );
+  const [maxPostponeDays, setMaxPostponeDays] = useState<string>(
+    existingLoan?.max_postpone_days !== null && existingLoan?.max_postpone_days !== undefined
+      ? String(existingLoan.max_postpone_days)
+      : ""
+  );
   const [color, setColor] = useState(existingLoan?.color ?? prefill?.color ?? "#e11d48");
   const [notes, setNotes] = useState(existingLoan?.notes ?? prefill?.notes ?? "");
   const [revertedFields, setRevertedFields] = useState<Set<string>>(() => new Set());
@@ -703,6 +712,17 @@ export function LoanFormModal({
       }
     }
 
+    const trimmedMaxDays = maxPostponeDays.trim();
+    const parsedMaxDays = trimmedMaxDays === "" ? null : Number(trimmedMaxDays);
+    if (
+      canBePostponed &&
+      parsedMaxDays !== null &&
+      (!Number.isInteger(parsedMaxDays) || parsedMaxDays < 1)
+    ) {
+      setError("Max postpone/delay days must be a whole number of at least 1.");
+      return;
+    }
+
     let customInstallmentsPayload: CustomInstallmentInput[] | undefined;
     if (scheduleMode === "custom") {
       if (customRows.length === 0) {
@@ -737,6 +757,8 @@ export function LoanFormModal({
           trackPaymentsFrom: trackPaymentsFrom.trim() || null,
           defaultCardId: defaultCardId || null,
           defaultCategoryId: defaultCategoryId || null,
+          canBePostponed,
+          maxPostponeDays: canBePostponed ? parsedMaxDays : null,
           color,
           notes: notes.trim(),
           ...(existingLoan.schedule_mode === "custom"
@@ -759,6 +781,8 @@ export function LoanFormModal({
           markPastAsPaid: Boolean(trackPaymentsFrom.trim() && markPastAsPaid),
           defaultCardId: defaultCardId || null,
           defaultCategoryId: defaultCategoryId || null,
+          canBePostponed,
+          maxPostponeDays: canBePostponed ? parsedMaxDays : null,
           color,
           notes: notes.trim(),
           ...(prefill?.rawPrefill ? { aiPrefillFeedback: prefill.rawPrefill } : {}),
@@ -1149,6 +1173,49 @@ export function LoanFormModal({
                   </span>
                 </div>
               )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={canBePostponed}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setCanBePostponed(checked);
+                      if (!checked) setMaxPostponeDays("");
+                    }}
+                    className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>Can be postponed/delayed</span>
+                </label>
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  Allow rescheduling upcoming installments in Timeline and the loan schedule.
+                </p>
+              </div>
+              {canBePostponed && (
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="loan-max-postpone-days"
+                    className="text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                  >
+                    Max postpone/delay days (optional)
+                  </label>
+                  <input
+                    id="loan-max-postpone-days"
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={maxPostponeDays}
+                    onChange={(e) => setMaxPostponeDays(e.target.value)}
+                    placeholder="No limit"
+                    className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+              )}
+            </div>
           </div>
 
           {!isEdit && scheduleMode === "generated" && parsedPrincipal > 0 && (
@@ -1930,6 +1997,7 @@ export function DelayLoanInstallmentDialog({
   currentEffectiveDueDate,
   totalAmount,
   isDelayed,
+  maxPostponeDays,
   initialNotes,
   onClose,
   onSaved,
@@ -1943,6 +2011,7 @@ export function DelayLoanInstallmentDialog({
   currentEffectiveDueDate: string;
   totalAmount: number;
   isDelayed: boolean;
+  maxPostponeDays?: number | null;
   initialNotes?: string;
   onClose: () => void;
   onSaved: (detail: LoanDetail) => void;
@@ -1952,10 +2021,21 @@ export function DelayLoanInstallmentDialog({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const maxAllowedDate =
+    maxPostponeDays !== null && maxPostponeDays !== undefined && maxPostponeDays >= 1
+      ? addDaysIso(scheduledDueDate, maxPostponeDays)
+      : null;
+
   async function submitDate(targetDate: string | null) {
     setError(null);
     if (targetDate !== null && !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
       setError("Please select a valid date.");
+      return;
+    }
+    if (targetDate !== null && maxAllowedDate && targetDate > maxAllowedDate) {
+      setError(
+        `Cannot delay by more than ${maxPostponeDays} ${maxPostponeDays === 1 ? "day" : "days"} (latest allowed: ${maxAllowedDate}).`
+      );
       return;
     }
     setSaving(true);
@@ -2004,6 +2084,12 @@ export function DelayLoanInstallmentDialog({
               {totalAmount.toFixed(2)} {currency}
             </strong>
           </div>
+          {maxAllowedDate && (
+            <div className="text-[11px] font-medium text-sky-700 dark:text-sky-300">
+              Max delay: {maxPostponeDays} {maxPostponeDays === 1 ? "day" : "days"} (latest{" "}
+              {maxAllowedDate})
+            </div>
+          )}
         </div>
 
         <form
@@ -2020,6 +2106,7 @@ export function DelayLoanInstallmentDialog({
             <input
               type="date"
               value={delayedDueDate}
+              max={maxAllowedDate ?? undefined}
               onChange={(e) => setDelayedDueDate(e.target.value)}
               required
               className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"

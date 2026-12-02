@@ -325,6 +325,17 @@ export function RecurringTab({
                     Paused
                   </span>
                 )}
+                {!isIncome &&
+                  (recurring.can_be_postponed ? (
+                    <span className="rounded-full bg-sky-100 dark:bg-sky-950/60 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                      Can postpone
+                      {recurring.max_postpone_days ? ` · ≤${recurring.max_postpone_days}d` : ""}
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      Cannot postpone
+                    </span>
+                  ))}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {recurring.merchant ? `${recurring.merchant} · ` : ""}
@@ -598,7 +609,7 @@ export function RecurringTab({
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           {isSimulated && (
                             <div className="inline-flex items-center gap-1">
-                              {!isIncome && (
+                              {!isIncome && recurring.can_be_postponed && (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -665,7 +676,7 @@ export function RecurringTab({
                           )}
                           {isSettled && (
                             <div className="inline-flex items-center gap-1">
-                              {!isIncome && (
+                              {!isIncome && recurring.can_be_postponed && (
                                 <button
                                   type="button"
                                   onClick={() => handleUnsettle(recurring.id, occ.id)}
@@ -736,6 +747,10 @@ export function RecurringTab({
             isVariable={confirmTarget.rule.is_variable}
             defaultCardId={confirmTarget.rule.default_card_id}
             defaultCategoryId={confirmTarget.rule.default_category_id}
+            canBePostponed={confirmTarget.rule.can_be_postponed}
+            maxPostponeDays={
+              confirmTarget.rule.can_be_postponed ? confirmTarget.rule.max_postpone_days : null
+            }
             cards={cards}
             categories={categories}
             fxRates={fxRates}
@@ -791,8 +806,12 @@ export function RecurringTab({
             merchant={settleTarget.rule.merchant}
             periodMonth={settleTarget.occurrence.period_month}
             billedDate={settleTarget.occurrence.billed_date ?? settleTarget.occurrence.due_date}
+            dueDate={settleTarget.occurrence.due_date}
             billedAmount={settleTarget.occurrence.effective_amount}
             currency={settleTarget.rule.currency}
+            maxPostponeDays={
+              settleTarget.rule.can_be_postponed ? settleTarget.rule.max_postpone_days : null
+            }
             defaultCardId={
               settleTarget.occurrence.billed_card_id !== undefined
                 ? settleTarget.occurrence.billed_card_id
@@ -1086,6 +1105,12 @@ export function RecurringTab({
                           Paused
                         </span>
                       )}
+                      {!isIncome && rule.can_be_postponed && (
+                        <span className="rounded-full bg-sky-100 dark:bg-sky-950/60 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                          Can postpone
+                          {rule.max_postpone_days ? ` · ≤${rule.max_postpone_days}d` : ""}
+                        </span>
+                      )}
                     </div>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                       {rule.merchant ? `${rule.merchant} · ` : ""}
@@ -1192,7 +1217,7 @@ export function RecurringTab({
                       )}
                       {monthOcc.status === "simulated" && rule.is_active && (
                         <div className="inline-flex items-center gap-1.5">
-                          {!isIncome && (
+                          {!isIncome && rule.can_be_postponed && (
                             <button
                               type="button"
                               onClick={() => {
@@ -1325,6 +1350,10 @@ export function RecurringTab({
           isVariable={confirmTarget.rule.is_variable}
           defaultCardId={confirmTarget.rule.default_card_id}
           defaultCategoryId={confirmTarget.rule.default_category_id}
+          canBePostponed={confirmTarget.rule.can_be_postponed}
+          maxPostponeDays={
+            confirmTarget.rule.can_be_postponed ? confirmTarget.rule.max_postpone_days : null
+          }
           cards={cards}
           categories={categories}
           fxRates={fxRates}
@@ -1344,8 +1373,12 @@ export function RecurringTab({
           merchant={settleTarget.rule.merchant}
           periodMonth={settleTarget.occurrence.period_month}
           billedDate={settleTarget.occurrence.billed_date ?? settleTarget.occurrence.due_date}
+          dueDate={settleTarget.occurrence.due_date}
           billedAmount={settleTarget.occurrence.effective_amount}
           currency={settleTarget.rule.currency}
+          maxPostponeDays={
+            settleTarget.rule.can_be_postponed ? settleTarget.rule.max_postpone_days : null
+          }
           defaultCardId={
             settleTarget.occurrence.billed_card_id !== undefined
               ? settleTarget.occurrence.billed_card_id

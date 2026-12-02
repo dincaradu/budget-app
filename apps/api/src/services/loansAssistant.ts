@@ -1,6 +1,7 @@
 import { type DbClient } from "../db";
 import { round2, type FxRateLookup } from "./currency";
 import {
+  addDaysIso,
   generateAmortizationSchedule,
   recalculateForAprChange,
   recalculateForPrepayment,
@@ -262,6 +263,8 @@ export interface LoansAssistantLoanRecord {
   default_card_name?: string | null;
   default_card_color?: string | null;
   default_category_id: string | null;
+  can_be_postponed?: boolean;
+  max_postpone_days?: number | null;
   color: string;
   notes: string;
   fx_rate_to_ron: number;
@@ -848,6 +851,24 @@ export function normalizeAndValidateLoanAction(
         };
       }
       delayedDueDate = candidate === inst.scheduled_due_date ? null : candidate;
+    }
+
+    if (delayedDueDate !== null) {
+      if (!loan.can_be_postponed && inst.status !== "delayed") {
+        return {
+          ok: false,
+          clarifyReply: `${loan.name} is marked as cannot be postponed/delayed. Enable "Can be postponed/delayed" in the loan settings first.`,
+        };
+      }
+      if (loan.can_be_postponed && loan.max_postpone_days != null) {
+        const maxAllowedDate = addDaysIso(inst.scheduled_due_date, loan.max_postpone_days);
+        if (delayedDueDate > maxAllowedDate) {
+          return {
+            ok: false,
+            clarifyReply: `${loan.name} can only be delayed by up to ${loan.max_postpone_days} ${loan.max_postpone_days === 1 ? "day" : "days"} (latest allowed date: ${maxAllowedDate}).`,
+          };
+        }
+      }
     }
 
     const nextEffective = delayedDueDate ?? inst.scheduled_due_date;
@@ -1512,6 +1533,8 @@ function buildSnapshotContext(snapshot: LoansAssistantSnapshot) {
         track_payments_from: l.track_payments_from,
         default_card_id: l.default_card_id,
         default_card_name: l.default_card_name ?? null,
+        can_be_postponed: Boolean(l.can_be_postponed),
+        max_postpone_days: l.max_postpone_days ?? null,
         total_paid_amount: round2(l.total_paid_amount),
         total_prepaid_amount: round2(l.total_prepaid_amount),
         total_remaining_interest: round2(l.total_remaining_interest),

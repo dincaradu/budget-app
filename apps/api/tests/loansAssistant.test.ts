@@ -67,6 +67,7 @@ async function seedLoansAndCards(app: ReturnType<typeof createApp>) {
         startDate: "2026-11-01",
         dueDay: 15,
         defaultCardId: ing.id,
+        canBePostponed: true,
       }),
     })
   ).data;
@@ -84,6 +85,7 @@ async function seedLoansAndCards(app: ReturnType<typeof createApp>) {
         currency: "RON",
         startDate: "2026-11-01",
         dueDay: 20,
+        canBePostponed: true,
         customInstallments: [
           {
             scheduledDueDate: "2026-11-20",
@@ -421,11 +423,25 @@ describe("Loans Assistant API", () => {
                 loanId: "Home Mortgage",
                 newApr: 5.5,
               }
-            : {
-                type: "change_apr",
-                loanId: "Retail Laptop",
-                newApr: 4.5,
-              };
+            : callIdx === 3
+              ? {
+                  type: "change_apr",
+                  loanId: "Retail Laptop",
+                  newApr: 4.5,
+                }
+              : callIdx === 4
+                ? {
+                    type: "delay_installment",
+                    loanId: "Home Mortgage",
+                    installmentNumber: 1,
+                    delayedDueDate: "2026-11-28",
+                  }
+                : {
+                    type: "delay_installment",
+                    loanId: "Home Mortgage",
+                    installmentNumber: 1,
+                    delayedDueDate: "2026-11-25",
+                  };
 
       return new Response(
         JSON.stringify({
@@ -491,6 +507,36 @@ describe("Loans Assistant API", () => {
     expect(customAprRes.data.kind).toBe("clarify");
     expect(customAprRes.data.action).toBeNull();
     expect(customAprRes.data.reply).toContain("custom");
+
+    // Non-postponable loan or exceeding max_postpone_days returns clarify with action=null
+    await req(app, `/api/loans/${mortgage.loan.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ canBePostponed: false }),
+    });
+    const nonPostponableDelay = await req(app, "/api/loans-assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "delay Home Mortgage #1 to 2026-11-28", today: "2026-11-29" }),
+    });
+    expect(nonPostponableDelay.status).toBe(200);
+    expect(nonPostponableDelay.data.kind).toBe("clarify");
+    expect(nonPostponableDelay.data.action).toBeNull();
+
+    await req(app, `/api/loans/${mortgage.loan.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ canBePostponed: true, maxPostponeDays: 5 }),
+    });
+    const exceedMaxDelay = await req(app, "/api/loans-assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "delay Home Mortgage #1 to 2026-11-25", today: "2026-11-29" }),
+    });
+    expect(exceedMaxDelay.status).toBe(200);
+    expect(exceedMaxDelay.data.kind).toBe("clarify");
+    expect(exceedMaxDelay.data.action).toBeNull();
+    expect(exceedMaxDelay.data.reply).toContain("5 days");
   });
 
   test("defaults to selectedLoanId when loan name is omitted and returns clarify on ambiguous match", async () => {

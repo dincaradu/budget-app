@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { CalendarClock, CheckCircle2, Clock, Info, Lock, Repeat, X } from "lucide-react";
 import { api, formatRon } from "../api";
+import { addDaysIso } from "../utils/date";
 import type {
   Card,
   Category,
@@ -163,6 +164,16 @@ export function RecurringFormModal({
   );
   const [categoryTouched, setCategoryTouched] = useState<boolean>(isEdit);
   const [defaultCardId, setDefaultCardId] = useState(recurring?.default_card_id ?? "");
+  const [canBePostponed, setCanBePostponed] = useState<boolean>(
+    initialFlowType === "expense" && Boolean(recurring?.can_be_postponed)
+  );
+  const [maxPostponeDays, setMaxPostponeDays] = useState<string>(
+    initialFlowType === "expense" &&
+      recurring?.max_postpone_days !== null &&
+      recurring?.max_postpone_days !== undefined
+      ? String(recurring.max_postpone_days)
+      : ""
+  );
   const [color, setColor] = useState(
     recurring?.color ?? (initialFlowType === "income" ? "#10b981" : "#6366f1")
   );
@@ -197,6 +208,10 @@ export function RecurringFormModal({
     }
     if (!colorTouched) {
       setColor(nextFlowType === "income" ? "#10b981" : "#6366f1");
+    }
+    if (nextFlowType === "income") {
+      setCanBePostponed(false);
+      setMaxPostponeDays("");
     }
   }
 
@@ -245,6 +260,18 @@ export function RecurringFormModal({
       setError("End date must be on or after start date.");
       return;
     }
+    const isExpense = flowType === "expense";
+    const trimmedMaxDays = maxPostponeDays.trim();
+    const parsedMaxDays = trimmedMaxDays === "" ? null : Number(trimmedMaxDays);
+    if (
+      isExpense &&
+      canBePostponed &&
+      parsedMaxDays !== null &&
+      (!Number.isInteger(parsedMaxDays) || parsedMaxDays < 1)
+    ) {
+      setError("Max postpone/delay days must be a whole number of at least 1.");
+      return;
+    }
 
     setSaving(true);
     try {
@@ -264,6 +291,8 @@ export function RecurringFormModal({
         isActive,
         defaultCategoryId: defaultCategoryId || null,
         defaultCardId: defaultCardId || null,
+        canBePostponed: isExpense ? canBePostponed : false,
+        maxPostponeDays: isExpense && canBePostponed ? parsedMaxDays : null,
         color,
         notes: notes.trim(),
       };
@@ -624,6 +653,51 @@ export function RecurringFormModal({
             )}
           </div>
 
+          {!isIncome && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={canBePostponed}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setCanBePostponed(checked);
+                        if (!checked) setMaxPostponeDays("");
+                      }}
+                      className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>Can be postponed/delayed</span>
+                  </label>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Allow postponing settlement (confirming as billed-unsettled) for this payment.
+                  </p>
+                </div>
+                {canBePostponed && (
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor="recurring-max-postpone-days"
+                      className="text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                    >
+                      Max postpone/delay days (optional)
+                    </label>
+                    <input
+                      id="recurring-max-postpone-days"
+                      type="number"
+                      min={1}
+                      step={1}
+                      value={maxPostponeDays}
+                      onChange={(e) => setMaxPostponeDays(e.target.value)}
+                      placeholder="No limit"
+                      className="w-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
               Notes
@@ -709,6 +783,8 @@ export function ConfirmRecurringDialog({
   initialCategoryId,
   initialCommissionRon,
   initialNotes,
+  canBePostponed = false,
+  maxPostponeDays,
   cards,
   categories,
   fxRates,
@@ -735,6 +811,8 @@ export function ConfirmRecurringDialog({
   initialCategoryId?: string | null;
   initialCommissionRon?: number;
   initialNotes?: string;
+  canBePostponed?: boolean;
+  maxPostponeDays?: number | null;
   cards: Card[];
   categories: Category[];
   fxRates: FxRate[];
@@ -743,6 +821,7 @@ export function ConfirmRecurringDialog({
 }) {
   const isEditBill = mode === "edit_bill";
   const isIncome = flowType === "income";
+  const allowPostpone = !isEditBill && !isIncome && Boolean(canBePostponed);
   const flowCategories = useMemo(
     () => categories.filter((c) => c.type === flowType),
     [categories, flowType]
@@ -767,7 +846,7 @@ export function ConfirmRecurringDialog({
 
   const [amount, setAmount] = useState(String(initialBilledAmount ?? configuredAmount));
   const [billedDate, setBilledDate] = useState(initialBilledDate ?? dueDate);
-  const [settleNow, setSettleNow] = useState(initialSettleNow ?? !isEditBill);
+  const [settleNow, setSettleNow] = useState(allowPostpone ? (initialSettleNow ?? true) : !isEditBill);
   const [settledDate, setSettledDate] = useState(initialBilledDate ?? dueDate);
   const [settledDateTouched, setSettledDateTouched] = useState(false);
   const [cardId, setCardId] = useState(effectiveDefaultCard ?? "");
@@ -898,8 +977,12 @@ export function ConfirmRecurringDialog({
     }
   }
 
-  const showSettlementControls = !isEditBill && !isIncome;
+  const showSettlementControls = allowPostpone;
   const isSettlingNow = isIncome || (!isEditBill && settleNow);
+  const latestPostponeDate =
+    allowPostpone && maxPostponeDays !== null && maxPostponeDays !== undefined && maxPostponeDays >= 1
+      ? addDaysIso(dueDate, maxPostponeDays)
+      : null;
 
   return (
     <div
@@ -994,6 +1077,14 @@ export function ConfirmRecurringDialog({
             <span>
               Locks the billed amount &amp; invoice date for {periodMonth} without deducting from
               your Timeline balance, cards, wallet, or reports until you settle it later.
+              {latestPostponeDate && (
+                <>
+                  {" "}
+                  Max grace window: <strong>{maxPostponeDays}</strong>{" "}
+                  {maxPostponeDays === 1 ? "day" : "days"} (target by{" "}
+                  <strong>{latestPostponeDate}</strong>).
+                </>
+              )}
             </span>
           </div>
         )}
@@ -1205,12 +1296,14 @@ export function SettleRecurringDialog({
   merchant,
   periodMonth,
   billedDate,
+  dueDate,
   billedAmount,
   currency,
   defaultCardId,
   defaultCategoryId,
   initialCommissionRon,
   initialNotes,
+  maxPostponeDays,
   cards,
   categories,
   fxRates,
@@ -1223,12 +1316,14 @@ export function SettleRecurringDialog({
   merchant: string;
   periodMonth: string;
   billedDate: string;
+  dueDate?: string | null;
   billedAmount: number;
   currency: string;
   defaultCardId: string | null;
   defaultCategoryId: string | null;
   initialCommissionRon?: number;
   initialNotes?: string;
+  maxPostponeDays?: number | null;
   cards: Card[];
   categories: Category[];
   fxRates: FxRate[];
@@ -1308,6 +1403,13 @@ export function SettleRecurringDialog({
   const parsedRate = currency === "RON" ? 1 : Number(exchangeRate) || 1;
   const parsedComm = Number(commissionRon) || 0;
   const totalRon = round2(parsedAmount * parsedRate + parsedComm);
+  const latestPostponeDate =
+    maxPostponeDays !== null && maxPostponeDays !== undefined && maxPostponeDays >= 1
+      ? addDaysIso(dueDate || billedDate, maxPostponeDays)
+      : null;
+  const exceedsPostponeWindow = Boolean(
+    latestPostponeDate && settledDate && settledDate > latestPostponeDate
+  );
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -1372,6 +1474,12 @@ export function SettleRecurringDialog({
               {formatRon(totalRon)}
             </span>
           </div>
+          {latestPostponeDate && (
+            <div className="text-[11px] font-medium text-sky-700 dark:text-sky-300">
+              Max postpone window: {maxPostponeDays} {maxPostponeDays === 1 ? "day" : "days"}{" "}
+              (latest {latestPostponeDate})
+            </div>
+          )}
         </div>
 
         <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/25 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
@@ -1410,6 +1518,11 @@ export function SettleRecurringDialog({
                 required
                 className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
               />
+              {exceedsPostponeWindow && (
+                <div className="mt-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                  After configured {maxPostponeDays}-day window ({latestPostponeDate})
+                </div>
+              )}
             </div>
 
             <div>

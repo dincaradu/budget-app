@@ -337,6 +337,16 @@ export function LoansTab({
                 <span className="rounded-full bg-indigo-50 dark:bg-indigo-950/60 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-700 dark:text-indigo-300">
                   {loan.schedule_mode === "generated" ? "Auto Amortization" : "Custom Schedule"}
                 </span>
+                {loan.can_be_postponed ? (
+                  <span className="rounded-full bg-sky-100 dark:bg-sky-950/60 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                    Can postpone
+                    {loan.max_postpone_days ? ` · ≤${loan.max_postpone_days}d` : ""}
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                    Cannot postpone
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {loan.lender ? `${loan.lender} · ` : ""}
@@ -686,14 +696,16 @@ export function LoansTab({
                           </button>
                         ) : (
                           <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setDelayTarget(inst)}
-                              className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
-                            >
-                              <CalendarClock className="h-3 w-3" />
-                              Delay
-                            </button>
+                            {(loan.can_be_postponed || inst.status === "delayed") && (
+                              <button
+                                type="button"
+                                onClick={() => setDelayTarget(inst)}
+                                className="inline-flex items-center gap-1 rounded border border-amber-200 dark:border-amber-800 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40"
+                              >
+                                <CalendarClock className="h-3 w-3" />
+                                Delay
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => setPayTarget(inst)}
@@ -765,6 +777,7 @@ export function LoansTab({
             currentEffectiveDueDate={delayTarget.effective_due_date}
             totalAmount={delayTarget.total_amount}
             isDelayed={delayTarget.status === "delayed"}
+            maxPostponeDays={loan.can_be_postponed ? loan.max_postpone_days : null}
             initialNotes={delayTarget.notes}
             onClose={() => setDelayTarget(null)}
             onSaved={(updated) => {
@@ -961,11 +974,19 @@ export function LoansTab({
                           : "Custom schedule"}
                       </p>
                     </a>
-                    {loan.delayed_installments_count > 0 && (
-                      <span className="shrink-0 rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300">
-                        {loan.delayed_installments_count} delayed
-                      </span>
-                    )}
+                    <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                      {loan.can_be_postponed && (
+                        <span className="rounded-full bg-sky-100 dark:bg-sky-950/60 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                          Can postpone
+                          {loan.max_postpone_days ? ` · ≤${loan.max_postpone_days}d` : ""}
+                        </span>
+                      )}
+                      {loan.delayed_installments_count > 0 && (
+                        <span className="rounded-full bg-amber-100 dark:bg-amber-950/70 px-2 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300">
+                          {loan.delayed_installments_count} delayed
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div>

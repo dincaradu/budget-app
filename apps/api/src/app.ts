@@ -38,6 +38,7 @@ import {
   type ColumnMapping,
 } from "./services/csv";
 import {
+  addDaysIso,
   computeDueDate,
   generateAmortizationSchedule,
   normalizeCustomSchedule,
@@ -539,6 +540,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
     track_payments_from: string | null;
     default_card_id: string | null;
     default_category_id: string | null;
+    can_be_postponed: number;
+    max_postpone_days: number | null;
     color: string;
     notes: string;
     created_at: string;
@@ -689,6 +692,13 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
     return {
       ...loan,
+      can_be_postponed: Boolean(loan.can_be_postponed),
+      max_postpone_days:
+        loan.can_be_postponed &&
+        loan.max_postpone_days !== null &&
+        loan.max_postpone_days !== undefined
+          ? Number(loan.max_postpone_days)
+          : null,
       current_apr: currentApr,
       fx_rate_to_ron: fxRateToRon,
       principal_ron: round2(Number(loan.principal) * fxRateToRon),
@@ -795,6 +805,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
     is_active: number;
     default_category_id: string | null;
     default_card_id: string | null;
+    can_be_postponed: number;
+    max_postpone_days: number | null;
     color: string;
     notes: string;
     created_at: string;
@@ -1000,6 +1012,16 @@ export function createApp(db: DbClient, options?: AppOptions) {
               li_paid.status as loan_installment_status,
               li_paid.scheduled_due_date as loan_scheduled_due_date,
               li_paid.installment_number as loan_installment_number,
+              CASE
+                WHEN t.loan_id IS NOT NULL THEN l_paid.can_be_postponed
+                WHEN t.recurring_expense_id IS NOT NULL AND re_billed.type = 'expense' THEN re_billed.can_be_postponed
+                ELSE CAST(NULL AS INTEGER)
+              END as can_be_postponed,
+              CASE
+                WHEN t.loan_id IS NOT NULL THEN l_paid.max_postpone_days
+                WHEN t.recurring_expense_id IS NOT NULL AND re_billed.type = 'expense' THEN re_billed.max_postpone_days
+                ELSE CAST(NULL AS INTEGER)
+              END as max_postpone_days,
               ro_billed.status as recurring_occurrence_status,
               re_billed.is_variable as recurring_is_variable,
               re_billed.expense_type as recurring_expense_type,
@@ -1016,6 +1038,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
               card.last4 as card_last4,
               (SELECT CAST(COUNT(*) AS INTEGER) FROM receipt_items ri WHERE ri.receipt_id = t.receipt_id) as receipt_item_count
        FROM transactions t
+       LEFT JOIN loans l_paid ON l_paid.id = t.loan_id
        LEFT JOIN loan_installments li_paid ON li_paid.id = t.loan_installment_id
        LEFT JOIN recurring_occurrences ro_billed ON ro_billed.id = t.recurring_occurrence_id
        LEFT JOIN recurring_expenses re_billed ON re_billed.id = t.recurring_expense_id
@@ -1160,6 +1183,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 li.status as loan_installment_status,
                 li.scheduled_due_date as loan_scheduled_due_date,
                 li.installment_number as loan_installment_number,
+                l.can_be_postponed as can_be_postponed,
+                l.max_postpone_days as max_postpone_days,
                 CAST(NULL AS TEXT) as recurring_occurrence_status,
                 CAST(NULL AS INTEGER) as recurring_is_variable,
                 CAST(NULL AS TEXT) as recurring_expense_type,
@@ -1223,6 +1248,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 CAST(NULL AS TEXT) as loan_installment_status,
                 CAST(NULL AS TEXT) as loan_scheduled_due_date,
                 CAST(NULL AS INTEGER) as loan_installment_number,
+                CASE WHEN re.type = 'expense' THEN re.can_be_postponed ELSE 0 END as can_be_postponed,
+                CASE WHEN re.type = 'expense' THEN re.max_postpone_days ELSE CAST(NULL AS INTEGER) END as max_postpone_days,
                 ro.status as recurring_occurrence_status,
                 re.is_variable as recurring_is_variable,
                 re.expense_type as recurring_expense_type,
@@ -1284,6 +1311,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
                 CAST(NULL AS TEXT) as loan_installment_status,
                 CAST(NULL AS TEXT) as loan_scheduled_due_date,
                 CAST(NULL AS INTEGER) as loan_installment_number,
+                CASE WHEN re.type = 'expense' THEN re.can_be_postponed ELSE 0 END as can_be_postponed,
+                CASE WHEN re.type = 'expense' THEN re.max_postpone_days ELSE CAST(NULL AS INTEGER) END as max_postpone_days,
                 ro.status as recurring_occurrence_status,
                 re.is_variable as recurring_is_variable,
                 re.expense_type as recurring_expense_type,
@@ -1455,6 +1484,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
       income_type: rule.income_type || "salary",
       is_variable: Boolean(rule.is_variable),
       is_active: Boolean(rule.is_active),
+      can_be_postponed: rule.type === "income" ? false : Boolean(rule.can_be_postponed),
+      max_postpone_days:
+        rule.type === "income" ||
+        !rule.can_be_postponed ||
+        rule.max_postpone_days === null ||
+        rule.max_postpone_days === undefined
+          ? null
+          : Number(rule.max_postpone_days),
       amount,
       fx_rate_to_ron: fxRateToRon,
       amount_ron: amountRon,
@@ -3042,6 +3079,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
         const annualInterestRate = round2(Math.max(0, body.annualInterestRate ?? 0));
         const loanType: LoanType = body.loanType ?? "personal";
+        const canBePostponed = body.canBePostponed ? 1 : 0;
+        const maxPostponeDays =
+          canBePostponed === 1 && body.maxPostponeDays !== null && body.maxPostponeDays !== undefined
+            ? Math.max(1, Math.floor(body.maxPostponeDays))
+            : null;
         const color = (body.color ?? "#e11d48").trim();
         const now = new Date().toISOString();
         const loanId = newId("loan");
@@ -3097,8 +3139,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `INSERT INTO loans (
             id, budget_id, name, lender, loan_type, schedule_mode, principal, currency,
             annual_interest_rate, term_months, start_date, due_day, track_payments_from,
-            default_card_id, default_category_id, color, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+            default_card_id, default_category_id, can_be_postponed, max_postpone_days,
+            color, notes, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
           [
             loanId,
             budgetId,
@@ -3115,6 +3158,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             trackPaymentsFrom,
             defaultCardId,
             defaultCategoryId,
+            canBePostponed,
+            maxPostponeDays,
             color,
             (body.notes ?? "").trim(),
             now,
@@ -3166,6 +3211,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
           markPastAsPaid: t.Optional(t.Boolean()),
           defaultCardId: t.Optional(t.Nullable(t.String())),
           defaultCategoryId: t.Optional(t.Nullable(t.String())),
+          canBePostponed: t.Optional(t.Boolean()),
+          maxPostponeDays: t.Optional(t.Nullable(t.Integer({ minimum: 1 }))),
           color: t.Optional(t.String({ minLength: 3 })),
           notes: t.Optional(t.String()),
           aiPrefillFeedback: t.Optional(
@@ -3365,12 +3412,27 @@ export function createApp(db: DbClient, options?: AppOptions) {
           }
         }
 
+        const nextCanBePostponed =
+          body.canBePostponed !== undefined
+            ? body.canBePostponed
+              ? 1
+              : 0
+            : existing.can_be_postponed;
+        const nextMaxPostponeDays =
+          nextCanBePostponed === 0
+            ? null
+            : body.maxPostponeDays !== undefined
+              ? body.maxPostponeDays !== null
+                ? Math.max(1, Math.floor(body.maxPostponeDays))
+                : null
+              : existing.max_postpone_days;
+
         await db.execute(
           `UPDATE loans SET
             name = $1, lender = $2, loan_type = $3, due_day = $4, track_payments_from = $5,
-            default_card_id = $6, default_category_id = $7, color = $8, notes = $9,
-            term_months = $10, updated_at = $11
-           WHERE id = $12 AND budget_id = $13`,
+            default_card_id = $6, default_category_id = $7, can_be_postponed = $8, max_postpone_days = $9,
+            color = $10, notes = $11, term_months = $12, updated_at = $13
+           WHERE id = $14 AND budget_id = $15`,
           [
             body.name?.trim() ?? existing.name,
             body.lender !== undefined ? body.lender.trim() : existing.lender,
@@ -3379,6 +3441,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             nextTrackPaymentsFrom,
             nextCardId,
             nextCategoryId,
+            nextCanBePostponed,
+            nextMaxPostponeDays,
             body.color?.trim() ?? existing.color,
             body.notes !== undefined ? body.notes.trim() : existing.notes,
             nextTermMonths,
@@ -3407,6 +3471,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
           trackPaymentsFrom: t.Optional(t.Nullable(t.String())),
           defaultCardId: t.Optional(t.Nullable(t.String())),
           defaultCategoryId: t.Optional(t.Nullable(t.String())),
+          canBePostponed: t.Optional(t.Boolean()),
+          maxPostponeDays: t.Optional(t.Nullable(t.Integer({ minimum: 1 }))),
           color: t.Optional(t.String({ minLength: 3 })),
           notes: t.Optional(t.String()),
           customInstallments: t.Optional(
@@ -3750,8 +3816,12 @@ export function createApp(db: DbClient, options?: AppOptions) {
       "/api/loans/:id/installments/:installmentId/delay",
       async ({ auth, params, body, set }) => {
         const budgetId = auth!.activeBudget.id;
-        const loan = await db.queryOne<{ id: string }>(
-          "SELECT id FROM loans WHERE id = $1 AND budget_id = $2",
+        const loan = await db.queryOne<{
+          id: string;
+          can_be_postponed: number;
+          max_postpone_days: number | null;
+        }>(
+          "SELECT id, can_be_postponed, max_postpone_days FROM loans WHERE id = $1 AND budget_id = $2",
           [params.id, budgetId]
         );
         if (!loan) {
@@ -3778,7 +3848,28 @@ export function createApp(db: DbClient, options?: AppOptions) {
           return { error: "Invalid delayed due date (expected YYYY-MM-DD)" };
         }
 
-        const delayedDueDate = trimmedDelay || null;
+        const delayedDueDate =
+          trimmedDelay && trimmedDelay !== inst.scheduled_due_date ? trimmedDelay : null;
+        if (delayedDueDate !== null) {
+          if (!loan.can_be_postponed && inst.status !== "delayed") {
+            set.status = 400;
+            return { error: "This loan is marked as cannot be postponed/delayed" };
+          }
+          if (
+            loan.can_be_postponed &&
+            loan.max_postpone_days !== null &&
+            loan.max_postpone_days !== undefined
+          ) {
+            const maxDays = Number(loan.max_postpone_days);
+            const maxAllowedDate = addDaysIso(inst.scheduled_due_date, maxDays);
+            if (delayedDueDate > maxAllowedDate) {
+              set.status = 400;
+              return {
+                error: `Delayed due date cannot be more than ${maxDays} ${maxDays === 1 ? "day" : "days"} after the scheduled due date (latest allowed: ${maxAllowedDate})`,
+              };
+            }
+          }
+        }
         const effectiveDueDate = delayedDueDate ?? inst.scheduled_due_date;
         const nextStatus = delayedDueDate ? "delayed" : "scheduled";
         const nextNotes = body.notes !== undefined ? body.notes.trim() : inst.notes;
@@ -4616,6 +4707,11 @@ export function createApp(db: DbClient, options?: AppOptions) {
         const amount = round2(body.amount);
         const isVariable = body.isVariable ? 1 : 0;
         const isActive = body.isActive === false ? 0 : 1;
+        const canBePostponed = flowType === "expense" && body.canBePostponed ? 1 : 0;
+        const maxPostponeDays =
+          canBePostponed === 1 && body.maxPostponeDays !== null && body.maxPostponeDays !== undefined
+            ? Math.max(1, Math.floor(body.maxPostponeDays))
+            : null;
         const endDate = body.endDate && body.endDate.trim() ? body.endDate.trim() : null;
         if (endDate && endDate < body.startDate) {
           set.status = 400;
@@ -4629,8 +4725,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
           `INSERT INTO recurring_expenses (
             id, budget_id, type, name, merchant, expense_type, income_type, is_variable, amount, currency,
             frequency, billing_day, start_date, end_date, is_active,
-            default_category_id, default_card_id, color, notes, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+            default_category_id, default_card_id, can_be_postponed, max_postpone_days,
+            color, notes, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
           [
             id,
             budgetId,
@@ -4649,6 +4746,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             isActive,
             defaultCategoryId,
             defaultCardId,
+            canBePostponed,
+            maxPostponeDays,
             color,
             (body.notes ?? "").trim(),
             now,
@@ -4698,6 +4797,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
           isActive: t.Optional(t.Boolean()),
           defaultCategoryId: t.Optional(t.Nullable(t.String())),
           defaultCardId: t.Optional(t.Nullable(t.String())),
+          canBePostponed: t.Optional(t.Boolean()),
+          maxPostponeDays: t.Optional(t.Nullable(t.Integer({ minimum: 1 }))),
           color: t.Optional(t.String({ minLength: 3 })),
           notes: t.Optional(t.String()),
         }),
@@ -4792,6 +4893,22 @@ export function createApp(db: DbClient, options?: AppOptions) {
         }
         const nextColor = body.color !== undefined ? body.color.trim() : existing.color;
         const nextNotes = body.notes !== undefined ? body.notes.trim() : existing.notes;
+        const nextCanBePostponed =
+          nextType === "income"
+            ? 0
+            : body.canBePostponed !== undefined
+              ? body.canBePostponed
+                ? 1
+                : 0
+              : existing.can_be_postponed;
+        const nextMaxPostponeDays =
+          nextType === "income" || nextCanBePostponed === 0
+            ? null
+            : body.maxPostponeDays !== undefined
+              ? body.maxPostponeDays !== null
+                ? Math.max(1, Math.floor(body.maxPostponeDays))
+                : null
+              : existing.max_postpone_days;
 
         const scheduleChanged =
           nextStartDate !== existing.start_date ||
@@ -4806,8 +4923,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
             type = $1, name = $2, merchant = $3, expense_type = $4, income_type = $5, is_variable = $6,
             amount = $7, currency = $8, frequency = $9, billing_day = $10,
             start_date = $11, end_date = $12, is_active = $13,
-            default_category_id = $14, default_card_id = $15, color = $16, notes = $17, updated_at = $18
-           WHERE id = $19 AND budget_id = $20`,
+            default_category_id = $14, default_card_id = $15, can_be_postponed = $16, max_postpone_days = $17,
+            color = $18, notes = $19, updated_at = $20
+           WHERE id = $21 AND budget_id = $22`,
           [
             nextType,
             nextName,
@@ -4824,6 +4942,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
             nextIsActive,
             nextCategoryId,
             nextCardId,
+            nextCanBePostponed,
+            nextMaxPostponeDays,
             nextColor,
             nextNotes,
             now,
@@ -4882,6 +5002,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
           isActive: t.Optional(t.Boolean()),
           defaultCategoryId: t.Optional(t.Nullable(t.String())),
           defaultCardId: t.Optional(t.Nullable(t.String())),
+          canBePostponed: t.Optional(t.Boolean()),
+          maxPostponeDays: t.Optional(t.Nullable(t.Integer({ minimum: 1 }))),
           color: t.Optional(t.String({ minLength: 3 })),
           notes: t.Optional(t.String()),
         }),
@@ -4933,6 +5055,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
         if (flowType === "income" && !shouldSettle) {
           set.status = 400;
           return { error: "Only recurring expenses can be confirmed as unsettled" };
+        }
+        if (!shouldSettle && !rule.can_be_postponed) {
+          set.status = 400;
+          return { error: "This recurring payment is marked as cannot be postponed/delayed" };
         }
 
         const cardId =

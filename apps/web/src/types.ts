@@ -221,6 +221,8 @@ export interface Transaction {
   loan_installment_status?: "scheduled" | "delayed" | "paid" | null;
   loan_scheduled_due_date?: string | null;
   loan_installment_number?: number | null;
+  can_be_postponed?: number | boolean | null;
+  max_postpone_days?: number | null;
   recurring_expense_id?: string | null;
   recurring_occurrence_id?: string | null;
   recurring_occurrence_status?: RecurringOccurrenceStatus | null;
@@ -318,6 +320,8 @@ export interface RecurringExpense {
   default_card_id: string | null;
   default_card_name?: string | null;
   default_card_color?: string | null;
+  can_be_postponed: boolean;
+  max_postpone_days: number | null;
   color: string;
   notes: string;
   fx_rate_to_ron: number;
@@ -501,6 +505,8 @@ export interface Loan {
   default_category_id: string | null;
   default_category_name?: string | null;
   default_category_color?: string | null;
+  can_be_postponed: boolean;
+  max_postpone_days: number | null;
   color: string;
   notes: string;
   fx_rate_to_ron: number;
