@@ -18,7 +18,7 @@ services:
       - default
 
   budget:
-    image: ghcr.io/dincaradu/budget-app:sha-7e33190
+    image: ghcr.io/dincaradu/budget-app:sha-1b566c4
     container_name: budget
     restart: unless-stopped
     depends_on:
