@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   CalendarClock,
   CheckCircle2,
+  Eye,
+  EyeOff,
   FastForward,
   HandCoins,
   Landmark,
@@ -89,6 +91,42 @@ export function sortInstallmentsByDueDate<
   });
 }
 
+export const SHOW_PAID_LOANS_STORAGE_KEY = "budget-loans-show-paid-in-full";
+
+/** Returns true when a loan has no remaining installments and no remaining principal. */
+export function isLoanPaidInFull(
+  loan: Pick<Loan, "remaining_installments_count" | "remaining_principal">
+): boolean {
+  return loan.remaining_installments_count <= 0 && loan.remaining_principal <= 0;
+}
+
+/** Filters loans based on whether loans already paid in full should be shown, without mutating input. */
+export function filterLoansByPaidInFull<
+  T extends Pick<Loan, "remaining_installments_count" | "remaining_principal">,
+>(loans: readonly T[], showPaidInFull: boolean): T[] {
+  if (showPaidInFull) return [...loans];
+  return loans.filter((loan) => !isLoanPaidInFull(loan));
+}
+
+/** Reads the persisted preference for showing paid-in-full loans, defaulting to false (hidden). */
+export function getStoredShowPaidLoans(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(SHOW_PAID_LOANS_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function setStoredShowPaidLoans(value: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(SHOW_PAID_LOANS_STORAGE_KEY, value ? "true" : "false");
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
 /** Loans portfolio view and detailed month-by-month amortization schedule manager. */
 export function LoansTab({
   month,
@@ -131,6 +169,11 @@ export function LoansTab({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [scheduleFilter, setScheduleFilter] = useState<ScheduleFilter>("all");
+  const [showPaidInFull, setShowPaidInFull] = useState<boolean>(() => getStoredShowPaidLoans());
+
+  useEffect(() => {
+    setStoredShowPaidLoans(showPaidInFull);
+  }, [showPaidInFull]);
 
   const [creatingLoan, setCreatingLoan] = useState(false);
   const [importingLoan, setImportingLoan] = useState(false);
@@ -201,7 +244,15 @@ export function LoansTab({
     onChanged();
   }
 
-  const activeBankCount = loans.filter((l) => l.remaining_installments_count > 0).length;
+  const paidInFullCount = useMemo(
+    () => loans.filter((l) => isLoanPaidInFull(l)).length,
+    [loans]
+  );
+  const activeBankCount = loans.length - paidInFullCount;
+  const visibleLoans = useMemo(
+    () => filterLoansByPaidInFull(loans, showPaidInFull),
+    [loans, showPaidInFull]
+  );
   const openPersonalCount = personalLoans.filter((l) => l.status === "open").length;
   const showPersonalSection = loansSection === "personal" || Boolean(selectedPersonalLoanId);
 
@@ -879,9 +930,10 @@ export function LoansTab({
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Active Loans</div>
           <div className="mt-1.5 text-2xl font-bold text-slate-900 dark:text-slate-100">
-            {loans.length}
+            {activeBankCount}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {paidInFullCount > 0 ? `${paidInFullCount} paid in full · ` : ""}
             Original: {formatRon(portfolioStats.totalOriginalRon)}
           </div>
         </div>
@@ -941,7 +993,36 @@ export function LoansTab({
             your monthly timeline & reports automatically.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {loans.length > 0 && (
+            <button
+              type="button"
+              aria-pressed={showPaidInFull}
+              onClick={() => setShowPaidInFull((prev) => !prev)}
+              title={
+                showPaidInFull
+                  ? "Hide loans already paid in full"
+                  : "Show loans already paid in full"
+              }
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+                showPaidInFull
+                  ? "border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300"
+                  : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              }`}
+            >
+              {showPaidInFull ? (
+                <EyeOff className="h-3.5 w-3.5" />
+              ) : (
+                <Eye className="h-3.5 w-3.5" />
+              )}
+              {showPaidInFull ? "Hide paid in full" : "Show paid in full"}
+              {paidInFullCount > 0 && (
+                <span className="rounded-full bg-slate-200/80 dark:bg-slate-700 px-1.5 py-0.2 text-[10px] font-bold text-slate-700 dark:text-slate-200">
+                  {paidInFullCount}
+                </span>
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setImportingLoan(true)}
@@ -984,9 +1065,29 @@ export function LoansTab({
             Add Your First Loan
           </button>
         </div>
+      ) : visibleLoans.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-12 text-center space-y-3">
+          <CheckCircle2 className="mx-auto h-10 w-10 text-emerald-500" />
+          <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+            All loans are paid in full
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            {paidInFullCount} paid-in-full {paidInFullCount === 1 ? "loan is" : "loans are"}{" "}
+            currently hidden.
+          </p>
+          <button
+            type="button"
+            onClick={() => setShowPaidInFull(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+          >
+            <Eye className="h-4 w-4" />
+            Show Paid-in-Full Loans
+          </button>
+        </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {loans.map((loan) => {
+          {visibleLoans.map((loan) => {
+            const paidInFull = isLoanPaidInFull(loan);
             const pct =
               loan.principal > 0
                 ? Math.min(
@@ -997,7 +1098,9 @@ export function LoansTab({
             return (
               <div
                 key={loan.id}
-                className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs flex flex-col justify-between gap-4 hover:border-indigo-300 dark:hover:border-indigo-700 transition"
+                className={`rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs flex flex-col justify-between gap-4 hover:border-indigo-300 dark:hover:border-indigo-700 transition ${
+                  paidInFull ? "opacity-85 hover:opacity-100" : ""
+                }`}
               >
                 <div className="space-y-3">
                   <div className="flex items-start justify-between gap-2">
@@ -1028,7 +1131,13 @@ export function LoansTab({
                       </p>
                     </a>
                     <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
-                      {loan.can_be_postponed && (
+                      {paidInFull && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 dark:bg-emerald-950/70 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          <CheckCircle2 className="h-3 w-3" />
+                          Paid in full
+                        </span>
+                      )}
+                      {!paidInFull && loan.can_be_postponed && (
                         <span className="rounded-full bg-sky-100 dark:bg-sky-950/60 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300">
                           Can postpone
                           {loan.max_postpone_days ? ` · ≤${loan.max_postpone_days}d` : ""}

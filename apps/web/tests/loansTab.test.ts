@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  filterLoansByPaidInFull,
   formatInstallmentInterestShare,
   getInstallmentInterestSharePct,
+  isLoanPaidInFull,
   sortInstallmentsByDueDate,
 } from "../src/components/LoansTab";
 import { computeLoanMergePreview, type LoanMergeRowDraft } from "../src/components/LoanModals";
@@ -348,5 +350,77 @@ describe("LoanModals computeLoanMergePreview helper", () => {
     expect(preview.summary.removedCount).toBe(1);
     expect(preview.summary.remainingPrincipalAfter).toBe(3000);
     expect(preview.rows.find((r) => r.scheduledDueDate === "2026-04-15")?.action).toBe("removed");
+  });
+});
+
+describe("LoansTab paid-in-full filter helpers", () => {
+  test("isLoanPaidInFull returns true only when remaining installments and remaining principal are zero", () => {
+    expect(
+      isLoanPaidInFull({
+        remaining_installments_count: 0,
+        remaining_principal: 0,
+      })
+    ).toBe(true);
+
+    expect(
+      isLoanPaidInFull({
+        remaining_installments_count: 1,
+        remaining_principal: 0,
+      })
+    ).toBe(false);
+
+    expect(
+      isLoanPaidInFull({
+        remaining_installments_count: 0,
+        remaining_principal: 150.5,
+      })
+    ).toBe(false);
+
+    expect(
+      isLoanPaidInFull({
+        remaining_installments_count: 12,
+        remaining_principal: 5000,
+      })
+    ).toBe(false);
+  });
+
+  test("filterLoansByPaidInFull hides paid-in-full loans when disabled and preserves order when enabled", () => {
+    const loans = [
+      { id: "loan_paid_1", remaining_installments_count: 0, remaining_principal: 0 },
+      { id: "loan_active_1", remaining_installments_count: 5, remaining_principal: 1200 },
+      { id: "loan_zero_principal_inst", remaining_installments_count: 1, remaining_principal: 0 },
+      { id: "loan_paid_2", remaining_installments_count: 0, remaining_principal: 0 },
+    ];
+
+    const hidden = filterLoansByPaidInFull(loans, false);
+    expect(hidden.map((l) => l.id)).toEqual(["loan_active_1", "loan_zero_principal_inst"]);
+
+    const shown = filterLoansByPaidInFull(loans, true);
+    expect(shown.map((l) => l.id)).toEqual([
+      "loan_paid_1",
+      "loan_active_1",
+      "loan_zero_principal_inst",
+      "loan_paid_2",
+    ]);
+    expect(shown).not.toBe(loans);
+    expect(loans.map((l) => l.id)).toEqual([
+      "loan_paid_1",
+      "loan_active_1",
+      "loan_zero_principal_inst",
+      "loan_paid_2",
+    ]);
+  });
+
+  test("filterLoansByPaidInFull returns empty array when all loans are paid in full and hidden", () => {
+    const paidOnly = [
+      { id: "loan_paid_1", remaining_installments_count: 0, remaining_principal: 0 },
+      { id: "loan_paid_2", remaining_installments_count: 0, remaining_principal: 0 },
+    ];
+
+    expect(filterLoansByPaidInFull(paidOnly, false)).toEqual([]);
+    expect(filterLoansByPaidInFull(paidOnly, true).map((l) => l.id)).toEqual([
+      "loan_paid_1",
+      "loan_paid_2",
+    ]);
   });
 });
