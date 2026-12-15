@@ -47,6 +47,7 @@ import {
   recalculateForPrepayment,
   type LoanScheduleMode,
   type LoanType,
+  type PrepaymentKind,
   type PrepaymentStrategy,
   type ScheduleInstallment,
 } from "./services/loans";
@@ -659,8 +660,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
       "SELECT * FROM loan_installments WHERE loan_id = $1 ORDER BY installment_number ASC",
       [loan.id]
     );
-    const prepayments = await db.queryAll<{ amount: number; fee_amount: number }>(
-      "SELECT amount, fee_amount FROM loan_prepayments WHERE loan_id = $1",
+    const prepayments = await db.queryAll<{ amount: number; fee_amount: number; kind?: string }>(
+      "SELECT amount, fee_amount, kind FROM loan_prepayments WHERE loan_id = $1",
       [loan.id]
     );
     const fxRateToRon = await getRateToRon(db, loan.currency);
@@ -685,12 +686,17 @@ export function createApp(db: DbClient, options?: AppOptions) {
       paid.reduce((sum, i) => sum + Number(i.interest_amount), 0)
     );
     const totalPaidFees = round2(paid.reduce((sum, i) => sum + Number(i.fee_amount), 0));
+    const repayments = prepayments.filter((p) => p.kind !== "storno");
+    const stornos = prepayments.filter((p) => p.kind === "storno");
     const totalPrepaidAmount = round2(
-      prepayments.reduce((sum, p) => sum + Number(p.amount), 0)
+      repayments.reduce((sum, p) => sum + Number(p.amount), 0)
+    );
+    const totalStornoAmount = round2(
+      stornos.reduce((sum, p) => sum + Number(p.amount), 0)
     );
     const totalPaidAmount = round2(
       paid.reduce((sum, i) => sum + Number(i.total_amount), 0) +
-        prepayments.reduce((sum, p) => sum + Number(p.amount) + Number(p.fee_amount), 0)
+        repayments.reduce((sum, p) => sum + Number(p.amount) + Number(p.fee_amount), 0)
     );
     const totalRemainingInterest = round2(
       unpaid.reduce((sum, i) => sum + Number(i.interest_amount), 0)
@@ -718,6 +724,7 @@ export function createApp(db: DbClient, options?: AppOptions) {
       remaining_principal_ron: round2(remainingPrincipal * fxRateToRon),
       total_paid_principal: totalPaidPrincipal,
       total_prepaid_amount: totalPrepaidAmount,
+      total_storno_amount: totalStornoAmount,
       total_paid_interest: totalPaidInterest,
       total_paid_fees: totalPaidFees,
       total_paid_amount: totalPaidAmount,
@@ -4083,6 +4090,8 @@ export function createApp(db: DbClient, options?: AppOptions) {
           [params.id]
         );
         const strategy: PrepaymentStrategy = body.strategy ?? "reduce_term";
+        const kind: PrepaymentKind = body.kind ?? "repayment";
+        const isStorno = kind === "storno";
 
         let result: ReturnType<typeof recalculateForPrepayment>;
         try {
@@ -4110,29 +4119,34 @@ export function createApp(db: DbClient, options?: AppOptions) {
               previousMonthlyPayment: result.previousMonthlyPayment,
               newMonthlyPayment: result.newMonthlyPayment,
               remainingInstallmentsAfter: result.updatedUnpaidInstallments.length,
+              nextDueDateAfter: result.nextDueDateAfter,
             },
           };
         }
 
-        const cardId =
-          body.cardId !== undefined ? normalizeCardId(body.cardId) : loan.default_card_id;
-        if (cardId && !(await cardExists(cardId, budgetId))) {
-          set.status = 400;
-          return { error: "Card not found" };
+        let cardId: string | null = null;
+        let categoryId: string | null = null;
+        if (!isStorno) {
+          cardId =
+            body.cardId !== undefined ? normalizeCardId(body.cardId) : loan.default_card_id;
+          if (cardId && !(await cardExists(cardId, budgetId))) {
+            set.status = 400;
+            return { error: "Card not found" };
+          }
+          if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
+            set.status = 400;
+            return { error: "Category not found" };
+          }
+          categoryId =
+            body.categoryId !== undefined
+              ? body.categoryId
+              : await resolveLoanCategoryId(budgetId, loan.default_category_id);
         }
-        if (body.categoryId && !(await categoryExists(body.categoryId, budgetId))) {
-          set.status = 400;
-          return { error: "Category not found" };
-        }
-        const categoryId =
-          body.categoryId !== undefined
-            ? body.categoryId
-            : await resolveLoanCategoryId(budgetId, loan.default_category_id);
 
         const now = new Date().toISOString();
         const paymentDate = body.paymentDate || now.slice(0, 10);
         const prepayAmount = round2(body.amount);
-        const feeAmount = round2(body.feeAmount ?? 0);
+        const feeAmount = isStorno ? 0 : round2(body.feeAmount ?? 0);
         const isHistoricalOnly = Boolean(
           loan.track_payments_from && paymentDate < loan.track_payments_from
         );
@@ -4163,15 +4177,19 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         const prepayId = newId("lp");
         let txId: string | null = null;
-        if (!isHistoricalOnly) {
+        if (!isStorno && !isHistoricalOnly) {
           txId = newId("tx");
           const { amountRon, exchangeRate, exchangeRateSource, exchangeRateDate } =
             await normalizeToRon(db, prepayAmount, loan.currency, undefined, undefined, paymentDate);
           const commissionRon = round2(feeAmount * exchangeRate);
           const totalRon = computeTotalRon("expense", amountRon, commissionRon);
-          const description = `${loan.name} — Advance Repayment (${
-            strategy === "reduce_term" ? "Reduce Term" : "Reduce Installment"
-          })`;
+          const strategyLabel =
+            strategy === "reduce_term"
+              ? "Reduce Term"
+              : strategy === "reduce_installment"
+                ? "Reduce Installment"
+                : "Reduce Next Installments";
+          const description = `${loan.name} — Advance Repayment (${strategyLabel})`;
 
           await db.execute(
             `INSERT INTO transactions (
@@ -4210,9 +4228,9 @@ export function createApp(db: DbClient, options?: AppOptions) {
 
         await db.execute(
           `INSERT INTO loan_prepayments (
-            id, loan_id, payment_date, amount, fee_amount, strategy,
+            id, loan_id, payment_date, amount, fee_amount, strategy, kind,
             months_saved, interest_saved, card_id, transaction_id, notes, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
           [
             prepayId,
             loan.id,
@@ -4220,9 +4238,10 @@ export function createApp(db: DbClient, options?: AppOptions) {
             prepayAmount,
             feeAmount,
             strategy,
+            kind,
             result.monthsSaved,
             result.interestSaved,
-            isHistoricalOnly ? null : cardId,
+            isStorno || isHistoricalOnly ? null : cardId,
             txId,
             (body.notes ?? "").trim(),
             now,
@@ -4251,7 +4270,14 @@ export function createApp(db: DbClient, options?: AppOptions) {
           amount: t.Number({ minimum: 0.01 }),
           feeAmount: t.Optional(t.Number({ minimum: 0 })),
           paymentDate: t.Optional(t.String()),
-          strategy: t.Optional(t.Union([t.Literal("reduce_term"), t.Literal("reduce_installment")])),
+          kind: t.Optional(t.Union([t.Literal("repayment"), t.Literal("storno")])),
+          strategy: t.Optional(
+            t.Union([
+              t.Literal("reduce_term"),
+              t.Literal("reduce_installment"),
+              t.Literal("reduce_next_installments"),
+            ])
+          ),
           cardId: t.Optional(t.Nullable(t.String())),
           categoryId: t.Optional(t.Nullable(t.String())),
           previewOnly: t.Optional(t.Boolean()),

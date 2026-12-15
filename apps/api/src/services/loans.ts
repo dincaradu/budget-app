@@ -2,7 +2,11 @@ import { round2 } from "./currency";
 
 export type LoanType = "mortgage" | "personal" | "auto" | "shopping" | "other";
 export type LoanScheduleMode = "generated" | "custom";
-export type PrepaymentStrategy = "reduce_term" | "reduce_installment";
+export type PrepaymentKind = "repayment" | "storno";
+export type PrepaymentStrategy =
+  | "reduce_term"
+  | "reduce_installment"
+  | "reduce_next_installments";
 export type InstallmentStatus = "scheduled" | "delayed" | "paid";
 
 export interface ScheduleInstallment {
@@ -265,8 +269,9 @@ export function recalculateForAprChange(params: {
 }
 
 /**
- * Recalculates unpaid installments after an advance principal prepayment,
- * supporting both `generated` and `custom` schedules and both `reduce_term` and `reduce_installment`.
+ * Recalculates unpaid installments after an advance principal prepayment or storno,
+ * supporting both `generated` and `custom` schedules and `reduce_term`, `reduce_installment`,
+ * and `reduce_next_installments` strategies.
  */
 export function recalculateForPrepayment(params: {
   scheduleMode: LoanScheduleMode;
@@ -286,6 +291,7 @@ export function recalculateForPrepayment(params: {
   newRemainingPrincipal: number;
   previousMonthlyPayment: number;
   newMonthlyPayment: number;
+  nextDueDateAfter: string | null;
 } {
   const sorted = [...params.installments].sort(
     (a, b) => a.installmentNumber - b.installmentNumber
@@ -325,12 +331,44 @@ export function recalculateForPrepayment(params: {
       newRemainingPrincipal: 0,
       previousMonthlyPayment,
       newMonthlyPayment: 0,
+      nextDueDateAfter: null,
     };
   }
 
   let updatedUnpaid: ScheduleInstallment[] = [];
 
-  if (params.scheduleMode === "generated") {
+  if (params.strategy === "reduce_next_installments") {
+    let toReduce = appliedPrepay;
+    const keptRows: ScheduleInstallment[] = [];
+    for (const row of unpaidBefore) {
+      if (toReduce <= 0.005 || row.principalAmount <= 0.005) {
+        keptRows.push({ ...row });
+      } else if (row.principalAmount <= toReduce + 0.005) {
+        toReduce = round2(Math.max(0, toReduce - row.principalAmount));
+      } else {
+        const oldP = row.principalAmount;
+        const newP = round2(oldP - toReduce);
+        const ratio = oldP > 0 ? newP / oldP : 1;
+        const newInterest = round2(row.interestAmount * ratio);
+        const totalAmount = round2(newP + newInterest + row.feeAmount);
+        keptRows.push({
+          ...row,
+          principalAmount: newP,
+          interestAmount: newInterest,
+          totalAmount,
+        });
+        toReduce = 0;
+      }
+    }
+    let running = newRemainingPrincipal;
+    updatedUnpaid = keptRows.map((row) => {
+      running = round2(Math.max(0, running - row.principalAmount));
+      return {
+        ...row,
+        remainingBalance: running,
+      };
+    });
+  } else if (params.scheduleMode === "generated") {
     const firstUnpaid = unpaidBefore[0];
     const apr = firstUnpaid.aprApplied ?? params.currentApr;
     const existingByNumber = new Map(
@@ -345,7 +383,9 @@ export function recalculateForPrepayment(params: {
       ])
     );
 
-    const currentPmt = round2(firstUnpaid.principalAmount + firstUnpaid.interestAmount);
+    const currentPmt = Math.max(
+      ...unpaidBefore.map((r) => round2(r.principalAmount + r.interestAmount))
+    );
     const fixedMonthlyPayment = params.strategy === "reduce_term" ? currentPmt : undefined;
 
     updatedUnpaid = generateAmortizationSchedule({
@@ -431,6 +471,7 @@ export function recalculateForPrepayment(params: {
   const monthsSaved = Math.max(0, unpaidBefore.length - updatedUnpaid.length);
   const interestSaved = round2(Math.max(0, interestBefore - interestAfter));
   const newMonthlyPayment = updatedUnpaid[0]?.totalAmount ?? 0;
+  const nextDueDateAfter = updatedUnpaid[0]?.effectiveDueDate ?? null;
 
   return {
     paidInstallments,
@@ -442,6 +483,7 @@ export function recalculateForPrepayment(params: {
     newRemainingPrincipal,
     previousMonthlyPayment,
     newMonthlyPayment,
+    nextDueDateAfter,
   };
 }
 

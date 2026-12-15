@@ -345,7 +345,11 @@ export interface RecurringExpenseDetail {
 
 export type LoanType = "mortgage" | "personal" | "auto" | "shopping" | "other";
 export type LoanScheduleMode = "generated" | "custom";
-export type PrepaymentStrategy = "reduce_term" | "reduce_installment";
+export type PrepaymentKind = "repayment" | "storno";
+export type PrepaymentStrategy =
+  | "reduce_term"
+  | "reduce_installment"
+  | "reduce_next_installments";
 
 export interface CustomInstallmentInput {
   installmentNumber?: number;
@@ -474,6 +478,7 @@ export interface LoanPrepayment {
   payment_date: string;
   amount: number;
   fee_amount: number;
+  kind?: PrepaymentKind;
   strategy: PrepaymentStrategy;
   months_saved: number;
   interest_saved: number;
@@ -515,6 +520,7 @@ export interface Loan {
   remaining_principal_ron: number;
   total_paid_principal: number;
   total_prepaid_amount: number;
+  total_storno_amount: number;
   total_paid_interest: number;
   total_paid_fees: number;
   total_paid_amount: number;
@@ -638,6 +644,7 @@ export interface PrepaymentPreview {
   previousMonthlyPayment: number;
   newMonthlyPayment: number;
   remainingInstallmentsAfter: number;
+  nextDueDateAfter?: string | null;
 }
 
 export interface MatchSuggestion {
@@ -1115,6 +1122,7 @@ export type LoansAssistantAction =
       currency: string;
       amount: number;
       feeAmount: number;
+      kind?: PrepaymentKind;
       strategy: PrepaymentStrategy;
       paymentDate: string;
       cardId: string | null;

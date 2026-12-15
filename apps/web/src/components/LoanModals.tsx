@@ -31,6 +31,7 @@ import type {
   LoanScheduleMode,
   LoanType,
   ParsedLoanScheduleResult,
+  PrepaymentKind,
   PrepaymentPreview,
   PrepaymentStrategy,
 } from "../types";
@@ -1694,6 +1695,8 @@ export function PrepaymentModal({
     () => categories.filter((c) => c.type === "expense"),
     [categories]
   );
+  const [kind, setKind] = useState<PrepaymentKind>("repayment");
+  const isStorno = kind === "storno";
   const [strategy, setStrategy] = useState<PrepaymentStrategy>("reduce_term");
   const [amount, setAmount] = useState(
     String(Math.min(loan.remaining_principal, Math.round(loan.remaining_principal * 0.1 * 100) / 100 || 100))
@@ -1712,7 +1715,7 @@ export function PrepaymentModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isHistoryOnly = Boolean(
-    loan.track_payments_from && paymentDate && paymentDate < loan.track_payments_from
+    !isStorno && loan.track_payments_from && paymentDate && paymentDate < loan.track_payments_from
   );
 
   useEffect(() => {
@@ -1736,7 +1739,7 @@ export function PrepaymentModal({
       } catch (err) {
         if (!cancelled) {
           setPreview(null);
-          setPreviewError(err instanceof Error ? err.message : "Invalid prepayment amount");
+          setPreviewError(err instanceof Error ? err.message : "Invalid amount");
         }
       }
     }, 180);
@@ -1750,29 +1753,47 @@ export function PrepaymentModal({
     e.preventDefault();
     setError(null);
     const parsedAmount = Number(amount);
-    const parsedFee = Number(feeAmount) || 0;
+    const parsedFee = isStorno ? 0 : Number(feeAmount) || 0;
     if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-      setError("Advance repayment amount must be greater than 0.");
+      setError(
+        isStorno
+          ? "Storno / refund amount must be greater than 0."
+          : "Advance repayment amount must be greater than 0."
+      );
       return;
     }
     setSaving(true);
     try {
       const updated = await api.prepayLoan(loan.id, {
+        kind,
         amount: parsedAmount,
         feeAmount: parsedFee,
         paymentDate,
         strategy,
-        cardId: isHistoryOnly ? null : cardId || null,
-        categoryId: isHistoryOnly ? null : categoryId || null,
+        cardId: isStorno || isHistoryOnly ? null : cardId || null,
+        categoryId: isStorno || isHistoryOnly ? null : categoryId || null,
         notes: notes.trim(),
       });
       onSaved(updated);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to apply prepayment");
+      setError(
+        err instanceof Error
+          ? err.message
+          : isStorno
+            ? "Failed to apply storno"
+            : "Failed to apply prepayment"
+      );
     } finally {
       setSaving(false);
     }
   }
+
+  const strategyDescription =
+    strategy === "reduce_term"
+      ? "Shortens the loan by removing installments from the end."
+      : strategy === "reduce_installment"
+        ? "Lowers each remaining monthly installment proportionally across the same term."
+        : "Covers or reduces your next upcoming installment(s) first, leaving later installments unchanged.";
 
   return (
     <div
@@ -1784,9 +1805,13 @@ export function PrepaymentModal({
       <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 dark:border dark:border-slate-800 p-6 shadow-xl space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <FastForward className="h-4 w-4 text-emerald-500" />
+            {isStorno ? (
+              <RotateCcw className="h-4 w-4 text-sky-500" />
+            ) : (
+              <FastForward className="h-4 w-4 text-emerald-500" />
+            )}
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Repay in Advance
+              {isStorno ? "Storno / Refund" : "Repay in Advance"}
             </h3>
           </div>
           <button
@@ -1799,35 +1824,79 @@ export function PrepaymentModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3.5">
-          <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium w-full">
+          {/* Mode toggle: Advance Repayment vs Storno / Refund */}
+          <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-semibold w-full">
             <button
               type="button"
-              onClick={() => setStrategy("reduce_term")}
+              onClick={() => setKind("repayment")}
               className={`flex-1 rounded-md px-3 py-1.5 transition ${
-                strategy === "reduce_term"
-                  ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                !isStorno
+                  ? "bg-white dark:bg-slate-700 text-emerald-700 dark:text-emerald-300 shadow-xs"
                   : "text-slate-600 dark:text-slate-400"
               }`}
             >
-              Reduce Term (Finish Earlier)
+              Advance Repayment
             </button>
             <button
               type="button"
-              onClick={() => setStrategy("reduce_installment")}
+              onClick={() => setKind("storno")}
               className={`flex-1 rounded-md px-3 py-1.5 transition ${
-                strategy === "reduce_installment"
-                  ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                isStorno
+                  ? "bg-white dark:bg-slate-700 text-sky-700 dark:text-sky-300 shadow-xs"
                   : "text-slate-600 dark:text-slate-400"
               }`}
             >
-              Lower Monthly Installment
+              Storno / Refund
             </button>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-xs font-medium w-full">
+              <button
+                type="button"
+                onClick={() => setStrategy("reduce_term")}
+                className={`flex-1 rounded-md px-2.5 py-1.5 transition ${
+                  strategy === "reduce_term"
+                    ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                    : "text-slate-600 dark:text-slate-400"
+                }`}
+              >
+                Reduce Term
+              </button>
+              <button
+                type="button"
+                onClick={() => setStrategy("reduce_installment")}
+                className={`flex-1 rounded-md px-2.5 py-1.5 transition ${
+                  strategy === "reduce_installment"
+                    ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                    : "text-slate-600 dark:text-slate-400"
+                }`}
+              >
+                Lower Monthly
+              </button>
+              <button
+                type="button"
+                onClick={() => setStrategy("reduce_next_installments")}
+                className={`flex-1 rounded-md px-2.5 py-1.5 transition ${
+                  strategy === "reduce_next_installments"
+                    ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs"
+                    : "text-slate-600 dark:text-slate-400"
+                }`}
+              >
+                Next Installments
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 px-0.5">
+              {strategyDescription}
+            </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Principal Amount ({loan.currency})
+                {isStorno
+                  ? `Storno / Refund Amount (${loan.currency})`
+                  : `Principal Amount (${loan.currency})`}
               </label>
               <input
                 type="number"
@@ -1844,23 +1913,25 @@ export function PrepaymentModal({
               </span>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Early Repayment Fee ({loan.currency})
-              </label>
-              <input
-                type="number"
-                step="0.01"
-                min="0"
-                value={feeAmount}
-                onChange={(e) => setFeeAmount(e.target.value)}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
-              />
-            </div>
+            {!isStorno && (
+              <div>
+                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                  Early Repayment Fee ({loan.currency})
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={feeAmount}
+                  onChange={(e) => setFeeAmount(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm"
+                />
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
-                Payment Date
+                {isStorno ? "Storno Date" : "Payment Date"}
               </label>
               <input
                 type="date"
@@ -1871,7 +1942,7 @@ export function PrepaymentModal({
               />
             </div>
 
-            {!isHistoryOnly && (
+            {!isStorno && !isHistoryOnly && (
               <div>
                 <label className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
                   Pay From Card
@@ -1892,7 +1963,22 @@ export function PrepaymentModal({
             )}
           </div>
 
-          {isHistoryOnly ? (
+          {isStorno ? (
+            <div className="rounded-xl border border-sky-200 dark:border-sky-800/70 bg-sky-50/70 dark:bg-sky-950/30 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200 space-y-2">
+              <div>
+                External storno / merchant refund: lowers remaining principal and updates this
+                loan&apos;s schedule without creating a transaction or affecting your cards or cash
+                wallet.
+              </div>
+              <input
+                type="text"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Optional note (e.g. Returned item from order)"
+                className="w-full rounded-lg border border-sky-200 dark:border-sky-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100"
+              />
+            </div>
+          ) : isHistoryOnly ? (
             <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 px-3.5 py-2.5 text-xs text-indigo-800 dark:text-indigo-200 space-y-1.5">
               <div>
                 Recorded before <strong>{loan.track_payments_from}</strong>: this advance repayment
@@ -1936,7 +2022,13 @@ export function PrepaymentModal({
           )}
 
           {preview && (
-            <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 grid grid-cols-2 gap-2.5 text-xs">
+            <div
+              className={`rounded-xl border p-3.5 grid grid-cols-2 gap-2.5 text-xs ${
+                isStorno
+                  ? "border-sky-200 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/30"
+                  : "border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30"
+              }`}
+            >
               <div>
                 <div className="text-slate-500 dark:text-slate-400">New Remaining Principal</div>
                 <div className="font-bold text-slate-900 dark:text-slate-100">
@@ -1945,21 +2037,40 @@ export function PrepaymentModal({
               </div>
               <div>
                 <div className="text-slate-500 dark:text-slate-400">Interest Saved</div>
-                <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                <div
+                  className={`font-bold ${
+                    isStorno
+                      ? "text-sky-700 dark:text-sky-400"
+                      : "text-emerald-700 dark:text-emerald-400"
+                  }`}
+                >
                   {preview.interestSaved.toFixed(2)} {loan.currency}
                 </div>
               </div>
               <div>
-                <div className="text-slate-500 dark:text-slate-400">Months Saved</div>
-                <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                <div className="text-slate-500 dark:text-slate-400">
+                  {strategy === "reduce_next_installments" ? "Installments Cleared" : "Months Saved"}
+                </div>
+                <div
+                  className={`font-bold ${
+                    isStorno
+                      ? "text-sky-700 dark:text-sky-400"
+                      : "text-emerald-700 dark:text-emerald-400"
+                  }`}
+                >
                   {preview.monthsSaved} months ({preview.remainingInstallmentsAfter} left)
                 </div>
               </div>
               <div>
-                <div className="text-slate-500 dark:text-slate-400">Monthly Installment</div>
+                <div className="text-slate-500 dark:text-slate-400">
+                  {strategy === "reduce_next_installments" ? "Next Installment" : "Monthly Installment"}
+                </div>
                 <div className="font-bold text-slate-900 dark:text-slate-100">
                   {preview.previousMonthlyPayment.toFixed(2)} → {preview.newMonthlyPayment.toFixed(2)}{" "}
                   {loan.currency}
+                  {strategy === "reduce_next_installments" && preview.nextDueDateAfter
+                    ? ` (${preview.nextDueDateAfter})`
+                    : ""}
                 </div>
               </div>
             </div>
@@ -1982,9 +2093,13 @@ export function PrepaymentModal({
             <button
               type="submit"
               disabled={saving || Boolean(previewError)}
-              className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              className={`rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 ${
+                isStorno
+                  ? "bg-sky-600 hover:bg-sky-500"
+                  : "bg-emerald-600 hover:bg-emerald-500"
+              }`}
             >
-              {saving ? "Applying..." : "Confirm Repayment"}
+              {saving ? "Applying..." : isStorno ? "Confirm Storno" : "Confirm Repayment"}
             </button>
           </div>
         </form>

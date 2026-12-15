@@ -444,7 +444,7 @@ export function LoansTab({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
               >
                 <FastForward className="h-3.5 w-3.5" />
-                Repay in Advance
+                Repay / Storno
               </button>
             )}
             <button
@@ -487,7 +487,8 @@ export function LoansTab({
               />
             </div>
             <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-              {paidPct}% repaid of {loan.principal.toFixed(2)} {loan.currency}
+              {paidPct}% {loan.total_storno_amount > 0 ? "cleared" : "repaid"} of{" "}
+              {loan.principal.toFixed(2)} {loan.currency}
             </div>
           </div>
 
@@ -539,6 +540,9 @@ export function LoansTab({
               {loan.total_remaining_fees > 0
                 ? ` · Fees: ${loan.total_remaining_fees.toFixed(2)}`
                 : ""}
+              {loan.total_storno_amount > 0
+                ? ` · Storno: ${loan.total_storno_amount.toFixed(2)} ${loan.currency}`
+                : ""}
             </div>
           </div>
         </div>
@@ -588,26 +592,48 @@ export function LoansTab({
             {prepayments.length > 0 && (
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs">
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-2.5">
-                  Advance Repayments
+                  {prepayments.some((p) => p.kind === "storno")
+                    ? "Advance Repayments & Stornos"
+                    : "Advance Repayments"}
                 </h3>
                 <div className="space-y-2 text-xs">
                   {prepayments.map((lp) => {
+                    const isStorno = lp.kind === "storno";
                     const isPreCutoff = Boolean(
-                      loan.track_payments_from && lp.payment_date < loan.track_payments_from
+                      !isStorno &&
+                        loan.track_payments_from &&
+                        lp.payment_date < loan.track_payments_from
                     );
+                    const strategyLabel =
+                      lp.strategy === "reduce_term"
+                        ? "Reduced term"
+                        : lp.strategy === "reduce_installment"
+                          ? "Lowered installment"
+                          : "Reduced next installments";
                     return (
                       <div
                         key={lp.id}
-                        className="flex items-center justify-between rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2"
+                        className={`flex items-center justify-between rounded-lg px-3 py-2 ${
+                          isStorno
+                            ? "bg-sky-50/70 dark:bg-sky-950/30"
+                            : "bg-emerald-50/70 dark:bg-emerald-950/30"
+                        }`}
                       >
                         <div>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-semibold text-slate-800 dark:text-slate-200">
                               {lp.amount.toFixed(2)} {loan.currency}
                             </span>
+                            {isStorno && (
+                              <span
+                                title="No wallet impact"
+                                className="rounded-full bg-sky-100 dark:bg-sky-900/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300"
+                              >
+                                Storno
+                              </span>
+                            )}
                             <span className="text-slate-500 dark:text-slate-400">
-                              on {lp.payment_date} ·{" "}
-                              {lp.strategy === "reduce_term" ? "Reduced term" : "Lowered installment"}
+                              on {lp.payment_date} · {strategyLabel}
                             </span>
                             {isPreCutoff && (
                               <span className="rounded-full bg-slate-200/80 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300">
@@ -619,7 +645,13 @@ export function LoansTab({
                             <div className="text-[11px] text-slate-400">{lp.notes}</div>
                           )}
                         </div>
-                        <div className="text-right text-emerald-700 dark:text-emerald-400 font-semibold">
+                        <div
+                          className={`text-right font-semibold ${
+                            isStorno
+                              ? "text-sky-700 dark:text-sky-400"
+                              : "text-emerald-700 dark:text-emerald-400"
+                          }`}
+                        >
                           -{lp.months_saved} mo · {lp.interest_saved.toFixed(2)} int. saved
                         </div>
                       </div>

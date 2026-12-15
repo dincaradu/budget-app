@@ -788,6 +788,41 @@ describe("Loans Assistant API", () => {
     expect(roPrepay.data.action.type).toBe("prepay_loan");
     expect(roPrepay.data.action.amount).toBe(10000);
 
+    // 5b. Storno commands (English & Romanian) -> kind: "storno", no card impact
+    const enStorno = await req(app, "/api/loans-assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: "storno 200 RON on Retail Laptop for next installments",
+        today: "2026-11-29",
+      }),
+    });
+    expect(enStorno.status).toBe(200);
+    expect(enStorno.data.kind).toBe("propose_action");
+    expect(enStorno.data.action.type).toBe("prepay_loan");
+    expect(enStorno.data.action.kind).toBe("storno");
+    expect(enStorno.data.action.strategy).toBe("reduce_next_installments");
+    expect(enStorno.data.action.amount).toBe(200);
+    expect(enStorno.data.action.cardId).toBeNull();
+    expect(
+      enStorno.data.action.impacts.some((imp: { unit: string }) => imp.unit === "RON" && imp.label === "Main Debit")
+    ).toBe(false);
+
+    const roStorno = await req(app, "/api/loans-assistant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: "storno 250 lei la Retail Laptop",
+        today: "2026-11-29",
+      }),
+    });
+    expect(roStorno.status).toBe(200);
+    expect(roStorno.data.kind).toBe("propose_action");
+    expect(roStorno.data.action.type).toBe("prepay_loan");
+    expect(roStorno.data.action.kind).toBe("storno");
+    expect(roStorno.data.action.amount).toBe(250);
+    expect(roStorno.data.action.cardId).toBeNull();
+
     // 6. APR update command
     const aprCmd = await req(app, "/api/loans-assistant", {
       method: "POST",

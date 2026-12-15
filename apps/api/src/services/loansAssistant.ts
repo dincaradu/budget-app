@@ -7,6 +7,7 @@ import {
   recalculateForPrepayment,
   type LoanScheduleMode,
   type LoanType,
+  type PrepaymentKind,
   type PrepaymentStrategy,
   type ScheduleInstallment,
 } from "./loans";
@@ -106,6 +107,7 @@ export type LoansAssistantAction =
       currency: string;
       amount: number;
       feeAmount: number;
+      kind: PrepaymentKind;
       strategy: PrepaymentStrategy;
       paymentDate: string;
       cardId: string | null;
@@ -235,6 +237,7 @@ export interface LoansAssistantPrepaymentRecord {
   payment_date: string;
   amount: number;
   fee_amount: number;
+  kind?: PrepaymentKind;
   strategy: PrepaymentStrategy;
   months_saved: number;
   interest_saved: number;
@@ -273,6 +276,7 @@ export interface LoansAssistantLoanRecord {
   remaining_principal_ron: number;
   total_paid_principal: number;
   total_prepaid_amount: number;
+  total_storno_amount?: number;
   total_paid_interest: number;
   total_paid_fees: number;
   total_paid_amount: number;
@@ -918,11 +922,17 @@ export function normalizeAndValidateLoanAction(
       };
     }
 
+    const kind: PrepaymentKind =
+      raw.kind === "storno" || raw.isStorno === true ? "storno" : "repayment";
+    const isStorno = kind === "storno";
+
     const rawAmount = parsePositiveNumber(raw.amount);
     if (rawAmount === null) {
       return {
         ok: false,
-        clarifyReply: `How much principal would you like to repay in advance on ${loan.name} (remaining: ${formatMoney(loan.remaining_principal, loan.currency)})?`,
+        clarifyReply: isStorno
+          ? `How much should I storno on ${loan.name} (remaining: ${formatMoney(loan.remaining_principal, loan.currency)})?`
+          : `How much principal would you like to repay in advance on ${loan.name} (remaining: ${formatMoney(loan.remaining_principal, loan.currency)})?`,
       };
     }
 
@@ -934,8 +944,12 @@ export function normalizeAndValidateLoanAction(
         : convertCurrency(rawAmount, amountCurrency, loan.currency, paymentDate, snapshot.fxLookup);
 
     const strategy: PrepaymentStrategy =
-      raw.strategy === "reduce_installment" ? "reduce_installment" : "reduce_term";
-    const feeAmount = parseNonNegativeNumber(raw.feeAmount, 0);
+      raw.strategy === "reduce_installment"
+        ? "reduce_installment"
+        : raw.strategy === "reduce_next_installments"
+          ? "reduce_next_installments"
+          : "reduce_term";
+    const feeAmount = isStorno ? 0 : parseNonNegativeNumber(raw.feeAmount, 0);
 
     let calc: ReturnType<typeof recalculateForPrepayment>;
     try {
@@ -954,7 +968,7 @@ export function normalizeAndValidateLoanAction(
         clarifyReply:
           err instanceof Error
             ? err.message
-            : `Cannot apply prepayment of ${formatMoney(prepayAmount, loan.currency)} to ${loan.name}.`,
+            : `Cannot apply ${isStorno ? "storno" : "prepayment"} of ${formatMoney(prepayAmount, loan.currency)} to ${loan.name}.`,
       };
     }
 
@@ -969,9 +983,10 @@ export function normalizeAndValidateLoanAction(
           : raw.cardName !== undefined
             ? raw.cardName
             : undefined;
-    const cardRes = isHistoricalOnly
-      ? { ok: true as const, card: null }
-      : resolveOptionalCard(cardInput, loan.default_card_id);
+    const cardRes =
+      isStorno || isHistoricalOnly
+        ? { ok: true as const, card: null }
+        : resolveOptionalCard(cardInput, loan.default_card_id);
     if (!cardRes.ok) return cardRes;
     const card = cardRes.card;
 
@@ -994,7 +1009,32 @@ export function normalizeAndValidateLoanAction(
       },
     ];
 
-    if (strategy === "reduce_term" && calc.monthsSaved > 0) {
+    if (strategy === "reduce_next_installments") {
+      if (calc.monthsSaved > 0) {
+        impacts.push({
+          label: "Remaining Installments",
+          color: loan.color,
+          unit: "mo",
+          kind: "months",
+          before: unpaidCountBefore,
+          after: unpaidCountAfter,
+          delta: -calc.monthsSaved,
+          sentiment: "good",
+        });
+      }
+      if (calc.newMonthlyPayment !== calc.previousMonthlyPayment) {
+        impacts.push({
+          label: "Next Installment",
+          color: loan.color,
+          unit: loan.currency,
+          kind: "currency",
+          before: calc.previousMonthlyPayment,
+          after: calc.newMonthlyPayment,
+          delta: round2(calc.newMonthlyPayment - calc.previousMonthlyPayment),
+          sentiment: calc.newMonthlyPayment <= calc.previousMonthlyPayment ? "good" : "neutral",
+        });
+      }
+    } else if (strategy === "reduce_term" && calc.monthsSaved > 0) {
       impacts.push({
         label: "Remaining Installments",
         color: loan.color,
@@ -1031,7 +1071,7 @@ export function normalizeAndValidateLoanAction(
       });
     }
 
-    if (card && !isHistoricalOnly) {
+    if (!isStorno && card && !isHistoricalOnly) {
       const cardBefore = round2(card.current_balance_ron);
       const cardAfter = round2(cardBefore - totalOutRon);
       impacts.push({
@@ -1046,26 +1086,34 @@ export function normalizeAndValidateLoanAction(
       });
     }
 
-    const strategyLabel = strategy === "reduce_term" ? "Reduce Term" : "Lower Installment";
+    const strategyLabel =
+      strategy === "reduce_term"
+        ? "Reduce Term"
+        : strategy === "reduce_installment"
+          ? "Lower Installment"
+          : "Reduce Next Installments";
     return {
       ok: true,
       action: {
         type: "prepay_loan",
-        title: "Advance Repayment",
-        summary: `Prepay ${formatMoney(prepayAmount, loan.currency)} on ${loan.name} (${strategyLabel}) — saves ${calc.monthsSaved} mo & ${formatMoney(calc.interestSaved, loan.currency)} interest${
-          card && !isHistoricalOnly ? ` via ${card.name}` : ""
-        }`,
+        title: isStorno ? "Loan Storno / Refund" : "Advance Repayment",
+        summary: isStorno
+          ? `Storno ${formatMoney(prepayAmount, loan.currency)} on ${loan.name} (${strategyLabel}) — external refund, no wallet/card impact`
+          : `Prepay ${formatMoney(prepayAmount, loan.currency)} on ${loan.name} (${strategyLabel}) — saves ${calc.monthsSaved} mo & ${formatMoney(calc.interestSaved, loan.currency)} interest${
+              card && !isHistoricalOnly ? ` via ${card.name}` : ""
+            }`,
         loanId: loan.id,
         loanName: loan.name,
         loanColor: loan.color,
         currency: loan.currency,
         amount: prepayAmount,
         feeAmount,
+        kind,
         strategy,
         paymentDate,
-        cardId: isHistoricalOnly ? null : card?.id ?? null,
-        cardName: isHistoricalOnly ? null : card?.name ?? null,
-        cardColor: isHistoricalOnly ? undefined : card?.color,
+        cardId: isStorno || isHistoricalOnly ? null : card?.id ?? null,
+        cardName: isStorno || isHistoricalOnly ? null : card?.name ?? null,
+        cardColor: isStorno || isHistoricalOnly ? undefined : card?.color,
         isHistoricalOnly,
         monthsSaved: calc.monthsSaved,
         interestSaved: calc.interestSaved,
@@ -1537,6 +1585,7 @@ function buildSnapshotContext(snapshot: LoansAssistantSnapshot) {
         max_postpone_days: l.max_postpone_days ?? null,
         total_paid_amount: round2(l.total_paid_amount),
         total_prepaid_amount: round2(l.total_prepaid_amount),
+        total_storno_amount: round2(l.total_storno_amount ?? 0),
         total_remaining_interest: round2(l.total_remaining_interest),
         total_remaining_fees: round2(l.total_remaining_fees),
         paid_installments_count: l.paid_installments_count,
@@ -1581,7 +1630,7 @@ SCOPE STRICTNESS:
      - "pay_installment": mark a scheduled/delayed installment as paid (creates expense transaction unless before track_payments_from)
      - "unpay_installment": revert a paid installment back to scheduled/delayed
      - "delay_installment": reschedule an unpaid installment to a new date (or restore original scheduled date with delayedDueDate=null)
-     - "prepay_loan": make an advance principal repayment ("reduce_term" or "reduce_installment")
+     - "prepay_loan": make an advance principal repayment ("repayment") or external storno/refund ("storno" — reduces principal without touching any card or cash wallet). Strategies: "reduce_term", "reduce_installment", or "reduce_next_installments".
      - "change_apr": update APR on an auto-calculated ("generated") loan
      - "update_loan": edit loan metadata (name, lender, loanType, dueDay, trackPaymentsFrom, defaultCardId, notes)
      - "create_loan": create a new auto-calculated ("generated") loan
@@ -1589,7 +1638,7 @@ SCOPE STRICTNESS:
 
 LANGUAGE & CONVENTIONS:
 - Reply in the same language the user writes in (English or Romanian).
-- Understand Romanian & English loan terminology naturally: "lei"/"leu" = "RON", "euro" = "EUR", "rata" = installment, "dobanda" = APR/interest, "rambursare anticipata" = prepayment, "amana" = delay.
+- Understand Romanian & English loan terminology naturally: "lei"/"leu" = "RON", "euro" = "EUR", "rata" = installment, "dobanda" = APR/interest, "rambursare anticipata" = prepayment, "storno"/"retur"/"refund" = external storno (kind="storno"), "amana" = delay.
 - Never invent loan numbers or balances; use ONLY the live snapshot JSON below.
 - If "selectedLoanId" is set and the user omits the loan name, assume they refer to that selected loan.
 - If a required loan or detail is missing or ambiguous across multiple loans, do NOT guess; return kind="clarify", action=null, and helpful "quickReplies" (e.g., candidate loan names).
@@ -1623,7 +1672,8 @@ Return valid JSON only (no markdown code fences, no extra prose):
     "amount": number,
     "amountCurrency": "ISO code",
     "feeAmount": number,
-    "strategy": "reduce_term" | "reduce_installment",
+    "kind": "repayment" | "storno",
+    "strategy": "reduce_term" | "reduce_installment" | "reduce_next_installments",
     "paymentDate": "YYYY-MM-DD",
     "cardId": "card id/name or null",
     "notes": "optional string"
@@ -1826,7 +1876,7 @@ export function runLoansHeuristicAssistant(
   const outOfScopeRe =
     /\b(card transfer|cash withdrawal|withdraw cash|cash deposit|deposit cash|currency exchange|atm|wallet balance|portofel cash|retrage|retragere|depune|schimba valuta|receipt|bon|recurring|abonament)\b/i;
   const loanWordsRe =
-    /\b(loan|loans|mortgage|installment|installments|apr|prepay|prepayment|lender|credit|credite|imprumut|rata|rate|dobanda|rambursez|rambursare|ipotecar)\b/i;
+    /\b(loan|loans|mortgage|installment|installments|apr|prepay|prepayment|storno|retur|refund|lender|credit|credite|imprumut|rata|rate|dobanda|rambursez|rambursare|ipotecar)\b/i;
   if (outOfScopeRe.test(norm) && !loanWordsRe.test(norm)) {
     return respondAnswer(
       isRo
@@ -1986,19 +2036,24 @@ export function runLoansHeuristicAssistant(
     return respondClarify(validated.clarifyReply, validated.quickReplies);
   }
 
-  // 4. Advance prepayment
+  // 4. Advance prepayment or external storno
   if (
-    /\b(prepay|prepayment|repay in advance|advance repayment|extra payment|ramburseaza|rambursează|rambursez|rambursare anticipata)\b/i.test(
+    /\b(prepay|prepayment|repay in advance|advance repayment|extra payment|ramburseaza|rambursează|rambursez|rambursare anticipata|storno|stornare|stornez|retur|refund)\b/i.test(
       norm
     )
   ) {
+    const isStorno = /\b(storno|stornare|stornez|retur|refund)\b/i.test(norm);
     const { amount, currency } = extractAmountAndCurrency(trimmed);
-    const strategy: PrepaymentStrategy = /\b(lower installment|reduce installment|reduce payment|scade rata|micsoreaza rata)\b/i.test(
+    const strategy: PrepaymentStrategy = /\b(next installment|next installments|upcoming|urmatoarea rata|urmatoarele rate)\b/i.test(
       norm
     )
-      ? "reduce_installment"
-      : "reduce_term";
-    const cardRef = extractOptionalCardRefFromText(trimmed, snapshot.cards);
+      ? "reduce_next_installments"
+      : /\b(lower installment|reduce installment|reduce payment|scade rata|micsoreaza rata)\b/i.test(
+            norm
+          )
+        ? "reduce_installment"
+        : "reduce_term";
+    const cardRef = isStorno ? null : extractOptionalCardRefFromText(trimmed, snapshot.cards);
     const isoMatch = trimmed.match(/\b(\d{4}-\d{2}-\d{2})\b/);
 
     const validated = normalizeAndValidateLoanAction(
@@ -2007,6 +2062,7 @@ export function runLoansHeuristicAssistant(
         loanRef: resolveMentionedLoanRef(),
         amount,
         amountCurrency: currency ?? undefined,
+        kind: isStorno ? "storno" : "repayment",
         strategy,
         paymentDate: isoMatch ? isoMatch[1] : snapshot.today,
         cardId: cardRef,
@@ -2016,9 +2072,13 @@ export function runLoansHeuristicAssistant(
     if (validated.ok) {
       return {
         kind: "propose_action",
-        reply: isRo
-          ? "Am pregătit rambursarea anticipată cu calculul exact al economiilor. Confirmă mai jos:"
-          : "I prepared the advance repayment with exact schedule recalculation. Review and confirm:",
+        reply: isStorno
+          ? isRo
+            ? "Am pregătit stornarea externă fără impact pe carduri sau portofel. Confirmă mai jos:"
+            : "I prepared the external storno with schedule recalculation and no card/wallet impact. Review and confirm:"
+          : isRo
+            ? "Am pregătit rambursarea anticipată cu calculul exact al economiilor. Confirmă mai jos:"
+            : "I prepared the advance repayment with exact schedule recalculation. Review and confirm:",
         action: validated.action,
         provider: "heuristic",
         aiConfigured: false,

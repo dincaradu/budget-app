@@ -176,12 +176,14 @@ async function executeLoanAssistantAction(
     }
 
     case "prepay_loan": {
+      const isStorno = action.kind === "storno";
       await api.prepayLoan(action.loanId, {
+        kind: action.kind ?? "repayment",
         amount: action.amount,
-        feeAmount: action.feeAmount,
+        feeAmount: isStorno ? 0 : action.feeAmount,
         paymentDate: action.paymentDate,
         strategy: action.strategy,
-        cardId: action.isHistoricalOnly ? null : action.cardId,
+        cardId: isStorno || action.isHistoricalOnly ? null : action.cardId,
         notes: action.notes || undefined,
       });
       return null;

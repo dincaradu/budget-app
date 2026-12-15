@@ -169,6 +169,118 @@ describe("Loan amortization & prepayment helpers", () => {
     expect(custom.installments[2].paidDate).toBeNull();
     expect(custom.installments[2].remainingBalance).toBe(0);
   });
+
+  test("recalculates reduce_next_installments for 0% shopping loan (partial, multi-row, and full payoff)", () => {
+    const base = generateAmortizationSchedule({
+      principal: 1200,
+      annualApr: 0,
+      termMonths: 4,
+      startDate: "2026-10-01",
+      dueDay: 15,
+    }).map((row, idx) => ({ ...row, id: `li_${idx + 1}` }));
+
+    // Partial reduction of installment #1 (100 out of 300)
+    const partialHead = recalculateForPrepayment({
+      scheduleMode: "generated",
+      installments: base,
+      prepaymentAmount: 100,
+      strategy: "reduce_next_installments",
+      startDate: "2026-10-01",
+      dueDay: 15,
+      currentApr: 0,
+    });
+    expect(partialHead.newRemainingPrincipal).toBe(1100);
+    expect(partialHead.monthsSaved).toBe(0);
+    expect(partialHead.removedInstallmentIds).toEqual([]);
+    expect(partialHead.updatedUnpaidInstallments.length).toBe(4);
+    expect(partialHead.updatedUnpaidInstallments[0].principalAmount).toBe(200);
+    expect(partialHead.updatedUnpaidInstallments[0].remainingBalance).toBe(900);
+    expect(partialHead.updatedUnpaidInstallments[1].principalAmount).toBe(300);
+    expect(partialHead.nextDueDateAfter).toBe("2026-10-15");
+
+    // Covers installment #1 (300) + half of #2 (150) => 450 total
+    const multiHead = recalculateForPrepayment({
+      scheduleMode: "generated",
+      installments: base,
+      prepaymentAmount: 450,
+      strategy: "reduce_next_installments",
+      startDate: "2026-10-01",
+      dueDay: 15,
+      currentApr: 0,
+    });
+    expect(multiHead.newRemainingPrincipal).toBe(750);
+    expect(multiHead.monthsSaved).toBe(1);
+    expect(multiHead.removedInstallmentIds).toEqual(["li_1"]);
+    expect(multiHead.updatedUnpaidInstallments.length).toBe(2 + 1); // #2 (150), #3 (300), #4 (300)
+    expect(multiHead.updatedUnpaidInstallments[0].installmentNumber).toBe(2);
+    expect(multiHead.updatedUnpaidInstallments[0].principalAmount).toBe(150);
+    expect(multiHead.updatedUnpaidInstallments[0].remainingBalance).toBe(600);
+    expect(multiHead.updatedUnpaidInstallments[2].remainingBalance).toBe(0);
+    expect(multiHead.nextDueDateAfter).toBe("2026-11-15");
+
+    // Subsequent reduce_term on the shrunk head should still use full regular payment (300), not 150
+    const followUpTerm = recalculateForPrepayment({
+      scheduleMode: "generated",
+      installments: multiHead.updatedUnpaidInstallments,
+      prepaymentAmount: 300,
+      strategy: "reduce_term",
+      startDate: "2026-10-01",
+      dueDay: 15,
+      currentApr: 0,
+    });
+    expect(followUpTerm.newRemainingPrincipal).toBe(450);
+    expect(followUpTerm.updatedUnpaidInstallments.length).toBe(2);
+    expect(followUpTerm.updatedUnpaidInstallments[0].principalAmount).toBe(300);
+    expect(followUpTerm.updatedUnpaidInstallments[1].principalAmount).toBe(150);
+
+    // Full payoff
+    const full = recalculateForPrepayment({
+      scheduleMode: "generated",
+      installments: base,
+      prepaymentAmount: 1200,
+      strategy: "reduce_next_installments",
+      startDate: "2026-10-01",
+      dueDay: 15,
+      currentApr: 0,
+    });
+    expect(full.newRemainingPrincipal).toBe(0);
+    expect(full.updatedUnpaidInstallments).toEqual([]);
+    expect(full.removedInstallmentIds.length).toBe(4);
+    expect(full.nextDueDateAfter).toBeNull();
+  });
+
+  test("recalculates reduce_next_installments on custom schedule with interest and fees", () => {
+    const custom = normalizeCustomSchedule(
+      [
+        { scheduledDueDate: "2026-11-20", principalAmount: 400, interestAmount: 20, feeAmount: 10 },
+        { scheduledDueDate: "2026-12-20", principalAmount: 400, interestAmount: 15, feeAmount: 10 },
+        { scheduledDueDate: "2027-01-20", principalAmount: 400, interestAmount: 10, feeAmount: 10 },
+      ],
+      1200
+    ).installments.map((row, idx) => ({ ...row, id: `ci_${idx + 1}` }));
+
+    // Storno 600: clears row 1 (400) + half of row 2 (200)
+    const res = recalculateForPrepayment({
+      scheduleMode: "custom",
+      installments: custom,
+      prepaymentAmount: 600,
+      strategy: "reduce_next_installments",
+      startDate: "2026-11-01",
+      dueDay: 20,
+      currentApr: 0,
+    });
+    expect(res.newRemainingPrincipal).toBe(600);
+    expect(res.removedInstallmentIds).toEqual(["ci_1"]);
+    expect(res.updatedUnpaidInstallments.length).toBe(2);
+    expect(res.updatedUnpaidInstallments[0].principalAmount).toBe(200);
+    expect(res.updatedUnpaidInstallments[0].interestAmount).toBe(7.5);
+    expect(res.updatedUnpaidInstallments[0].feeAmount).toBe(10);
+    expect(res.updatedUnpaidInstallments[0].totalAmount).toBe(217.5);
+    expect(res.updatedUnpaidInstallments[0].remainingBalance).toBe(400);
+    expect(res.updatedUnpaidInstallments[1].principalAmount).toBe(400);
+    expect(res.updatedUnpaidInstallments[1].remainingBalance).toBe(0);
+    expect(res.interestSaved).toBe(27.5); // 20 from ci_1 + 7.5 from ci_2
+  });
 });
 
 describe("Loan schedule parser heuristics", () => {

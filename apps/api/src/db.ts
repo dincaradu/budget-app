@@ -572,7 +572,8 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       payment_date TEXT NOT NULL,
       amount DOUBLE PRECISION NOT NULL,
       fee_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
-      strategy TEXT NOT NULL DEFAULT 'reduce_term' CHECK (strategy IN ('reduce_term', 'reduce_installment')),
+      strategy TEXT NOT NULL DEFAULT 'reduce_term' CHECK (strategy IN ('reduce_term', 'reduce_installment', 'reduce_next_installments')),
+      kind TEXT NOT NULL DEFAULT 'repayment' CHECK (kind IN ('repayment', 'storno')),
       months_saved INTEGER NOT NULL DEFAULT 0,
       interest_saved DOUBLE PRECISION NOT NULL DEFAULT 0,
       card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
@@ -784,6 +785,11 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       "ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS max_postpone_days INTEGER",
       "ALTER TABLE cards DROP CONSTRAINT IF EXISTS cards_card_type_check",
       "ALTER TABLE cards ADD CONSTRAINT cards_card_type_check CHECK (card_type IN ('debit', 'credit', 'meal_ticket', 'vacation'))",
+      "ALTER TABLE loan_prepayments ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'repayment'",
+      "ALTER TABLE loan_prepayments DROP CONSTRAINT IF EXISTS loan_prepayments_kind_check",
+      "ALTER TABLE loan_prepayments ADD CONSTRAINT loan_prepayments_kind_check CHECK (kind IN ('repayment', 'storno'))",
+      "ALTER TABLE loan_prepayments DROP CONSTRAINT IF EXISTS loan_prepayments_strategy_check",
+      "ALTER TABLE loan_prepayments ADD CONSTRAINT loan_prepayments_strategy_check CHECK (strategy IN ('reduce_term', 'reduce_installment', 'reduce_next_installments'))",
     ];
     for (const stmt of alterStatements) {
       await db.execute(stmt);
@@ -1081,6 +1087,52 @@ export async function createDatabase(connectionUrl?: string): Promise<DbClient> 
       );
       await db.execute("DROP TABLE bank_entries");
       await db.execute("ALTER TABLE bank_entries_new RENAME TO bank_entries");
+      await db.execute("PRAGMA foreign_keys = ON");
+    }
+
+    await ensureSqliteColumn(
+      db,
+      "loan_prepayments",
+      "kind",
+      "TEXT NOT NULL DEFAULT 'repayment'"
+    );
+
+    const loanPrepaymentsSchema = await db.queryOne<{ sql: string }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'loan_prepayments'"
+    );
+    if (
+      loanPrepaymentsSchema?.sql &&
+      (!loanPrepaymentsSchema.sql.includes("'reduce_next_installments'") ||
+        !loanPrepaymentsSchema.sql.includes("'storno'"))
+    ) {
+      await db.execute("PRAGMA foreign_keys = OFF");
+      await db.execute(`CREATE TABLE loan_prepayments_new (
+        id TEXT PRIMARY KEY,
+        loan_id TEXT NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
+        payment_date TEXT NOT NULL,
+        amount DOUBLE PRECISION NOT NULL,
+        fee_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+        strategy TEXT NOT NULL DEFAULT 'reduce_term' CHECK (strategy IN ('reduce_term', 'reduce_installment', 'reduce_next_installments')),
+        kind TEXT NOT NULL DEFAULT 'repayment' CHECK (kind IN ('repayment', 'storno')),
+        months_saved INTEGER NOT NULL DEFAULT 0,
+        interest_saved DOUBLE PRECISION NOT NULL DEFAULT 0,
+        card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+        transaction_id TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      )`);
+      await db.execute(
+        `INSERT INTO loan_prepayments_new (
+          id, loan_id, payment_date, amount, fee_amount, strategy, kind,
+          months_saved, interest_saved, card_id, transaction_id, notes, created_at
+        )
+        SELECT
+          id, loan_id, payment_date, amount, fee_amount, strategy, COALESCE(kind, 'repayment'),
+          months_saved, interest_saved, card_id, transaction_id, notes, created_at
+        FROM loan_prepayments`
+      );
+      await db.execute("DROP TABLE loan_prepayments");
+      await db.execute("ALTER TABLE loan_prepayments_new RENAME TO loan_prepayments");
       await db.execute("PRAGMA foreign_keys = ON");
     }
   }

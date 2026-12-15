@@ -40,6 +40,7 @@ import type {
   PersonalLoanDirection,
   PersonalLoanPayment,
   PersonalLoanStatus,
+  PrepaymentKind,
   PrepaymentPreview,
   PrepaymentStrategy,
   Receipt,
@@ -669,6 +670,7 @@ export const api = {
       amount: number;
       feeAmount?: number;
       paymentDate?: string;
+      kind?: PrepaymentKind;
       strategy: PrepaymentStrategy;
       cardId?: string | null;
       categoryId?: string | null;

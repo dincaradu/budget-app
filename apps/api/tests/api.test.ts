@@ -1130,6 +1130,190 @@ describe("Budget API end-to-end flows", () => {
     expect(prepayRes.data.installments[0].principal_amount).toBe(200);
   });
 
+  test("applies storno / external refund on shopping and generated loans without touching cards, cash wallet, transactions, or total_paid_amount", async () => {
+    const { app } = await makeTestApp();
+
+    // Seed card + cash wallet balance + verify initial transaction count
+    const cardRes = await req(app, "/api/cards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Shopping Card",
+        cardType: "debit",
+        initialBalanceRon: 2500,
+      }),
+    });
+    expect(cardRes.status).toBe(200);
+    const cardId = cardRes.data.id as string;
+
+    const walletRes = await req(app, "/api/wallet/balances/RON", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ initialBalance: 500 }),
+    });
+    expect(walletRes.status).toBe(200);
+
+    const txBeforeRes = await req(app, "/api/transactions");
+    const realTxCountBefore = txBeforeRes.data.filter(
+      (t: { is_planned?: boolean | number }) => !t.is_planned
+    ).length;
+
+    // 1. Custom 0% shopping loan of 1200 RON across 4 installments of 300 RON
+    const shopLoanRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "eMAG Order",
+        lender: "HeyBlu",
+        loanType: "shopping",
+        scheduleMode: "custom",
+        principal: 1200,
+        currency: "RON",
+        startDate: "2026-11-01",
+        dueDay: 15,
+        defaultCardId: cardId,
+        customInstallments: [
+          { scheduledDueDate: "2026-11-15", principalAmount: 300, interestAmount: 0, feeAmount: 0 },
+          { scheduledDueDate: "2026-12-15", principalAmount: 300, interestAmount: 0, feeAmount: 0 },
+          { scheduledDueDate: "2027-01-15", principalAmount: 300, interestAmount: 0, feeAmount: 0 },
+          { scheduledDueDate: "2027-02-15", principalAmount: 300, interestAmount: 0, feeAmount: 0 },
+        ],
+      }),
+    });
+    expect(shopLoanRes.status).toBe(200);
+    const shopLoanId = shopLoanRes.data.loan.id as string;
+
+    // Preview storno with reduce_next_installments
+    const previewRes = await req(app, `/api/loans/${shopLoanId}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "storno",
+        amount: 450,
+        strategy: "reduce_next_installments",
+        previewOnly: true,
+      }),
+    });
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.data.preview.newRemainingPrincipal).toBe(750);
+    expect(previewRes.data.preview.monthsSaved).toBe(1);
+    expect(previewRes.data.preview.nextDueDateAfter).toBe("2026-12-15");
+
+    // Apply storno (even if caller passes a cardId/feeAmount, storno must ignore them and create no transaction)
+    const stornoNextRes = await req(app, `/api/loans/${shopLoanId}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "storno",
+        amount: 450,
+        feeAmount: 25,
+        paymentDate: "2026-11-10",
+        strategy: "reduce_next_installments",
+        cardId,
+        notes: "Returned keyboard",
+      }),
+    });
+    expect(stornoNextRes.status).toBe(200);
+    expect(stornoNextRes.data.transaction).toBeNull();
+    expect(stornoNextRes.data.prepayment.kind).toBe("storno");
+    expect(stornoNextRes.data.prepayment.card_id).toBeNull();
+    expect(stornoNextRes.data.prepayment.transaction_id).toBeNull();
+    expect(stornoNextRes.data.prepayment.fee_amount).toBe(0);
+    expect(stornoNextRes.data.loan.remaining_principal).toBe(750);
+    expect(stornoNextRes.data.loan.total_storno_amount).toBe(450);
+    expect(stornoNextRes.data.loan.total_prepaid_amount).toBe(0);
+    expect(stornoNextRes.data.loan.total_paid_amount).toBe(0);
+    expect(stornoNextRes.data.installments.length).toBe(3);
+    expect(stornoNextRes.data.installments[0].principal_amount).toBe(150);
+
+    // Apply a second storno with reduce_installment and a third with reduce_term
+    const stornoLowerRes = await req(app, `/api/loans/${shopLoanId}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "storno",
+        amount: 150,
+        paymentDate: "2026-11-12",
+        strategy: "reduce_installment",
+        notes: "Returned mouse",
+      }),
+    });
+    expect(stornoLowerRes.status).toBe(200);
+    expect(stornoLowerRes.data.transaction).toBeNull();
+    expect(stornoLowerRes.data.loan.remaining_principal).toBe(600);
+    expect(stornoLowerRes.data.loan.total_storno_amount).toBe(600);
+    expect(stornoLowerRes.data.loan.total_paid_amount).toBe(0);
+
+    const stornoTermRes = await req(app, `/api/loans/${shopLoanId}/prepay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "storno",
+        amount: 240,
+        paymentDate: "2026-11-14",
+        strategy: "reduce_term",
+      }),
+    });
+    expect(stornoTermRes.status).toBe(200);
+    expect(stornoTermRes.data.transaction).toBeNull();
+    expect(stornoTermRes.data.loan.remaining_principal).toBe(360);
+    expect(stornoTermRes.data.loan.total_storno_amount).toBe(840);
+    expect(stornoTermRes.data.loan.total_paid_amount).toBe(0);
+
+    // 2. Also verify storno works on a non-shopping (generated personal) loan
+    const personalLoanRes = await req(app, "/api/loans", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Personal Credit",
+        lender: "ING",
+        loanType: "personal",
+        scheduleMode: "generated",
+        principal: 6000,
+        currency: "RON",
+        annualInterestRate: 6,
+        termMonths: 6,
+        startDate: "2026-11-01",
+        dueDay: 10,
+        defaultCardId: cardId,
+      }),
+    });
+    expect(personalLoanRes.status).toBe(200);
+    const personalStornoRes = await req(
+      app,
+      `/api/loans/${personalLoanRes.data.loan.id}/prepay`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "storno",
+          amount: 1000,
+          paymentDate: "2026-11-15",
+          strategy: "reduce_term",
+        }),
+      }
+    );
+    expect(personalStornoRes.status).toBe(200);
+    expect(personalStornoRes.data.transaction).toBeNull();
+    expect(personalStornoRes.data.loan.remaining_principal).toBe(5000);
+    expect(personalStornoRes.data.loan.total_storno_amount).toBe(1000);
+    expect(personalStornoRes.data.loan.total_paid_amount).toBe(0);
+
+    // Confirm transactions, card balance, and cash wallet balance are completely unchanged
+    const [txAfterRes, cardsAfterRes, walletAfterRes] = await Promise.all([
+      req(app, "/api/transactions"),
+      req(app, "/api/cards"),
+      req(app, "/api/wallet"),
+    ]);
+    const realTxAfter = txAfterRes.data.filter(
+      (t: { is_planned?: boolean | number }) => !t.is_planned
+    );
+    expect(realTxAfter.length).toBe(realTxCountBefore);
+    const cardAfter = cardsAfterRes.data.find((c: { id: string }) => c.id === cardId);
+    expect(cardAfter.current_balance_ron).toBe(2500);
+    expect(walletAfterRes.data.totalBalanceRon).toBe(500);
+  });
+
   test("simulates recurring expenses month-by-month, updates only unconfirmed simulated items on amount change, and locks confirmed billed occurrences", async () => {
     const { app } = await makeTestApp();
 
